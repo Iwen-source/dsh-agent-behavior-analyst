@@ -402,6 +402,17 @@ class CliTests(unittest.TestCase):
         self.assertIn("**影响**", done.stdout)
         self.assertNotIn("（EE", done.stdout)
 
+    def test_signal_table_follows_config_thresholds(self):
+        """信号总表必须读 --config：阈值调高后不该再报同一条软信号。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "th_signal.json"
+            cfg.write_text('{"context_pct_high": 0.999, "context_pct_medium": 0.999,'
+                           ' "cache_hit_low": 0.0}', encoding="utf-8")
+            done = run_cli(SAMPLE, "--config", str(cfg))
+        self.assertEqual(done.returncode, 0, done.stderr[:400])
+        self.assertNotIn("上下文消耗较大", done.stdout)
+        self.assertNotIn("缓存命中率偏低", done.stdout)
+
     def test_markdown_run(self):
         done = run_cli(SAMPLE)
         self.assertEqual(done.returncode, 0, done.stderr[:400])

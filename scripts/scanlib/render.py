@@ -161,6 +161,13 @@ def _fleet(rep, top):
     return table(["指标", "值", "说明"], rows)
 
 
+def _more(total, shown, unit="条"):
+    """表格被 --top 截断时明确写出来，避免把"只显示前 N 条"误读成"只有 N 条"。"""
+    if total <= shown:
+        return ""
+    return "\n\n> 共 %d %s，仅显示前 %d %s（`--top` 可调）。" % (total, unit, shown, unit)
+
+
 def _tools(rep, top):
     rows = [[stat["name"], stat["calls"], stat["errors"], "%s%%" % stat["error_pct"],
              stat["paired"]] for stat in rep["tools"][:top]]
@@ -170,7 +177,7 @@ def _tools(rep, top):
         body += table(["子工具", "次数", "失败"],
                       [[row["name"], row["calls"], row["errors"]] for row in rep["ptc"]["tools"]],
                       ["l", "r", "r"])
-    return body
+    return body + _more(len(rep["tools"]), top, "个工具")
 
 
 def _loops(rep, top):
@@ -179,7 +186,7 @@ def _loops(rep, top):
              "L%s–L%s" % (loop["first_line"], loop["last_line"]), loop["args"]]
             for loop in rep["loops"][:top]]
     return table(["工具", "相同参数次数", "其中失败", "全部失败", "行号", "参数摘录"], rows,
-                 ["l", "r", "r", "l", "l", "l"])
+                 ["l", "r", "r", "l", "l", "l"]) + _more(len(rep["loops"]), top, "组")
 
 
 def _context(rep):
@@ -220,7 +227,7 @@ def _turns(rep, top):
     if waiting:
         body += ("\n\n> 另有 %d 段静默出现在轮次结束/审批之后，属于等待下一轮或等待人工，"
                  "不计入空转。" % waiting)
-    return body
+    return body + _more(len(rep["turns"]), top, "轮")
 
 
 def _compaction(rep):
@@ -354,7 +361,7 @@ def _serial(rep):
 
 def _clusters(rep, top):
     rows = [[item["count"], item["error"]] for item in rep["error_clusters"][:top]]
-    return table(["次数", "归一化错误"], rows, ["r", "l"])
+    return table(["次数", "归一化错误"], rows, ["r", "l"]) + _more(len(rep["error_clusters"]), top)
 
 
 def _signals(rep):

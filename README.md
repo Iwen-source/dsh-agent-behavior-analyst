@@ -188,13 +188,13 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 65 条回归测试
+    └── test_scan.py               # 66 条回归测试
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v     # 65 tests, 纯标准库
+python -m unittest discover -s tests -v     # 66 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
