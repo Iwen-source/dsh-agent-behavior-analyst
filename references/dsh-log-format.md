@@ -1,0 +1,196 @@
+# DSH v4 会话日志速查
+
+本文件是 `scripts/dsh_log_scan.py` 的配套说明：日志长什么样、哪些字段可信、哪些坑会让分析跑偏。
+
+## 1. 文件在哪
+
+```
+<DSH 数据目录>/sessions/<workspace 编码>/<sessionId>/session.v4.jsonl.zstd
+```
+
+- workspace 编码是把绝对路径里的非字母数字替换成 `-`（如 `D:\DeepSeek Harness` → `--D-DeepSeek~0020...`），**不要自己拼**，用 `--list` 或列目录。
+- 目录里可能同时有 `session.v4.jsonl.zstd`、`.jsonl`（旧版或导出）、附件文件。主记录是 `session.v4.jsonl.zstd`。
+- 新会话常常是"空壳"：只有 1 个 `session` 事件、0 个工具调用。`--list` 里工具数为 0 的就是。
+
+## 2. 编码：多帧拼接 zstd
+
+```text
+28 B5 2F FD ... 28 B5 2F FD ... 28 B5 2F FD ...
+└─ 帧1(JSONL) ─┘ └─ 帧2(JSONL) ─┘ └─ 帧3 ─┘
+```
+
+- 一个文件里是**很多个独立 zstd 帧首尾相接**，每帧压一段追加写的 JSONL。
+- `zstd -d` / 大多数流式解码器只解出第一帧就停（Node 的 `createZstdDecompress` 遇第二帧直接 `ZSTD_error_prefix_unknown`）。
+- 正确做法：按 magic `28 B5 2F FD` 切分，逐帧解压，再拼接。
+
+三种可用解法（脚本按此顺序自动尝试）：
+
+```python
+# 1) zstandard（推荐）
+import zstandard as zstd
+data = zstd.ZstdDecompressor().stream_reader(f, read_across_frames=True).read()
+
+# 2) node:zlib（Node 18+，脚本内置切帧逻辑）
+#    读全量 → 找所有 magic 偏移 → 逐段 zstdDecompressSync → 拼接
+
+# 3) 命令行（zstd 或 7-Zip）
+zstd -d -c session.v4.jsonl.zstd > session.jsonl
+7z e -so session.v4.jsonl.zstd > session.jsonl
+```
+
+> 别用 `zstd -d` 直接判"文件损坏"，它只是只解了第一帧。
+
+## 3. 事件公共结构
+
+```json
+{"type": "tool/call", "seq": 912, "time": 1764400000000, "data": {...}}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `type` | 事件类型，见下表 |
+| `seq` | 会话内单调递增序号，**做锚点最稳**（行号会因追加/整理而变） |
+| `time` | 毫秒 epoch，可算时延与停顿 |
+| `data` | 载荷，字段随类型变化 |
+
+首行固定是会话头：
+
+```json
+{"type":"session","version":4,"id":"session-...","createdAt":...,"cwd":"D:\\...","parentSession":null,"origin":"...","delegationDepth":0,"agentPreset":"..."}
+```
+
+`origin`/`parentSession`/`delegationDepth` 在子代理会话里有值，可用来判断"这是不是子代理"。
+
+## 4. 事件类型与关键字段
+
+按用途分组，只列有分析价值的。括号里是实测频次（本机 25 个会话合计），帮你判断哪些是噪声。
+
+### 4.1 会话骨架
+
+| type | 关键 data 字段 | 用途 |
+|---|---|---|
+| `session` | `version,id,createdAt,cwd,parentSession,origin,delegationDepth,agentPreset` | 会话身份；v4 判定 |
+| `turn/start` | `turn` | 轮次边界（用户消息 → 一轮） |
+| `turn/end` | `turn,reason{kind}`，`kind ∈ completed\|aborted` | 中止轮 = 用户中途打断/失败退出 |
+| `step/start` / `step/end` | `turn,step` | 一个 step = 一次模型推理 + 其工具调用 |
+| `request/header` | `header{config{provider,model},tools[]}` | 实际使用的模型与工具集（判断工具被裁掉） |
+| `request/context` | `provider,model,contextWindow,systemPromptUpdate` | **上下文窗口大小的唯一来源**（实测 1048576） |
+| `model/selection` / `agent-preset/selected` / `plan/mode` / `sandbox/mode` / `approval/policy` / `permission/preset` | 各种当前设置 | 环境漂移（中途换模型/换审批策略） |
+
+### 4.2 工具调用（分析核心）
+
+| type | 关键 data 字段 | 说明 |
+|---|---|---|
+| `tool/call` | `callId,name,arguments(JSON 字符串),turn,step` | 工具名与入参**都在这里** |
+| `tool/result` | `message{toolCallId,content,isError,id}` | **只有 callId，没有工具名**；`isError` 是唯一可靠的失败信号 |
+| `tool/ptc-dispatch-start` / `tool/ptc-dispatch` | `rootCallId,parentCallId,subCallId,name,arguments,isError,content` | PTC 模式下 run_code 内部调用的子工具，**不产生 tool/call** |
+
+三条铁律：
+
+1. **工具名不能从 `tool/result` 取**。旧版脚本靠"最近一次带工具名的事件"归因，会错配。
+2. **失败只能信 `isError`**（通用日志退化为结构化 `status/ok/success` 字段）。正文里出现 `error` 字样不算——读到含 `handle_error()` 的源码、日志文件、报错文档都会命中。
+3. **`tool/call` 与 `tool/result` 数量可以不相等**（超时、中止、重试）。一对一关联用 `callId`；关联不上的归 `unknown`，不要凑。
+
+### 4.3 模型与成本
+
+| type | 关键 data 字段 | 说明 |
+|---|---|---|
+| `assistant/message` | `message,usage{inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,totalTokens},turn,step` | 成本分析主表；**不是每个事件都带 usage** |
+| `assistant/attempt` | `stream`（dict 值数组，元素 `.chunk.type=="finish"`，`.reason.kind`/`.reason.failure.message`） | 流式层的失败在此，`type=error` 说明这次尝试没产出消息 |
+| `llm/retry` | `failure{message,code},retry,maxRetries,policyKey,delayMs` | 如 `code=TRANSPORT`；重试次数是成本的隐性来源 |
+| `llm/retry-started` | 同上 | 重试真正开始的时点 |
+
+缓存命中：
+
+```
+命中率 = ΣcacheReadTokens / ΣinputTokens
+```
+
+> 90%+ 是正常长会话；持续 <70% 说明前缀在反复变（系统提示改动、工具集变化、首条消息差异、温度/参数抖动）。
+
+### 4.4 上下文管理
+
+| type | 关键 data 字段 | 说明 |
+|---|---|---|
+| `compaction/start` | `compactionId` | 压缩开始 |
+| `compaction/summary` | `compactionId,summary` | 摘要正文 → 算长度，判断丢了多少 |
+| `compaction/end` | `compactionId` | 压缩收尾 |
+| `compaction/prune` | `shadowedRange,shadowedSeqs,shadowedTokenCount` | 被动裁剪；被裁剪的 token 数就是"忘掉的历史" |
+
+### 4.5 审批与权限
+
+| type | 关键 data 字段 | 说明 |
+|---|---|---|
+| `approval/asked` | `id,toolName,callId,reason` | 用户被弹窗 |
+| `approval/decided` | `id,outcome`，如 `allowed-once` / `rejected` | **`rejected` 后仍做同类操作 = 硬信号** |
+
+### 4.6 后台任务与子代理
+
+| type | 关键 data 字段 | 说明 |
+|---|---|---|
+| `job/registered` | `jobId,kind,label,toolCall` | 后台任务登记（实测 1650 次，噪声大，只看 failed） |
+| `job/settled` | `jobId,kind,label,startedAt,finishedAt,status`，`status ∈ completed\|failed` | 失败任务是否被处理 |
+| `subagent/descriptor` | `mode,label,provider,agentModel,agentReasoningEffort` | 委派了什么类型的子代理 |
+| `subagent/catalog` | 可用子代理目录 | 判断"能不能委派" |
+| `agent/inbox/spliced` | 子代理消息注入 | 父代理收到子代理结果 |
+| `deliverables/presented` | 交付物 | 产出是否落地 |
+
+### 4.7 用户与消息
+
+| type | 关键 data 字段 | 说明 |
+|---|---|---|
+| `user/message` | `content[]`，元素 `type ∈ text\|image` | **不带 turn**，需按 turn/start 推断 |
+| `system/message` | `content` | 系统注入 |
+| `developer/message` | `content` | 开发者注入 |
+| `agent/inbox/spliced` | 来自其他代理的消息 | 不是用户说的 |
+| `session/title` / `working-directory/change` / `workspace/changes` | — | 标题与目录变更 |
+
+### 4.8 噪声事件（别统计进"对话轮次"）
+
+`session-log-deepseek/delivery-accepted`、`web/deepseek-search-llm-request`、`session/title-llm-request`、`session/end-seed`、`command/run`+`command/done`（permission/compact 类命令）。
+一个 700+ 事件的会话里，真正的"模型-工具"事件可能只有 300 个。
+
+## 5. 计数口径（最容易错的地方）
+
+| 指标 | 正确口径 | 错误口径 |
+|---|---|---|
+| 工具调用数 | `tool/call` 数 | 把 `tool/ptc-dispatch` 加上 |
+| 工具失败率 | `isError=true` 的 result / 关联上的 result | 用正文关键词匹配 |
+| PTC 扇出 | 每个 `rootCallId` 下的 distinct `subCallId` | 用 `tool/call` 算 |
+| 轮次数 | distinct `turn`，优先 `turn/start` | 用 `user/message` 数（一条消息可能是补充说明） |
+| prompt 峰值 | 单次 `inputTokens` 最大值 | 用总 token 累加 |
+| 上下文占用 | 峰值 inputTokens / `request/context.contextWindow` | 猜窗口大小（1M / 200K / 128K 都可能） |
+| 压缩次数 | distinct `compactionId`（`compaction/start`） | 数 `compaction/summary`（可能重试多次） |
+
+## 6. 脚本章节 ↔ 事件映射
+
+运行 `dsh_log_scan.py` 后报告的每一节都来自确定的字段，便于交叉验证：
+
+| 报告章节 | 数据来源 |
+|---|---|
+| 1 规模 | 事件数 / `turn/start` / `step/start` / `assistant/message` / `tool/call` / 失败 result / `tool/ptc-dispatch` / `user/message` |
+| 2 会话与环境 | `session` + `request/header` + `request/context` |
+| 3 样本充分性 | 上述计数与必需事件是否存在 |
+| 4 事件构成 | `type` 直方图（判断日志类型、噪声占比） |
+| 5 工具调用 | `tool/call` + 关联 result 的 `isError` |
+| 6 PTC 扇出 | `tool/ptc-dispatch` 按 `rootCallId` 分组 |
+| 7 上下文与成本 | `assistant/message.usage` + `request/context.contextWindow` |
+| 8 上下文增长曲线 | usage 按时间排序分桶 |
+| 9 轮次概览 / 10 轮次终止 / 11 重试 | `turn/start`+`turn/end.reason`、`llm/retry`、`assistant/attempt` |
+| 12 审批摩擦 | `approval/asked` + `approval/decided` |
+| 13 压缩记录 | `compaction/*` |
+| 14 后台任务 | `job/settled` |
+| 15 子代理与委派 | `subagent/*`、`agent/inbox/spliced`、`delegationDepth>0` |
+| 16 用户消息 | `user/message`（含 kind 分类与相似度） |
+| 17 约束候选 | `system/developer/user/message` 正文的约束句 |
+| 18 重复调用 | `tool/call` 指纹 |
+| 19 冗余读取 / 20 连续单调用步骤 / 21 错误聚类 | 指纹、step 分组、错误归一化 |
+| 22 待复核信号 | 以上各项的硬/软汇总 |
+| 23 时间线长间隔 | 相邻事件 `time` 差 > 60s |
+
+## 7. 版本差异与缺失
+
+- 旧版（v3 及更早）没有 `tool/ptc-dispatch`、`agent/inbox/spliced`、`compaction/prune`，脚本会自动跳过缺失章节。
+- 不同渠道（web / IM）可能不写 `origin`；`--list` 的"来源"列会退化为 `dsh-v4`。
+- 日志被外部工具截断时，尾部可能出现半行 JSON——脚本跳过坏行并在"数据缺口"里报数。
+- 有些会话的 `usage` 完全缺失（早期版本或中断），此时成本章节显示"无数据"而不是 0。

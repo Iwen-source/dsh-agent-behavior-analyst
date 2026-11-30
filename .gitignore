@@ -1,0 +1,26 @@
+# 常见忽略项
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 扫描产物
+reports/
+report*.md
+report*.json
+*.report.md
+
+# 真实日志不要进仓
+*.jsonl
+!examples/*.jsonl
+*.jsonl.zstd
+*.jsonl.gz
+*.zst
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
