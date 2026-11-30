@@ -42,8 +42,7 @@ zstd = ["zstandard>=0.21"]
 dsh-log-scan = "scanlib.cli:main"
 
 [project.urls]
-# 上传到 GitHub 后把 OWNER 改成实际账号（脚本与 README 都不依赖这个地址）
-# Homepage = "https://github.com/<your-name>/dsh-agent-behavior-analyst"  # 发布前填真实地址
+Homepage = "https://github.com/Iwen-source/dsh-agent-behavior-analyst"
 
 [tool.setuptools]
 package-dir = { "" = "scripts" }
