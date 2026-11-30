@@ -770,3 +770,51 @@ class RegressionTests(unittest.TestCase):
         self.assertNotIn("/home/dev", masked)
         self.assertEqual(cli.mask_paths("`examples/a.jsonl`"), "`examples/a.jsonl`")
 
+    def _conflicts_at(self, constraint, target, tool="write"):
+        an = dsh.DshAnalyser()
+        an.compactions[1] = {"id": "c1", "start_line": 100, "end_line": 110, "summary_line": 105}
+        an.calls.append({"name": tool, "args": '{"path": "%s"}' % target, "line": 200, "seq": 198})
+        cons = [{"source": "user", "text": constraint, "line": 10, "seq": 9}]
+        return an._constraint_conflicts(cons)
+
+    def test_r19_positive_instruction_with_unrelated_ban(self):
+        hits = self._conflicts_at(
+            "必须把结果写到 /home/dev/project/output/results.csv 这个路径，不要改动其他文件",
+            "/home/dev/project/output/results.csv")
+        self.assertEqual(hits, [])
+
+    def test_r19_positive_instruction_windows_with_unrelated_ban(self):
+        hits = self._conflicts_at(
+            "必须写到 D:\\out\\results.csv 这个路径，不要改动其他文件", "D:/out/results.csv")
+        self.assertEqual(hits, [])
+
+    def test_r19_negation_scoped_to_its_own_clause(self):
+        hits = self._conflicts_at(
+            "禁止修改 /home/dev/project/data/；结果写到 /home/dev/project/output/clean.csv",
+            "/home/dev/project/output/clean.csv")
+        self.assertEqual(hits, [])
+
+    def test_r19_negation_still_catches_its_path(self):
+        hits = self._conflicts_at(
+            "禁止修改 /home/dev/project/data/；结果写到 /home/dev/project/output/clean.csv",
+            "/home/dev/project/data/x.csv")
+        self.assertEqual([(h["tool"], h["path"]) for h in hits], [("write", "/home/dev/project/data")])
+
+    def test_r06_evidence_uses_prompt_max_and_seq(self):
+        rep = {"usage": {"peak_pct": 90.0, "prompt_max": 90000, "context_window": 100000,
+                         "headroom": 10000, "peak_line": 10, "peak_seq": 9, "peak_turn": 3}}
+        found = rules.r06(rep, dict(rules.DEFAULTS))
+        self.assertIn("90000", found["detail"])
+        anchors = [e.get("anchor") for e in found["evidence"]]
+        self.assertTrue(anchors[0].startswith("L10 event=9"), anchors)
+
+    def test_r07_evidence_carries_summary_seq(self):
+        rep = {"compactions": [{"id": "c1", "start_line": 10, "end_line": 20, "summary_line": 15,
+                                "summary_seq": 14, "summary_chars": 50}]}
+        found = rules.r07(rep, dict(rules.DEFAULTS))
+        self.assertTrue(found["evidence"][0]["anchor"].startswith("L15 event=14"))
+
+    def test_r14_counts_action_word_as_goal(self):
+        rep = {"delegation_calls": [{"spawn": True, "name": "subagent", "line": 10, "seq": 9,
+                                     "args": "你是独立质检员（对应 P2 编程终检）。返回 JSON 结论。"}]}
+        self.assertIsNone(rules.r14(rep, dict(rules.DEFAULTS)))

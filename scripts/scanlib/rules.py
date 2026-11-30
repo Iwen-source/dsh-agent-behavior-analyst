@@ -244,10 +244,11 @@ def r06(rep, th):
         return None
     severity = "high" if peak >= th["context_pct_high"] * 100 else "medium"
     detail = ("单轮 prompt 峰值 %d token，占窗口 %.1f%%。上下文越满，模型对新信息的注意力越分散，"
-              "也越容易触发压缩或截断。" % (usage.get("peak_prompt") or 0, peak))
+              "也越容易触发压缩或截断。" % (usage.get("prompt_max") or 0, peak))
+    turn_note = "（第 %s 轮）" % usage["peak_turn"] if usage.get("peak_turn") else ""
     return _f("R06", severity, "上下文健康", "上下文占用 %.1f%%" % peak, detail,
-              [_ev(usage.get("peak_line"), "峰值 %d token（第 %s 轮）"
-                   % (usage.get("peak_prompt") or 0, usage.get("peak_turn") or "?")),
+              [_ev(usage.get("peak_line"), "峰值 %d token%s"
+                   % (usage.get("prompt_max") or 0, turn_note), usage.get("peak_seq")),
                _ev(usage.get("peak_line"), "窗口 %d token，余量 %d token"
                    % (usage.get("context_window") or 0, usage.get("headroom") or 0))],
               {"kind": "config", "text": "先把压缩/截断阈值降低到窗口的 60–70%；"
@@ -267,7 +268,8 @@ def r07(rep, th):
         evidence.append(_ev(item.get("summary_line"),
                             "压缩 #%s：摘要 %d 字（L%s–L%s，摘要行 L%s）"
                             % (item["id"], item.get("summary_chars", 0), item.get("start_line"),
-                               item.get("end_line"), item.get("summary_line"))))
+                               item.get("end_line"), item.get("summary_line")),
+                            item.get("summary_seq")))
     return _f("R07", "medium", "上下文健康",
               "压缩次数 %d，其中摘要过短 %d 次" % (len(compactions), len(thin)),
               "压缩摘要太短会丢掉后续还需要的约束与中间结论；次数太多说明单轮灌入量偏大。",
@@ -354,15 +356,27 @@ def r12(rep, th):
     if len(users) < th["constraint_overload"]:
         return None
     chars = rep["counts"].get("system_prompt_chars") or 0
+    per_line = {}
+    for item in users:
+        per_line[item.get("line")] = per_line.get(item.get("line"), 0) + 1
+    spec_group = max(per_line.values()) if per_line else 0
     detail = "用户侧硬约束 %d 条" % len(users)
     if chars:
         detail += "，系统提示词 %d 字符" % chars
-    return _f("R12", "medium", "提示词失效", "约束密度过高",
+    severity = "medium"
+    if spec_group >= 8:
+        severity = "low"
+        detail += "（其中 %d 条来自同一条消息，更像一份任务说明书；这是规格不是冗余约束）" % spec_group
+    patch_text = "按“必须/优先/禁止”三档重写约束，合并同类项，总数控制在 8 条以内。"
+    if spec_group >= 8:
+        patch_text = ("把这份较长的任务说明书存成文件（如 REQUIREMENTS.md）并在会话里引用，"
+                      "只把当轮必须遵守的 3–5 条放进提示词；不要为了“条数达标”删掉真实需求。")
+    return _f("R12", severity, "提示词失效", "约束密度过高",
               detail + "。约束越多，模型越容易选择性遵守，且互相冲突时无法判断优先级。"
               "只看用户侧条数：系统提示词大是注入成本问题，不该算成\"约束过多\"。",
               [_ev(item["line"], "%s（%s）" % (item["text"], item["source"]), item.get("seq"))
                for item in (rep.get("constraints") or [])[:3]],
-              {"kind": "prompt", "text": "按“必须/优先/禁止”三档重写约束，合并同类项，总数控制在 8 条以内。"},
+              {"kind": "prompt", "text": patch_text},
               "重跑后用户侧约束 ≤ %d 条" % th["constraint_overload"],
               confidence="E2")
 
@@ -400,7 +414,9 @@ SPAWN_STRUCTURE = ("目标", "任务", "输入", "输出", "验收", "格式", "
 
 
 SPAWN_SLOTS = {
-    "目标": ("目标", "任务", "要做什么", "goal", "objective", "purpose"),
+    "目标": ("目标", "任务", "要做什么", "goal", "objective", "purpose",
+             "质检", "复核", "审查", "审阅", "终检", "验收", "评估", "检查",
+             "审计", "复盘", "排查", "诊断", "分析", "统计", "整理", "提取"),
     "输入": ("输入", "材料", "日志", "文件", "路径", "目录", "input", "source", "读取", "参考"),
     "输出": ("输出", "产出", "返回", "格式", "报告", "结论", "表格", "字段", "清单", "output", "format", "deliverable"),
     "验收": ("验收", "标准", "测试", "至少", "不超过", "必须包含", "检查", "判定", "acceptance", "criteria", "verify", "pass"),

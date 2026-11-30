@@ -103,7 +103,7 @@ def mask_paths(text):
 
 
 def mask_path(value, keep=2):
-    """把绝对路径压成 `盘符\...\末两级`，用于可直接分享的自检输出。"""
+    r"""把绝对路径压成 `盘符\...\末两级`，用于可直接分享的自检输出。"""
     text = str(value or "")
     if not text:
         return text

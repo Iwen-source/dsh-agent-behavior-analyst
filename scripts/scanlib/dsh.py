@@ -73,6 +73,14 @@ NEGATION_RE = re.compile(
     r"\bdo not\b|\bdon't\b|\bnever\b|\bmust not\b|\bforbidden\b|\bavoid\b)",
     re.I,
 )
+CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！!？?\n]+")
+NEG_SCOPE_CHARS = 40
+PATH_TOKEN_RE = re.compile(
+    r"([A-Za-z]:[\\/][^\s\"'`;,|)]+"
+    r"|/[\w.\-/]+"
+    r"|[\w.-]+(?:[/\\][\w.-]+)+"
+    r"|[\w.-]+[/\\](?=[\s，。；、,;]|$))")
+
 ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s\"'`;,|)]+")
 REL_PATH_RE = re.compile(r"(?<![\w:/\\])[\w.-]+(?:[/\\][\w.-]+)+")
 
@@ -583,6 +591,7 @@ class DshAnalyser:
             peak = max(self.usage, key=lambda u: u["prompt"])
             usage_view["peak_line"] = peak["line"]
             usage_view["peak_seq"] = peak.get("seq")
+            usage_view["peak_turn"] = peak.get("turn")
         window = int(self.model.get("context_window") or 0)
         usage_view["context_window"] = window
         usage_view["peak_pct"] = (round(100.0 * usage_view["prompt_max"] / window, 1)
@@ -898,31 +907,54 @@ class DshAnalyser:
         return p.rstrip("/")
 
     @classmethod
-    def _constraint_paths(cls, text):
-        """从约束句里抽出被点名的路径；目录路径统一补 `/` 便于前缀匹配。"""
-        found = []
-        for raw in ABS_PATH_RE.findall(text or ""):
-            found.append(raw)
-        if not found:
-            found = REL_PATH_RE.findall(text or "")
+    def _norm_tokens(cls, tokens):
+        """把原始路径 token 归一化；目录统一补 `/` 便于前缀匹配。"""
         out = []
-        for raw in found:
+        for raw in tokens:
             norm = cls._norm_path(raw)
             if len(norm) < 3:
                 continue
             looks_dir = raw.endswith(("/", "\\")) or "." not in norm.rsplit("/", 1)[-1]
             if looks_dir and not norm.endswith("/"):
                 norm += "/"
-            out.append(norm)
+            if norm not in out:
+                out.append(norm)
         return out
+
+    @classmethod
+    def _constraint_paths(cls, text):
+        """约束句里出现的全部路径（不区分肯定/否定），用于"写到了约束合法路径"的核对。"""
+        return cls._norm_tokens([m.group(1) for m in PATH_TOKEN_RE.finditer(text or "")])
+
+    @classmethod
+    def _forbidden_paths(cls, text):
+        """只返回"否定词作用范围内"的路径。
+
+        按标点切子句，否定词与路径必须同子句、且否定词在路径之前 40 字内。
+        这样 `必须写到 X 这个路径，不要改动其他文件` 不会把 X 当成禁止目标；
+        `禁止修改 data/；结果写到 output/clean.csv` 也不会把 clean.csv 当成禁止目标。
+        """
+        scoped = []
+        for clause in CLAUSE_SPLIT_RE.split(text or ""):
+            clause = clause.strip()
+            if not clause:
+                continue
+            negs = [m.start() for m in NEGATION_RE.finditer(clause)]
+            if not negs:
+                continue
+            for match in PATH_TOKEN_RE.finditer(clause):
+                pos = match.start()
+                if any(0 <= pos - neg <= NEG_SCOPE_CHARS for neg in negs):
+                    scoped.append(match.group(1))
+        return cls._norm_tokens(scoped)
 
     def _constraint_conflicts(self, constraints):
         """压缩后出现违反压缩前"否定型"约束的写操作（E1）。
 
         两条前置条件缺一不可，否则会把"遵守指令"判成"违反约束"：
-        1. 约束句必须是否定语义（禁止/不得/不要/never/do not…）；"必须写到 X"不是禁令。
-        2. 只有"命中约束点名的路径"才算：路径两侧都做归一化（去 JSON 转义、
-           统一成 /、Windows 盘符小写），目录约束按前缀匹配。
+        1. 只有"否定词作用范围内"的路径才是禁止目标（见 `_forbidden_paths`：
+           按标点切子句、否定词必须在同一子句且位于路径之前 40 字内）；
+        2. 只有写操作命中该路径（归一化后前缀匹配）才算。
         """
         write_tools = {"write", "edit", "delete", "remove", "rm", "mv", "move",
                        "rename", "apply_patch", "multi_edit", "write_file"}
@@ -940,9 +972,7 @@ class DshAnalyser:
             for item in users:
                 if item["line"] >= start_line:
                     continue
-                if not NEGATION_RE.search(item["text"] or ""):
-                    continue
-                paths = self._constraint_paths(item["text"])
+                paths = self._forbidden_paths(item["text"])
                 if not paths:
                     continue
                 for call in self.calls:
