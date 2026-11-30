@@ -286,6 +286,36 @@ class RuleTests(unittest.TestCase):
                           "longest_readonly_window": None}}
         self.assertIsNone(rules.r13(rules._normalise(rep), dict(rules.DEFAULTS)))
 
+    def test_r19_flags_missing_constraint_after_compaction(self):
+        rep = {"format": "dsh-v4", "counts": {"events": 100, "tool_calls": 10},
+               "compaction_risks": [{"compaction": "c1", "start_line": 10,
+                                     "summary_line": 12, "constraint_line": 5,
+                                     "kept": 0.0, "text": "禁止修改 data/ 下的原始文件"}]}
+        out = rules.r19(rules._normalise(rep), dict(rules.DEFAULTS))
+        self.assertIsNotNone(out)
+        self.assertEqual(out["severity"], "medium")
+        self.assertEqual(out["confidence"], "E3")
+
+    def test_r19_silent_without_risk(self):
+        rep = {"format": "dsh-v4", "counts": {"events": 100, "tool_calls": 10},
+               "compaction_risks": []}
+        self.assertIsNone(rules.r19(rules._normalise(rep), dict(rules.DEFAULTS)))
+
+    def test_compaction_risk_keeps_constraint_when_summary_mentions_it(self):
+        analyser = dsh.DshAnalyser()
+        constraint = {"source": "user", "line": 5,
+                      "text": "禁止修改 data/ 下的原始文件"}
+        analyser.compactions["c1"] = {
+            "id": "c1", "start_line": 10, "summary_line": 12,
+            "summary_text": "用户要求：禁止修改 data/ 下的原始文件，其余可自由处理。"}
+        self.assertEqual(analyser._compaction_risks([constraint]), [])
+        analyser.compactions["c2"] = {
+            "id": "c2", "start_line": 10, "summary_line": 12,
+            "summary_text": "讨论烹饪与天气。"}
+        risks = analyser._compaction_risks([constraint])
+        self.assertEqual(len(risks), 1)
+        self.assertLess(risks[0]["kept"], 0.5)
+
     def test_thresholds_are_overridable(self):
         relaxed = rules.evaluate(dict(self.report), {"error_rate_high": 0.9})
         r01 = [item for item in relaxed["findings"] if item["id"] == "R01"][0]
