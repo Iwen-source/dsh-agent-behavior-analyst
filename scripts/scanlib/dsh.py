@@ -42,6 +42,8 @@ USER_KIND_PATTERNS = (
         r"以下是(?:本轮|压缩摘要|对话摘要)|以下是压缩|Conversation summary|"
         r"Summary of the conversation|本段对话的摘要|压缩摘要[：:]|可用技能)", re.I)),
     ("attachment", re.compile(r"^\s*<path>[^<]{1,400}</path>\s*<type>[^<]{1,40}</type>", re.I)),
+    ("notice", re.compile(r"^\s*\[(?:background job|model changed|time sampled|working directory|"
+                          r"approval|plan mode)", re.I)),
     ("agent", re.compile(r"^\s*Agent\s+\S+\s+sent a message", re.I)),
 )
 
@@ -123,6 +125,41 @@ def _p95(values):
     return ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))]
 
 
+def _as_int(value, default=0):
+    """把日志里的任意值安全转成 int：字符串数字可用，坏值回退默认值。"""
+    try:
+        if isinstance(value, bool):
+            return int(value)
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _key(value, default=None):
+    """把任意 JSON 值转成可哈希的键；列表/字典转成截断的 JSON 字符串。"""
+    if value is None:
+        return default
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)[:120]
+    except (TypeError, ValueError):
+        return str(value)[:120]
+
+
+def _pair_sort_key(pair):
+    """(turn, step) 可能混着数字和字符串，给一个全序，避免排序时 TypeError。"""
+    def part(value):
+        if value is None:
+            return (-1, 0)
+        if isinstance(value, bool):
+            return (1, int(value))
+        if isinstance(value, (int, float)):
+            return (0, value)
+        return (2, str(value))
+    return (part(pair[0]), part(pair[1]))
+
+
 class DshAnalyser:
     def __init__(self):
         self.counts = Counter()
@@ -158,13 +195,15 @@ class DshAnalyser:
         self._last_time = None
         self._last_time_line = None
         self._last_type = None
+        self._last_line = None
         self._sys_prompt_chars = 0
 
     # ------------------------------------------------------------------ feed
     @staticmethod
     def _is_wait_after(etype):
-        """这几类事件之后的静默是"等下一轮/等审批"，不是空转。"""
-        return etype in {"turn/end", "session/end-seed", "approval/asked"}
+        """这几类事件之后的静默是"等下一轮/等审批/等用户"，不是空转。"""
+        return etype in {"turn/end", "session/end-seed", "approval/asked", "approval/policy",
+                         "command/done", "agent-preset/selected", "job/settled"}
 
     def feed(self, ev):
         etype, data, seq, ts = event_meta(ev)
@@ -187,6 +226,7 @@ class DshAnalyser:
             self._last_time = ts
             self._last_time_line = line
         self._last_type = etype
+        self._last_line = line
 
         turn = data.get("turn") if isinstance(data.get("turn"), int) else None
         if etype in ("turn/start", "turn/end", "user/message"):
@@ -208,7 +248,7 @@ class DshAnalyser:
 
     def _h_request_context(self, data, line, seq, ts, turn):
         if data.get("contextWindow"):
-            self.model["context_window"] = data.get("contextWindow")
+            self.model["context_window"] = _as_int(data.get("contextWindow"))
         if data.get("provider"):
             self.model.setdefault("provider", data.get("provider"))
         if data.get("model"):
@@ -229,9 +269,15 @@ class DshAnalyser:
                 for t in tools)[:80] if all(isinstance(t, dict) for t in tools) else None
 
     def _h_tool_call(self, data, line, seq, ts, turn):
-        name = data.get("name") or "?"
+        name = str(_key(data.get("name"), "?"))
         args = data.get("arguments")
-        args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+        if isinstance(args, str):
+            args_text = args
+        else:
+            try:
+                args_text = json.dumps(args, ensure_ascii=False)
+            except (TypeError, ValueError):
+                args_text = str(args)
         fp = fingerprint(name, args)
         bad_args = False
         if isinstance(args, str) and args.strip().startswith(("{", "[")):
@@ -241,7 +287,7 @@ class DshAnalyser:
                 bad_args = True
         self.calls.append({
             "line": line, "seq": seq, "turn": turn, "step": data.get("step"),
-            "call_id": data.get("callId"), "name": name, "fp": fp,
+            "call_id": _key(data.get("callId")), "name": name, "fp": fp,
             "args": clip(args_text, 200), "bad_args": bad_args,
         })
         if name in DELEGATION_TOOLS:
@@ -250,7 +296,7 @@ class DshAnalyser:
                 "spawn": name in SPAWN_TOOLS,
                 "args": clip(str(args_text), 4000),
             })
-        key = (turn, data.get("step"))
+        key = (_key(turn), _key(data.get("step")))
         step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
                                            "end": None, "names": []})
         step["calls"] += 1
@@ -260,8 +306,8 @@ class DshAnalyser:
 
     def _h_tool_result(self, data, line, seq, ts, turn):
         message = data.get("message") if isinstance(data.get("message"), dict) else data
-        call_id = (message.get("toolCallId") or data.get("toolCallId")
-                   or data.get("callId") or message.get("callId"))
+        call_id = _key(message.get("toolCallId") or data.get("toolCallId")
+                       or data.get("callId") or message.get("callId"))
         is_error = message.get("isError")
         if is_error is None:
             is_error = data.get("isError")
@@ -276,11 +322,12 @@ class DshAnalyser:
         }
 
     def _ptc_entry(self, data, line):
-        key = (data.get("rootCallId"), data.get("subCallId") or data.get("callId") or line)
+        key = (str(_key(data.get("rootCallId"), "")),
+               str(_key(data.get("subCallId") or data.get("callId"), line)))
         entry = self.ptc.setdefault(key, {
-            "line": line, "root": data.get("rootCallId"), "sub": data.get("subCallId"),
-            "name": data.get("name") or "?", "is_error": False,
-            "parent": data.get("parentCallId"),
+            "line": line, "root": key[0], "sub": key[1],
+            "name": str(_key(data.get("name"), "?")), "is_error": False,
+            "parent": _key(data.get("parentCallId")),
         })
         return entry
 
@@ -296,13 +343,13 @@ class DshAnalyser:
         usage = data.get("usage")
         if not isinstance(usage, dict):
             return
-        inp = int(usage.get("inputTokens") or 0)
-        read = int(usage.get("cacheReadTokens") or 0)
-        write = int(usage.get("cacheWriteTokens") or 0)
-        out = int(usage.get("outputTokens") or 0)
-        total = int(usage.get("totalTokens") or 0) or (inp + read + write + out)
+        inp = _as_int(usage.get("inputTokens"))
+        read = _as_int(usage.get("cacheReadTokens"))
+        write = _as_int(usage.get("cacheWriteTokens"))
+        out = _as_int(usage.get("outputTokens"))
+        total = _as_int(usage.get("totalTokens")) or (inp + read + write + out)
         self.usage.append({
-            "line": line, "seq": seq, "turn": data.get("turn", turn), "step": data.get("step"),
+            "line": line, "seq": seq, "turn": _key(data.get("turn", turn)), "step": _key(data.get("step")),
             "input": inp, "cache_read": read, "cache_write": write, "output": out,
             "prompt": inp + read + write, "total": total,
         })
@@ -340,17 +387,18 @@ class DshAnalyser:
 
     def _h_approval_asked(self, data, line, seq, ts, turn):
         self.approvals_asked.append({
-            "line": line, "seq": seq, "id": data.get("id"), "tool": data.get("toolName") or "?",
+            "line": line, "seq": seq, "id": _key(data.get("id"), line),
+            "tool": str(_key(data.get("toolName"), "?")),
             "call_id": data.get("callId"), "reason": clip(str(data.get("reason") or ""), 160),
         })
 
     def _h_approval_decided(self, data, line, seq, ts, turn):
-        self.approvals_decided[data.get("id")] = {
+        self.approvals_decided[_key(data.get("id"), line)] = {
             "line": line, "seq": seq, "outcome": data.get("outcome") or "?",
         }
 
     def _compaction(self, data, line):
-        cid = data.get("compactionId") or line
+        cid = _key(data.get("compactionId"), line)
         return self.compactions.setdefault(cid, {
             "id": cid, "start_line": line, "start_seq": None,
             "end_line": None, "end_seq": None,
@@ -377,12 +425,12 @@ class DshAnalyser:
     def _h_compaction_prune(self, data, line, seq, ts, turn):
         region = data.get("shadowedRange") or {}
         self.prunes.append({
-            "line": line, "seq": seq, "tokens": int(data.get("shadowedTokenCount") or 0),
+            "line": line, "seq": seq, "tokens": _as_int(data.get("shadowedTokenCount")),
             "seqs": region.get("seqs") if isinstance(region, dict) else None,
         })
 
     def _h_job_settled(self, data, line, seq, ts, turn):
-        self.jobs[data.get("jobId")] = {
+        self.jobs[_key(data.get("jobId"), line)] = {
             "line": line, "seq": seq, "kind": data.get("kind"),
             "label": clip(str(data.get("label") or ""), 120),
             "status": data.get("status"), "started": data.get("startedAt"),
@@ -398,7 +446,7 @@ class DshAnalyser:
         })
 
     def _h_turn_start(self, data, line, seq, ts, turn):
-        t = data.get("turn")
+        t = _key(data.get("turn"))
         if t is None:
             return
         entry = self.turns.setdefault(t, {"turn": t, "start_line": line, "end_line": None,
@@ -412,7 +460,7 @@ class DshAnalyser:
             self.turn_order.append(t)
 
     def _h_turn_end(self, data, line, seq, ts, turn):
-        t = data.get("turn")
+        t = _key(data.get("turn"))
         if t is None:
             return
         entry = self.turns.setdefault(t, {"turn": t, "start_line": line, "end_line": None,
@@ -423,7 +471,7 @@ class DshAnalyser:
         entry["reason"] = reason.get("kind") if isinstance(reason, dict) else str(reason)
 
     def _h_step_start(self, data, line, seq, ts, turn):
-        key = (data.get("turn", turn), data.get("step"))
+        key = (_key(data.get("turn", turn)), _key(data.get("step")))
         step = self.steps.setdefault(key, {"calls": 0, "line": line, "seq": seq,
                                            "start": ts, "end": None, "names": []})
         if step["start"] is None:
@@ -431,15 +479,36 @@ class DshAnalyser:
         step.setdefault("seq", seq)
 
     def _h_step_end(self, data, line, seq, ts, turn):
-        key = (data.get("turn", turn), data.get("step"))
+        key = (_key(data.get("turn", turn)), _key(data.get("step")))
         step = self.steps.setdefault(key, {"calls": 0, "line": line, "seq": seq,
                                            "start": ts, "end": None, "names": []})
         step["end"] = ts
         step.setdefault("seq", seq)
 
+    @staticmethod
+    def _kind_from_source(data):
+        """日志自己标了来源：source.kind=user 才是用户，其余都是运行时注入。
+
+        真实会话里 user/message 的 source.kind 见过：user / tool-jobs / time-context /
+        runtime-context / skill-catalog / ptc-mode / plugin:memsearch / user-approval /
+        subagent-settled / agent-message / model-selection / compact-checkpoint / plan-mode /
+        ccd-clear / agent-instructions / working-directory。只按文本猜会把这些当成用户意图。
+        """
+        source = data.get("source")
+        if not isinstance(source, dict):
+            return None
+        kind = source.get("kind")
+        if not isinstance(kind, str) or not kind:
+            return None
+        if kind == "user":
+            return "user"
+        if kind in ("agent-message", "agent", "subagent-settled"):
+            return "agent"
+        return "injected"
+
     def _h_user_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("content") or data.get("message") or data.get("text"))
-        kind = classify_user_text(text)
+        kind = self._kind_from_source(data) or classify_user_text(text)
         self.user_kinds[kind] += 1
         if kind == "injected":
             self.injected_chars += len(text)
@@ -552,6 +621,14 @@ class DshAnalyser:
                     stat["first_error"] = {"line": result["line"], "seq": result.get("seq"),
                                            "text": clip(result["text"], 160)}
 
+        # 未配对的调用里，如果最后一条事件就是它自己，说明会话还在跑（结果尚未落盘），
+        # 这不是日志损坏，单独记成 in_flight，避免把"正在执行"报成"缺结果"。
+        in_flight = 0
+        if self._last_type == "tool/call" and self._last_line is not None:
+            in_flight = sum(1 for c in self.calls
+                            if c["call_id"] not in self.results and c["line"] == self._last_line)
+            unpaired = max(0, unpaired - in_flight)
+
         # 结果无对应调用：本地计数，不修改实例状态（report 必须可重复调用）
         results_without_call = sum(1 for cid in self.results if cid not in call_by_id)
 
@@ -585,6 +662,7 @@ class DshAnalyser:
             "output_median": _median(outputs),
             "cache_read_total": cache_read,
             "cache_write_total": sum(u["cache_write"] for u in self.usage),
+            "prompt_total": prompt_all,
             "hit_pct": round(100.0 * cache_read / prompt_all, 1) if prompt_all else 0.0,
         }
         if self.usage:
@@ -592,7 +670,7 @@ class DshAnalyser:
             usage_view["peak_line"] = peak["line"]
             usage_view["peak_seq"] = peak.get("seq")
             usage_view["peak_turn"] = peak.get("turn")
-        window = int(self.model.get("context_window") or 0)
+        window = _as_int(self.model.get("context_window"))
         usage_view["context_window"] = window
         usage_view["peak_pct"] = (round(100.0 * usage_view["prompt_max"] / window, 1)
                                   if window else None)
@@ -655,8 +733,7 @@ class DshAnalyser:
         # 只读串行窗口：连续多步每步只调一次只读工具（可并行却没并行）
         windows = []
         current = []
-        for key in sorted(self.steps, key=lambda k: (k[0] if k[0] is not None else -1,
-                                                     k[1] if k[1] is not None else -1)):
+        for key in sorted(self.steps, key=_pair_sort_key):
             step = self.steps[key]
             names = step.get("names") or []
             if step["calls"] == 1 and names and names[0] in READONLY_TOOLS:
@@ -722,14 +799,16 @@ class DshAnalyser:
             if user.get("kind") != "user" or len(user["text"]) < 24:
                 continue
             key = re.sub(r"\s+", "", user["text"]).lower()
-            for line, seq, other in seen[-50:]:
+            for line, seq, other, other_text in seen[-50:]:
                 ratio = difflib.SequenceMatcher(None, key, other).ratio()
                 if ratio >= 0.80:
                     repeats.append({"from_line": line, "to_line": user["line"],
                                     "from_seq": seq, "to_seq": user.get("seq"),
+                                    "from_text": clip(other_text, 140),
+                                    "to_text": clip(user["text"], 140),
                                     "similarity": round(ratio, 2)})
                     break
-            seen.append((user["line"], user.get("seq"), key))
+            seen.append((user["line"], user.get("seq"), key, user["text"]))
 
         read_repeats = [row for row in loops if row["name"] in READ_TOOLS]
 
@@ -738,12 +817,19 @@ class DshAnalyser:
         constraint_conflicts = self._constraint_conflicts(constraints)
 
         types = self.event_types
-        missing = sorted(t for t in EXPECTED_TYPES if not types.get(t))
+        # 只把"本该有却整段缺失"的结构性事件算成缺事件：小样本会话（几十条）本来就可能
+        # 没有工具调用，报"缺 tool/call"是噪音；这类判断交给 R18（样本不足）。
+        missing = []
+        if self.counts["events"] >= 50:
+            for expected in ("turn/start", "turn/end", "assistant/message"):
+                if not types.get(expected):
+                    missing.append(expected)
         integrity = {
             "event_types": len(types),
             "seq_breaks": self.seq_breaks,
             "results_without_call": results_without_call,
             "calls_without_result": unpaired,
+            "in_flight": in_flight,
             "duplicate_results": self.counts.get("duplicate_results", 0),
             "bad_arguments": sum(1 for c in self.calls if c["bad_args"]),
             "missing_expected": missing,
@@ -785,7 +871,8 @@ class DshAnalyser:
                 "result_bytes_median": _median(sizes), "result_bytes_p95": _p95(sizes),
                 "system_prompt_chars": self._sys_prompt_chars,
                 "user_messages": self.user_kinds.get("user", 0),
-                "injected_messages": self.user_kinds.get("injected", 0),
+                "injected_messages": sum(v for k, v in self.user_kinds.items()
+                                      if k not in ("user", "agent")),
                 "agent_messages": self.user_kinds.get("agent", 0),
                 "attachment_messages": self.user_kinds.get("attachment", 0),
                 "waiting_gaps": sum(1 for gap in self.gaps if gap.get("waiting")),

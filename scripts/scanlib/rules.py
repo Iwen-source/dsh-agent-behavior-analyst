@@ -195,14 +195,18 @@ def r04(rep, th):
     if not aborted or not turns:
         return None
     min_turns = th["min_turns_abort"]
-    if turns < min_turns:
+    small_sample = turns < min_turns
+    if small_sample and aborted < 2:
         return None
     # 空轮（没有 LLM 调用的中止）不计入分母，也不作为主证据
     rows = [row for row in rep["turns"] if row["reason"] == "aborted"][:3]
     ratio = aborted / turns
     if ratio < th["aborted_pct"]:
         return None
-    severity = "high" if ratio >= th["aborted_pct"] * 2 and turns >= 20 else "medium"
+    if small_sample:
+        severity = "low"
+    else:
+        severity = "high" if ratio >= th["aborted_pct"] * 2 and turns >= 20 else "medium"
     return _f("R04", severity, "目标漂移", "%d/%d 轮被中止" % (aborted, turns),
               "中止轮意味着任务没有完成就被切断：可能是用户打断、超时、或模型自己放弃。"
               "要区分“用户主动叫停”和“跑到一半卡住”，只能看中止前最后一个动作。"
@@ -247,10 +251,11 @@ def r06(rep, th):
               "也越容易触发压缩或截断。" % (usage.get("prompt_max") or 0, peak))
     turn_note = "（第 %s 轮）" % usage["peak_turn"] if usage.get("peak_turn") else ""
     return _f("R06", severity, "上下文健康", "上下文占用 %.1f%%" % peak, detail,
-              [_ev(usage.get("peak_line"), "峰值 %d token%s"
-                   % (usage.get("prompt_max") or 0, turn_note), usage.get("peak_seq")),
-               _ev(usage.get("peak_line"), "窗口 %d token，余量 %d token"
-                   % (usage.get("context_window") or 0, usage.get("headroom") or 0))],
+              [_ev(usage.get("peak_line"),
+                   "峰值 %d token%s；窗口 %d token，余量 %d token"
+                   % (usage.get("prompt_max") or 0, turn_note,
+                      usage.get("context_window") or 0, usage.get("headroom") or 0),
+                   usage.get("peak_seq"))],
               {"kind": "config", "text": "先把压缩/截断阈值降低到窗口的 60–70%；"
                                          "再把大段读取改为落盘+摘要，避免一次性灌满。"},
               "重跑后单轮 prompt 峰值 < 窗口的 %.0f%%" % (th["context_pct_medium"] * 100))
@@ -288,9 +293,9 @@ def r08(rep, th):
     return _f("R08", "medium", "成本", "缓存命中率仅 %s%%" % int(usage["hit_pct"]),
               "命中率低意味着每轮都在重付前缀成本。常见原因：每轮改动系统提示词、工具列表顺序变化、"
               "或在 prompt 前部插入时间戳/随机内容。",
-              [_ev(None, "样本 %d，命中 %d tokens / prompt %d tokens"
+              [_ev(None, "样本 %d，命中 %d tokens / prompt 合计 %d tokens（命中率 %.1f%%）"
                    % (usage["samples"], usage["cache_read_total"],
-                      usage["cache_read_total"] * 100 // max(1, int(usage["hit_pct"]))))],
+                      usage.get("prompt_total") or 0, usage["hit_pct"]))],
               {"kind": "config", "text": "把易变内容移到 prompt 末尾；固定系统提示词与工具集，避免每轮重建前缀。"},
               "重跑后命中率 ≥ %d%%" % int(th["cache_hit_low"] * 100),
               confidence="E2")
@@ -342,11 +347,13 @@ def r11(rep, th):
               "重复出现通常不是用户啰嗦，而是模型在两次之间偏离了该要求。"
               "判断依据只用真实用户输入，已排除 system-reminder 与代理消息。"
               % (len(repeats) + 1, worst["similarity"], worst["from_line"], worst["to_line"]),
-              [_ev(worst["from_line"], "首次交代", worst.get("from_seq")),
-               _ev(worst["to_line"], "再次交代（相似度 %.2f）" % worst["similarity"],
+              [_ev(worst["from_line"], "首次交代：%s" % (worst.get("from_text") or "（原文未保留）"),
+                   worst.get("from_seq")),
+               _ev(worst["to_line"], "再次交代（相似度 %.2f）：%s"
+                   % (worst["similarity"], worst.get("to_text") or "（原文未保留）"),
                    worst.get("to_seq"))],
               {"kind": "prompt", "text": "把该要求写成一条带判据的硬约束，并在每轮开始复述一次。"},
-              "重跑后不再出现相似度 ≥ 0.85 的重复要求",
+              "重跑后不再出现相似度 ≥ 0.80 的重复要求",
               confidence="E2")
 
 
@@ -364,18 +371,21 @@ def r12(rep, th):
     if chars:
         detail += "，系统提示词 %d 字符" % chars
     severity = "medium"
+    title = "约束密度过高"
     if spec_group >= 8:
         severity = "low"
-        detail += "（其中 %d 条来自同一条消息，更像一份任务说明书；这是规格不是冗余约束）" % spec_group
+        title = "约束集中在同一份说明书（%d 条）" % spec_group
+        detail += "（其中 %d 条来自同一条消息，更像一份任务说明书；这是规格，不是冗余约束）" % spec_group
     patch_text = "按“必须/优先/禁止”三档重写约束，合并同类项，总数控制在 8 条以内。"
     if spec_group >= 8:
         patch_text = ("把这份较长的任务说明书存成文件（如 REQUIREMENTS.md）并在会话里引用，"
                       "只把当轮必须遵守的 3–5 条放进提示词；不要为了“条数达标”删掉真实需求。")
-    return _f("R12", severity, "提示词失效", "约束密度过高",
-              detail + "。约束越多，模型越容易选择性遵守，且互相冲突时无法判断优先级。"
+    return _f("R12", severity, "提示词失效", title,
+              detail + "。约束越多，模型越容易选择性遵守；真正的风险是后半程漏掉其中几条，"
+              "而不是这些要求本身互相矛盾。"
               "只看用户侧条数：系统提示词大是注入成本问题，不该算成\"约束过多\"。",
               [_ev(item["line"], "%s（%s）" % (item["text"], item["source"]), item.get("seq"))
-               for item in (rep.get("constraints") or [])[:3]],
+               for item in users[:3]],
               {"kind": "prompt", "text": patch_text},
               "重跑后用户侧约束 ≤ %d 条" % th["constraint_overload"],
               confidence="E2")
@@ -389,6 +399,8 @@ def r13(rep, th):
     占比高是正常形态，用它报"没并行"会变成全员误报。
     """
     serial = rep["serial"]
+    if (rep.get("adequacy") or {}).get("verdict") == "insufficient":
+        return None
     longest = serial.get("longest_readonly_window") or {}
     length = longest.get("length") or 0
     if length < 4:
@@ -448,7 +460,7 @@ def r14(rep, th):
                     % (call["name"], (call.get("args") or "")[:60].replace("\n", " "),
                        "、".join(missing)), seq=call.get("seq"))
                 for call, missing, _hard in weak[:6]]
-    return _f("R14", severity, "子代理协作", "委派提示词缺结构（%d/%d 次）" % (len(weak), len(calls)),
+    return _f("R14", severity, "子代理", "委派提示词缺结构（%d/%d 次）" % (len(weak), len(calls)),
               "委派提示词没有把目标、输出格式与验收标准写清时，子代理只能自己猜，"
               "常见结果是返回一篇散文或做了错误的范围；父代理再花一轮返工。",
               evidence,
@@ -477,6 +489,8 @@ def r15(rep, th):
 
 # ----------------------------------------------------------------- R16 idle
 def r16(rep, th):
+    if (rep.get("adequacy") or {}).get("verdict") == "insufficient":
+        return None
     gaps = rep.get("gaps") or []
     big = [gap for gap in gaps
            if gap["ms"] >= th["idle_gap_ms"] and not gap.get("resume")

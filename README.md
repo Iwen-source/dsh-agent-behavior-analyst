@@ -191,7 +191,7 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 82 条回归测试
+    └── test_scan.py               # 92 条回归测试
 ```
 
 ## 开发与测试
@@ -201,7 +201,9 @@ python -m unittest discover -s tests -v     # 66 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
-测试覆盖：约束冲突（正向/否定/Windows 路径/C 盘与 Unix 都覆盖）、父子会话关联（parentSession 优先、不串号）、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、R14 四槽位、半截报告不崩、CJK 表格对齐、章节号连续、--no-timestamp、--list 排序、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
+测试覆盖：约束冲突（正向/否定/Windows 路径/C 盘与 Unix 都覆盖）、父子会话关联（parentSession 优先、不串号）、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、R14 四槽位、半截报告不崩、CJK 表格对齐、章节号连续、--no-timestamp、--list 排序、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离、用户消息来源分类（system-reminder / tool-jobs 通知 / 代理消息都不算用户）、在途调用不算日志损坏、小样本不报缺事件、R16 等待判据。
+
+扫描自己正在跑的会话时，最后一条 `tool/call` 还没有结果属于"在途"，报告会在"诊断边界"表里单列，不计入日志损坏。
 
 ## 设计原则
 

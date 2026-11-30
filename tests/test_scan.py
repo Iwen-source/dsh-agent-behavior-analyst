@@ -818,3 +818,135 @@ class RegressionTests(unittest.TestCase):
         rep = {"delegation_calls": [{"spawn": True, "name": "subagent", "line": 10, "seq": 9,
                                      "args": "你是独立质检员（对应 P2 编程终检）。返回 JSON 结论。"}]}
         self.assertIsNone(rules.r14(rep, dict(rules.DEFAULTS)))
+
+    # ---------------------------------------------------- 会话仍在跑 / 小样本
+    def _report_of(self, events):
+        analyser = dsh.DshAnalyser()
+        for index, event in enumerate(events, 1):
+            event["_line"] = index
+            analyser.feed(event)
+        return analyser.report()
+
+    def test_trailing_tool_call_is_in_flight_not_broken(self):
+        report = self._report_of([
+            {"type": "session", "seq": 1, "time": 1000, "data": {"id": "s"}},
+            {"type": "turn/start", "seq": 2, "time": 1001, "data": {"turn": 1}},
+            {"type": "tool/call", "seq": 3, "time": 1002,
+             "data": {"callId": "k1", "name": "read", "arguments": "{}"}},
+        ])
+        self.assertEqual(report["integrity"]["calls_without_result"], 0)
+        self.assertEqual(report["integrity"]["in_flight"], 1)
+
+    def test_unpaired_call_in_the_middle_is_still_reported(self):
+        report = self._report_of([
+            {"type": "session", "seq": 1, "time": 1000, "data": {"id": "s"}},
+            {"type": "tool/call", "seq": 2, "time": 1001,
+             "data": {"callId": "k1", "name": "read", "arguments": "{}"}},
+            {"type": "tool/call", "seq": 3, "time": 1002,
+             "data": {"callId": "k2", "name": "read", "arguments": "{}"}},
+            {"type": "tool/result", "seq": 4, "time": 1003,
+             "data": {"message": {"toolCallId": "k2", "isError": False}}},
+        ])
+        self.assertEqual(report["integrity"]["calls_without_result"], 1)
+        self.assertEqual(report["integrity"]["in_flight"], 0)
+
+    def test_r04_two_aborted_turns_is_low_not_silent(self):
+        rep = {"counts": {"turns": 2}, "turn_reasons": {"aborted": 2},
+               "turns": [{"turn": 1, "reason": "aborted", "line": 5, "peak_prompt": 10},
+                         {"turn": 2, "reason": "aborted", "line": 9, "peak_prompt": 10}]}
+        found = rules.r04(rep, dict(rules.DEFAULTS))
+        self.assertIsNotNone(found)
+        self.assertEqual(found["severity"], "low")
+
+    def test_r04_single_abort_on_tiny_session_is_silent(self):
+        rep = {"counts": {"turns": 2}, "turn_reasons": {"aborted": 1}, "turns": []}
+        self.assertIsNone(rules.r04(rep, dict(rules.DEFAULTS)))
+
+    def test_r16_and_r13_skip_insufficient_samples(self):
+        rep = {"adequacy": {"verdict": "insufficient"},
+               "gaps": [{"ms": 10 ** 6, "next_line": 3, "next_seq": 2}],
+               "serial": {"longest_readonly_window": {"length": 9, "tool": "read", "line": 4}},
+               "counts": {"events": 5, "turns": 1}, "turn_reasons": {}}
+        self.assertIsNone(rules.r16(rep, dict(rules.DEFAULTS)))
+        self.assertIsNone(rules.r13(rep, dict(rules.DEFAULTS)))
+
+    def test_user_repeat_keeps_both_texts(self):
+        text = "把 results 目录下的 csv 全部按炉号重排，并保留原始表头不变"
+        report = self._report_of([
+            {"type": "session", "seq": 1, "time": 1000, "data": {"id": "s"}},
+            {"type": "user/message", "seq": 2, "time": 1001,
+             "data": {"content": [{"type": "text", "text": text}]}},
+            {"type": "turn/start", "seq": 3, "time": 1002, "data": {"turn": 1}},
+            {"type": "user/message", "seq": 4, "time": 1003,
+             "data": {"content": [{"type": "text", "text": text + "。"}]}},
+        ])
+        self.assertEqual(len(report["user_repeats"]), 1)
+        repeat = report["user_repeats"][0]
+        self.assertIn("炉号", repeat["from_text"])
+        self.assertIn("炉号", repeat["to_text"])
+
+    # ------------------------------------------------- 来源字段优先于文本猜测
+    def test_source_kind_tool_jobs_is_not_a_user_instruction(self):
+        report = self._report_of([
+            {"type": "session", "seq": 1, "time": 1000, "data": {"id": "s"}},
+            {"type": "user/message", "seq": 2, "time": 1001,
+             "data": {"source": {"kind": "tool-jobs", "form": "notice"},
+                      "content": [{"type": "text",
+                                   "text": "background job pwsh-1 (pwsh: python x.py) finished"}]}},
+            {"type": "user/message", "seq": 3, "time": 1002,
+             "data": {"source": {"kind": "user"},
+                      "content": [{"type": "text", "text": "必须用 utf-8 读这个文件，禁止改原始数据"}]}},
+        ])
+        self.assertEqual(report["counts"]["user_messages"], 1)
+        self.assertEqual(report["counts"]["injected_messages"], 1)
+        self.assertEqual([u["kind"] for u in report["users"]], ["injected", "user"])
+        self.assertEqual(len(report["constraints"]), 1)
+
+    def test_notice_text_without_source_is_injected(self):
+        report = self._report_of([
+            {"type": "session", "seq": 1, "time": 1000, "data": {"id": "s"}},
+            {"type": "user/message", "seq": 2, "time": 1001,
+             "data": {"content": [{"type": "text",
+                                   "text": "[model changed: assistant turns above used gpt-6.2]"}]}},
+        ])
+        self.assertEqual(report["users"][0]["kind"], "notice")
+        self.assertEqual(report["counts"]["user_messages"], 0)
+
+    def test_missing_expected_is_not_reported_for_tiny_sessions(self):
+        report = self._report_of([
+            {"type": "session", "seq": 1, "time": 1000, "data": {"id": "s"}},
+            {"type": "user/message", "seq": 2, "time": 1001,
+             "data": {"source": {"kind": "user"},
+                      "content": [{"type": "text", "text": "你好"}]}},
+        ])
+        self.assertEqual(report["integrity"]["missing_expected"], [])
+
+    def test_r16_ignores_gap_after_user_decision_but_flags_tool_stall(self):
+        def rep_after(etype):
+            analyser = dsh.DshAnalyser()
+            seq = 0
+
+            def feed(etype_, time, data=None):
+                nonlocal seq
+                seq += 1
+                analyser.feed({"type": etype_, "seq": seq, "time": time, "data": data or {}})
+
+            feed("session", 0, {"id": "s"})
+            feed("turn/start", 10, {"turn": 1})
+            for i in range(60):
+                feed("step/start" if i % 2 == 0 else "step/end",
+                     20 + i * 1000, {"turn": 1, "step": i})
+            feed(etype, 70_000, {})
+            feed("turn/end", 70_000 + 400_000, {"turn": 1, "reason": "completed"})
+            return analyser.report()
+
+        stall = rep_after("tool/call")
+        self.assertEqual(stall["gaps"][0]["after"], "tool/call")
+        self.assertFalse(stall["gaps"][0]["waiting"])
+        stall["adequacy"] = {"verdict": "ok"}  # 只看规则判据，样本门槛单独有测试
+        self.assertIsNotNone(rules.r16(stall, dict(rules.DEFAULTS)))
+
+        waiting = rep_after("approval/policy")
+        self.assertTrue(waiting["gaps"][0]["waiting"])
+        waiting["adequacy"] = {"verdict": "ok"}
+        self.assertIsNone(rules.r16(waiting, dict(rules.DEFAULTS)))

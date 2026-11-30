@@ -1,10 +1,13 @@
 {
-  "_comment": "复制成 my-thresholds.json 后用 --config 指定；未写的键用内置默认值。",
+  "_comment": "复制成 my-thresholds.json 后用 --config 指定；未写的键用内置默认值（唯一来源：scripts/scanlib/rules.py 的 DEFAULTS）。",
   "error_rate_high": 0.15,
   "error_rate_medium": 0.08,
+  "min_calls_rate": 20,
   "loop_hard": 2,
   "loop_soft": 3,
+  "loop_high": 3,
   "aborted_pct": 0.2,
+  "min_turns_abort": 10,
   "context_pct_high": 0.85,
   "context_pct_medium": 0.6,
   "cache_hit_low": 0.5,
@@ -12,9 +15,10 @@
   "repeat_high": 2,
   "constraint_overload": 12,
   "system_prompt_chars": 20000,
+  "injected_per_turn_chars": 8000,
   "result_p95_big": 20000,
   "idle_gap_ms": 300000,
   "compaction_many": 3,
-  "compaction_summary_min": 200
+  "compaction_summary_min": 200,
+  "spawn_prompt_min_hits": 2
 }
-

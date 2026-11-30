@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.3.4 — 2026-11-30
+
+### Fixed
+- **在途调用被当成日志损坏**：扫到"仍在运行"的会话时，最后一条是 `tool/call` 还没落
+  `tool/result`，R17 会报"有调用无结果"。现在把这条计入 `integrity.in_flight` 并从不配对里
+  扣除，报告"诊断边界"表单独显示"在途调用"。
+- **用户消息分类只看文本**：真实日志里 `source.kind=tool-jobs` 的后台任务通知、`time-context`、
+  `skill-catalog` 等都被算成"用户"，导致 R11 报"用户重复交代同一要求"。现在 `source.kind`
+  优先（`user` 才是用户，`agent-message/subagent-settled` 是代理），只有缺来源时才退回文本
+  启发式，并新增"通知"类（`[background job` / `[model changed` / `[approval` …）。
+- **小样本报"缺事件"**：7 条事件的会话被 R17 报"缺 7 类事件"。`missing_expected` 现在只在
+  ≥50 条事件时统计 turn/assistant 结构事件，样本不足交给 R18。
+- **R16 把用户侧静默当空转**：`approval/policy`（用户在看审批）、`command/done`、
+  `agent-preset/selected`、`job/settled` 之后的间隔也算"等待"，不再计入空转；样本不足时
+  R16/R13 直接跳过。
+- **R11 证据不可核对**：证据只有相似度与行号；现在附"首次交代 / 再次交代"原文摘录，
+  `user_repeats` 也带 `from_text`/`to_text`。
+- **R04 小样本漏报**：2 轮 2 次中止原来被 `min_turns_abort=10` 完全吞掉，现在降级 low 报出。
+- R06 两条证据合并为同锚点一条；R14 维度名统一为"子代理"；R08 证据改用 `prompt_total`。
+- 畸形输入：`callId`/`turn`/`step`/token 字段是 list/dict/str 时不再崩（新增 `_as_int`/
+  `_key`/`_pair_sort_key`，800 份随机 fuzz 0 失败）。
+- stdin 在非 tty 环境无 `buffer` 时不再 `AttributeError`。
+
+### Added
+- 回归测试 82 → 92：来源字段分类、通知类、小样本不缺事件、R16 等待判据。
+- `examples/thresholds.json` 补齐 21 个阈值键；SKILL 增 19 条规则速查表。
+
 ## v0.3.3 — 2026-11-30
 
 ### Fixed

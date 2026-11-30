@@ -25,6 +25,8 @@ def _pad(text, width, right=False):
 def table(headers, rows, aligns=None):
     if not rows:
         return "（无数据）"
+    # 单元格写 None 会变成字面量 "None"，读者会以为是日志里的值；统一成 "—"。
+    rows = [["—" if cell is None else cell for cell in row] for row in rows]
     aligns = aligns or ["l"] * len(headers)
     widths = [max(4, _width(header)) for header in headers]
     for row in rows:
@@ -134,6 +136,7 @@ def _boundary(rep, evaluation):
         ["seq 回退", integrity.get("seq_breaks", 0), ">0 说明日志可能拼接或截断"],
         ["参数非法 JSON", integrity.get("bad_arguments", 0), "模型发出过无法解析的工具参数"],
         ["调用无结果", integrity.get("calls_without_result", 0), "中断/重试导致，失败率按有结果的调用算"],
+        ["在途调用", integrity.get("in_flight", 0), "会话仍在跑、结果尚未落盘，不算日志损坏"],
         ["结果无调用", integrity.get("results_without_call", 0), "跨片段导出时常见"],
     ]
     body = table(["检查", "结果", "含义"], rows)
@@ -321,7 +324,8 @@ def _subagents(rep):
 
 
 def _users(rep):
-    kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息", "attachment": "附件"}
+    kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息",
+             "attachment": "附件", "notice": "通知"}
     rows = [[item["line"], item["turn"] if item.get("turn") is not None else "—",
              kinds.get(item.get("kind"), "?"),
              item["chars"], clip(item["text"], 160)]

@@ -197,7 +197,11 @@ def _detect_encoding(path: Path) -> str:
 def open_text(src: str):
     """Yield (text_stream, meta) for a path, '-' (stdin) or a directory entry."""
     if src == "-":
-        raw = sys.stdin.buffer.read()
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is not None:
+            raw = stream.read()
+        else:  # 被程序化调用时（如测试里替换成 StringIO），降级成文本读取
+            raw = sys.stdin.read().encode("utf-8", "replace")
         text, enc = decode_bytes(raw)
         yield io.StringIO(text), {"source": "<stdin>", "mode": "stdin", "decoder": enc}
         return
