@@ -15,9 +15,12 @@ DIMENSIONS = ("工具效率", "无效重试", "目标漂移", "上下文健康",
 DEFAULTS = {
     "error_rate_high": 0.15,
     "error_rate_medium": 0.08,
+    "min_calls_rate": 20,        # 比例规则的最小分母：调用太少时失败率没有统计意义
     "loop_hard": 2,
     "loop_soft": 3,
+    "loop_high": 3,              # 同参失败几次才升 high；2 次只作观察项
     "aborted_pct": 0.2,
+    "min_turns_abort": 10,       # 轮次太少时中止率不可评
     "context_pct_high": 0.85,
     "context_pct_medium": 0.6,
     "cache_hit_low": 0.5,
@@ -25,27 +28,82 @@ DEFAULTS = {
     "repeat_high": 2,
     "constraint_overload": 12,
     "system_prompt_chars": 20000,
+    "injected_per_turn_chars": 8000,
     "result_p95_big": 20000,
     "idle_gap_ms": 300000,
     "compaction_many": 3,
     "compaction_summary_min": 200,
+    "spawn_prompt_min_hits": 2,
+}
+
+# 每条规则的"根因假设"与"影响"：根因一律是假设（E3，除非规则本身能证明），
+# 报告里必须带着 confidence，避免模型把猜测写成结论。
+ROOT_CAUSE = {
+    "R01": ("工具参数/路径/权限的试探过多，或环境不稳定；也可能是模型缺少该工具的用法约束。", "E2"),
+    "R02": ("模型在同一失败上原地重试，没有换参数或换路径；通常意味着缺少'失败后先看返回体'的约束。", "E2"),
+    "R03": ("同一文件反复重读：缺少'读过就记住/落盘摘要'的要求，或上下文压缩后信息丢失。", "E2"),
+    "R04": ("中止多来自人工打断或超时，也可能是任务粒度太大、单轮跑太久。", "E2"),
+    "R05": ("审批被拒说明动作越出授权范围，或理由写得不清楚。", "E2"),
+    "R06": ("上下文增长过快：单次工具返回过大、注入内容过多，或轮次太长。", "E2"),
+    "R07": ("压缩次数/摘要长度不匹配，通常发生在长会话且缺少阶段性收敛。", "E2"),
+    "R08": ("缓存命中低意味着每轮都在重付全量 prompt：系统提示或历史被频繁改写。", "E2"),
+    "R09": ("模型重试多来自供应商侧传输/限流，属于环境因素，不一定是提示词问题。", "E1"),
+    "R10": ("后台任务失败多来自命令本身，需回到具体 job 的日志。", "E2"),
+    "R11": ("用户重复交代：上一轮没有把要求落到可验收的产物上，用户不得不重述。", "E2"),
+    "R12": ("约束条数过多，模型在长上下文里难以全部保持；也可能是约束被写成散文而非清单。", "E2"),
+    "R13": ("连续只读串行：模型没有把互不依赖的读取合并成批量/并行调用。", "E2"),
+    "R14": ("委派提示词缺少目标/输入/输出/验收四段，子代理只能自行猜测范围。", "E2"),
+    "R15": ("单次工具返回体积过大：读整文件/整目录，未做截取或分页。", "E2"),
+    "R16": ("长时间无事件：等待外部进程、人工审批，或任务卡在不可见的执行里。", "E3"),
+    "R17": ("日志完整性异常多来自写入中断/版本差异，应先排除再解读任何比例。", "E1"),
+    "R18": ("样本不足：事件/调用/轮次低于门槛，任何比例都不可靠。", "E1"),
+    "R19": ("压缩摘要没覆盖关键约束，或摘要之后没有把约束重新注入。", "E2"),
+}
+IMPACT = {
+    "R01": "失败调用直接消耗 token 与时间，失败率高时任务产出明显变慢。",
+    "R02": "原地重试会把同一错误刷满上下文，并可能被误读为'在推进'。",
+    "R03": "重复读取把上下文预算花在已知信息上，压缩会来得更早。",
+    "R04": "中止轮不产出结果，轮次越多越容易把预算耗在未完成任务上。",
+    "R05": "被拒的审批会打断执行流，也可能让代理绕过正确路径。",
+    "R06": "逼近窗口上限会触发压缩，压缩可能丢约束与中间结论。",
+    "R07": "压缩太频繁说明阶段性成果没有落盘，后续轮次反复重建上下文。",
+    "R08": "缓存命中低直接抬高每一轮的成本。",
+    "R09": "重试拉长单轮耗时，重试风暴时任务可能整轮失败。",
+    "R10": "失败的 job 如果没人看，产出会缺一块却没人知道。",
+    "R11": "重复交代意味着前一轮的产出不可验收，任务在原地踏步。",
+    "R12": "约束难保持时，后半程容易出现'忘了最初的禁令'。",
+    "R13": "串行读取拉长墙钟时间，在需要多文件比对的场景尤其明显。",
+    "R14": "子代理范围不清会返工，父代理还要再收一遍。",
+    "R15": "大返回体挤占上下文，压缩与截断风险同时上升。",
+    "R16": "长时间无事件的会话无法判断是卡住还是在等，复盘时容易误判。",
+    "R17": "完整性缺口会让所有比例失真，结论可能整体偏移。",
+    "R18": "样本不足时给'策略建议'等于猜，报告可信度受损。",
+    "R19": "压缩后丢掉约束，后续轮次可能直接违反最初的要求且无人察觉。",
 }
 
 
 def _f(rule_id, severity, dimension, title, detail, evidence, patch, verify,
-       confidence="E1", skipped=None):
+       confidence="E1", skipped=None, root_cause=None, impact=None):
+    default_cause, cause_conf = ROOT_CAUSE.get(rule_id, ("待定：需要更多证据。", "E3"))
     finding = {
         "id": rule_id, "severity": severity, "dimension": dimension,
         "title": title, "detail": detail, "evidence": evidence, "patch": patch,
         "verify": verify, "confidence": confidence,
+        "root_cause": {"text": root_cause or default_cause,
+                       "confidence": cause_conf if root_cause is None else confidence,
+                       "hypothesis": (cause_conf if root_cause is None else confidence) != "E1"},
+        "impact": impact or IMPACT.get(rule_id, ""),
     }
     if skipped:
         finding["skipped"] = skipped
     return finding
 
 
-def _ev(line, quote):
-    return {"line": line, "anchor": "L%s" % line if line else None, "quote": clip(quote, 200)}
+def _ev(line, quote, seq=None):
+    anchor = "L%s" % line if line else None
+    if anchor and seq is not None:
+        anchor = "%s event=%s" % (anchor, seq)
+    return {"line": line, "seq": seq, "anchor": anchor, "quote": clip(quote, 200)}
 
 
 def _pct(value):
@@ -62,6 +120,7 @@ def r01(rep, th):
     rate = counts["tool_errors"] / total
     if rate < th["error_rate_medium"]:
         return None
+    min_calls = th["min_calls_rate"]
     failing = [t for t in rep["tools_all"] if t["errors"]]
     failing.sort(key=lambda t: (-t["errors"], t["name"]))
     evidence = []
@@ -70,10 +129,18 @@ def r01(rep, th):
         evidence.append(_ev(first.get("line"),
                             "%s：%d/%d 次失败；首条错误：%s"
                             % (stat["name"], stat["errors"], stat["calls"],
-                               first.get("text") or "（无返回体）")))
-    severity = "high" if rate >= th["error_rate_high"] else "medium"
+                               first.get("text") or "（无返回体）"),
+                            first.get("seq")))
+    if total < min_calls:
+        # 样本太小时百分比不可信：最多给 medium，标题里写明分母
+        severity = "medium"
+    else:
+        severity = "high" if rate >= th["error_rate_high"] else "medium"
     names = "、".join(stat["name"] for stat in failing[:3]) or "（无）"
-    return _f("R01", severity, "工具效率", "工具失败率 %s%%（%d/%d）" % (_pct(rate), counts["tool_errors"], total),
+    sample_note = ""
+    if total < min_calls:
+        sample_note = "（样本仅 %d 次调用，低于 %d，比例不作评级依据）" % (total, min_calls)
+    return _f("R01", severity, "工具效率", "工具失败率 %s%%（%d/%d）%s" % (_pct(rate), counts["tool_errors"], total, sample_note),
               "失败调用集中在 %s。先看这些调用返回的错误原文，再判断是参数问题、路径权限问题还是工具本身不可用；"
               "笼统地让模型“小心一点”无效。" % names,
               evidence,
@@ -88,12 +155,15 @@ def r02(rep, th):
     if not hard:
         return None
     worst = max(hard, key=lambda loop: loop["count"])
-    return _f("R02", "high", "无效重试", "同一调用失败后原样重试",
+    # 2 次失败可能是传输抖动后的正常重试：只作观察项，3 次以上才是"原地重试"
+    severity = "high" if worst["count"] >= th["loop_high"] else "low"
+    return _f("R02", severity, "无效重试", "同一调用失败后原样重试",
               "%d 组调用参数完全相同且全部失败，最多的一组是 %s ×%d（L%s–L%s）。"
               "这是最典型的空转：模型没有拿到新信息，却再次提交同一请求。"
               % (len(hard), worst["name"], worst["count"], worst["first_line"], worst["last_line"]),
-              [_ev(worst["first_line"], "%s ×%d，参数：%s" % (worst["name"], worst["count"], worst["args"]))]
-              + [_ev(loop["first_line"], "%s ×%d 全失败" % (loop["name"], loop["count"]))
+              [_ev(worst["first_line"], "%s ×%d，参数：%s" % (worst["name"], worst["count"], worst["args"]),
+                   worst.get("seq"))]
+              + [_ev(loop["first_line"], "%s ×%d 全失败" % (loop["name"], loop["count"]), loop.get("seq"))
                  for loop in hard[1:3]],
               {"kind": "prompt", "text": "同一工具同一参数失败一次后，禁止原样重试；必须先读取错误原文并改参数或换工具。"},
               "重跑后 R02 不再触发（无 all_failed 重复组）",
@@ -110,7 +180,8 @@ def r03(rep, th):
     return _f("R03", "medium", "工具效率", "同一读取动作重复 %d 次" % worst["count"],
               "同一 %s 调用（参数一致）重复出现，说明模型在反复确认同一事实，或用读取代替记忆。"
               "若这是大文件，成本会随重复次数线性增长。" % worst["name"],
-              [_ev(worst["first_line"], "%s ×%d：%s" % (worst["name"], worst["count"], worst["args"]))],
+              [_ev(worst["first_line"], "%s ×%d：%s" % (worst["name"], worst["count"], worst["args"]),
+                   worst.get("seq"))],
               {"kind": "workflow", "text": "读取结果写入中间文件/清单，后续步骤引用文件而不是重复读取。"},
               "重跑后 R03 触发次数下降，且重复读取组 ≤ 1",
               confidence="E2")
@@ -123,13 +194,22 @@ def r04(rep, th):
     turns = rep["counts"]["turns"]
     if not aborted or not turns:
         return None
-    ratio = aborted / turns
-    severity = "high" if ratio >= th["aborted_pct"] else "medium"
+    min_turns = th["min_turns_abort"]
+    if turns < min_turns:
+        return None
+    # 空轮（没有 LLM 调用的中止）不计入分母，也不作为主证据
     rows = [row for row in rep["turns"] if row["reason"] == "aborted"][:3]
+    ratio = aborted / turns
+    if ratio < th["aborted_pct"]:
+        return None
+    severity = "high" if ratio >= th["aborted_pct"] * 2 and turns >= 20 else "medium"
     return _f("R04", severity, "目标漂移", "%d/%d 轮被中止" % (aborted, turns),
               "中止轮意味着任务没有完成就被切断：可能是用户打断、超时、或模型自己放弃。"
-              "要区分“用户主动叫停”和“跑到一半卡住”，只能看中止前最后一个动作。",
-              [_ev(row["line"], "第 %s 轮 aborted，峰值 prompt %s" % (row["turn"], row["peak_prompt"]))
+              "要区分“用户主动叫停”和“跑到一半卡住”，只能看中止前最后一个动作。"
+              "（本轮 %d 次中止占 %.1f%%，门槛 %d 轮以上且 ≥ %d%% 才评级。）"
+              % (aborted, ratio * 100, min_turns, _pct(th["aborted_pct"])),
+              [_ev(row["line"], "第 %s 轮 aborted，峰值 prompt %s" % (row["turn"], row["peak_prompt"]),
+                   row.get("seq"))
                for row in rows],
               {"kind": "prompt", "text": "在任务开头写明完成判据与止损条件；连续两次无进展就汇报现状，不要静默中止。"},
               "重跑后 aborted 轮次占比 < %d%%" % _pct(th["aborted_pct"]),
@@ -145,7 +225,8 @@ def r05(rep, th):
     return _f("R05", "medium", "提示词失效", "%d 次审批被拒" % rejected,
               "审批被拒说明动作越界（路径、命令、网络）或理由不充分。"
               "如果同样的越界反复出现，问题在提示词里没有写清可用范围，而不是审批太严。",
-              [_ev(row["line"], "%s：%s" % (row["tool"], row.get("reason") or "无理由"))
+              [_ev(row["line"], "%s：%s" % (row["tool"], row.get("reason") or "无理由"),
+                    row.get("seq"))
                for row in rows[:3]],
               {"kind": "prompt", "text": "明确写出“只能读写 <工作目录>，不得访问 <其他路径>”，并把需要越界的动作改为先申请。"},
               "重跑后 R05 不再触发",
@@ -225,7 +306,7 @@ def r09(rep, th):
     return _f("R09", "medium", "工具效率", "模型层重试 %d 次" % len(retries),
               "重试由传输/服务端触发，与模型判断无关。频繁重试会拖长轮次并放大超时概率；"
               "错误码分布：%s。" % "、".join("%s×%d" % pair for pair in top),
-              [_ev(retry["line"], "%s：%s" % (retry["code"], retry["message"]))
+              [_ev(retry["line"], "%s：%s" % (retry["code"], retry["message"]), retry.get("seq"))
                for retry in retries[:3]],
               {"kind": "config", "text": "对 TRANSPORT 类错误提高超时与重试上限；把大请求拆小，减少单次传输失败面。"},
               "重跑后 R09 不再触发",
@@ -239,7 +320,8 @@ def r10(rep, th):
         return None
     return _f("R10", "medium", "工具效率", "%d 个后台任务失败" % len(failed),
               "后台任务失败时模型往往只看到“已启动”，之后不再回查，导致结论基于过期状态。",
-              [_ev(job["line"], "%s：%s（%s）" % (job.get("kind"), job.get("label"), job.get("status")))
+              [_ev(job["line"], "%s：%s（%s）" % (job.get("kind"), job.get("label"), job.get("status")),
+                     job.get("seq"))
                for job in failed[:3]],
               {"kind": "workflow", "text": "启动后台任务后，下一步必须检查 job 状态；failed 时读取输出再决定重跑。"},
               "重跑后无 failed 状态的后台任务",
@@ -258,8 +340,9 @@ def r11(rep, th):
               "重复出现通常不是用户啰嗦，而是模型在两次之间偏离了该要求。"
               "判断依据只用真实用户输入，已排除 system-reminder 与代理消息。"
               % (len(repeats) + 1, worst["similarity"], worst["from_line"], worst["to_line"]),
-              [_ev(worst["from_line"], "首次交代"),
-               _ev(worst["to_line"], "再次交代（相似度 %.2f）" % worst["similarity"])],
+              [_ev(worst["from_line"], "首次交代", worst.get("from_seq")),
+               _ev(worst["to_line"], "再次交代（相似度 %.2f）" % worst["similarity"],
+                   worst.get("to_seq"))],
               {"kind": "prompt", "text": "把该要求写成一条带判据的硬约束，并在每轮开始复述一次。"},
               "重跑后不再出现相似度 ≥ 0.85 的重复要求",
               confidence="E2")
@@ -277,7 +360,7 @@ def r12(rep, th):
     return _f("R12", "medium", "提示词失效", "约束密度过高",
               detail + "。约束越多，模型越容易选择性遵守，且互相冲突时无法判断优先级。"
               "只看用户侧条数：系统提示词大是注入成本问题，不该算成\"约束过多\"。",
-              [_ev(item["line"], "%s（%s）" % (item["text"], item["source"]))
+              [_ev(item["line"], "%s（%s）" % (item["text"], item["source"]), item.get("seq"))
                for item in (rep.get("constraints") or [])[:3]],
               {"kind": "prompt", "text": "按“必须/优先/禁止”三档重写约束，合并同类项，总数控制在 8 条以内。"},
               "重跑后用户侧约束 ≤ %d 条" % th["constraint_overload"],
@@ -304,7 +387,7 @@ def r13(rep, th):
               "这些读取互不依赖，合并成一次批量调用/PTC 扇出即可省掉 %d 次完整推理。"
               % (tool, length, span, longest.get("from_turn"), longest.get("from_step"),
                  longest.get("to_turn"), longest.get("to_step"), length - 1),
-              [_ev(longest["line"], "串行窗口起点：%s" % tool)] if longest.get("line") else [],
+              [_ev(longest["line"], "串行窗口起点：%s" % tool, longest.get("seq"))] if longest.get("line") else [],
               {"kind": "workflow",
                "text": "遇到 ≥3 个互不依赖的读取，用一次 PTC/批量调用取完；依赖关系写进注释再串行。"},
               "重跑后最长只读串行窗口 < 4 步",
@@ -312,19 +395,31 @@ def r13(rep, th):
 
 
 # ------------------------------------------------------------ R14 delegation
+SPAWN_STRUCTURE = ("目标", "任务", "输入", "输出", "验收", "格式", "路径", "测试", "不要", "只读",
+                   "goal", "input", "output", "accept", "format", "path", "test", "do not")
+
+
 def r14(rep, th):
-    calls = rep.get("delegation_calls") or []
+    """只看"发起委派"的调用；wait_agent/send_message/list_agents 是控制面，不是委派提示词。"""
+    calls = [call for call in (rep.get("delegation_calls") or []) if call.get("spawn")]
     if len(calls) < 3:
         return None
-    vague = [call for call in calls if len(call.get("args") or "") < 40]
-    if not vague:
+    weak = []
+    for call in calls:
+        text = str(call.get("args") or "").lower()
+        hits = sum(1 for word in SPAWN_STRUCTURE if word in text)
+        if hits < th["spawn_prompt_min_hits"] or len(text) < 60:
+            weak.append((call, hits))
+    if not weak:
         return None
-    return _f("R14", "medium", "子代理", "委派参数过于笼统",
-              "%d 次委派中 %d 次提示词过短（<40 字符）。子代理看不到主会话上下文，"
-              "参数太短等于让它猜，返工概率高。" % (len(calls), len(vague)),
-              [_ev(call["line"], "%s：%s" % (call["name"], call["args"])) for call in vague[:3]],
+    return _f("R14", "medium", "子代理", "委派提示词缺结构",
+              "%d 次发起委派中 %d 次没写清“目标/输入/输出/验收”（命中结构词 < %d 个，或正文 < 60 字符）。"
+              "子代理看不到主会话上下文，缺结构就只能猜范围，返工概率高。"
+              % (len(calls), len(weak), th["spawn_prompt_min_hits"]),
+              [_ev(call["line"], "%s（结构词 %d 个）：%s" % (call["name"], hits, call["args"]),
+                   call.get("seq")) for call, hits in weak[:3]],
               {"kind": "prompt", "text": "委派时写清目标、输入文件、验收标准与返回格式，禁止只说“看一下这个”。"},
-              "重跑后委派参数平均长度 ≥ 80 字符",
+              "重跑后每次发起委派都覆盖目标/输入/输出/验收四段",
               confidence="E2")
 
 
@@ -353,7 +448,8 @@ def r16(rep, th):
               "相邻事件间隔超过 %d 秒，可能是长命令、审批等待或卡死。"
               "长命令本身不一定坏，但需要用后台任务与进度回查代替静默等待。"
               % (th["idle_gap_ms"] // 1000),
-              [_ev(gap.get("next_line"), "间隔 %.0f 秒" % (gap["ms"] / 1000.0)) for gap in big[:3]],
+              [_ev(gap.get("next_line"), "间隔 %.0f 秒" % (gap["ms"] / 1000.0), gap.get("next_seq"))
+             for gap in big[:3]],
               {"kind": "workflow", "text": "超过 60 秒的命令改为后台任务，先做别的，再回查输出。"},
               "重跑后长间隔次数下降",
               confidence="E2")
@@ -398,20 +494,37 @@ def r18(rep, th):
 
 
 def r19(rep, th):
-    """压缩摘要是否还带着压缩前的用户硬约束（E3 启发式，需人工复核）。"""
+    """压缩后的约束是否真的被违反/丢失。
+
+    主判据（E1）：压缩之后出现了与压缩前硬约束直接冲突的工具调用（例如约束说
+    “禁止修改 data/”，之后却对 data/ 下的文件执行写/删）。这是可证伪的行为证据。
+    辅助（E3）：摘要的特征词保留率——单独用它会近乎永真（摘要本来就会改写措辞），
+    因此只在“多份摘要、全部约束都 0 保留”时才降级为 low 提示。
+    """
+    conflicts = rep.get("constraint_conflicts") or []
+    if conflicts:
+        first = conflicts[0]
+        return _f("R19", "high", "上下文健康", "压缩后出现违反约束的调用",
+                  "%d 处压缩后动作与压缩前硬约束冲突：约束要求「%s」，但之后调用了 %s。"
+                  "这不是措辞问题——它证明约束在压缩/后续轮次里失效了。"
+                  % (len(conflicts), first["constraint"], first["tool"]),
+                  [_ev(first["constraint_line"], "压缩前约束：%s" % first["constraint"],
+                       first.get("constraint_seq")),
+                   _ev(first["line"], "%s：%s" % (first["tool"], first["args"]), first.get("seq"))],
+                  {"kind": "prompt",
+                   "text": "把硬约束放进每次都会注入的位置（system 段/技能/记忆 key），并在压缩后第一条动作前复述。"},
+                  "压缩后不再出现与约束冲突的调用",
+                  confidence="E1")
     risks = rep.get("compaction_risks") or []
-    if not risks:
+    if len(risks) < 3 or any(row["kept"] > 0 for row in risks):
         return None
-    worst = min(risks, key=lambda row: row["kept"])
-    return _f("R19", "medium", "上下文健康", "压缩后约束可能没带过来",
-              "%d 条压缩前的用户硬约束，在摘要里的特征词保留率低于 0.5（最低 %.2f）。"
-              "这是启发式：摘要可能把约束改写得更抽象，所以必须回原文确认，不能直接判“丢了”。"
-              % (len(risks), worst["kept"]),
-              [_ev(worst["constraint_line"], "压缩前约束：%s" % worst["text"]),
-               _ev(worst["summary_line"], "压缩摘要行（L%s 之后）" % worst["start_line"])],
-              {"kind": "prompt",
-               "text": "把硬约束放进每次都会注入的位置（system 段/技能/记忆 key），不要只依赖历史摘要。"},
-              "压缩后原文复述或每次注入里能查到该约束",
+    return _f("R19", "low", "上下文健康", "压缩摘要可能没带约束（辅助信号）",
+              "%d 条压缩前约束在摘要里的特征词保留率全为 0。摘要本就会改写措辞，"
+              "这条只作提示：请回原文确认约束是否真的丢了。" % len(risks),
+              [_ev(row["constraint_line"], "压缩前约束：%s" % row["text"], row.get("constraint_seq"))
+             for row in risks[:3]],
+              {"kind": "prompt", "text": "把硬约束固化到每次注入的位置，不要只依赖历史摘要。"},
+              "压缩后仍能在注入内容里查到该约束",
               confidence="E3")
 
 
@@ -434,6 +547,7 @@ _REP_KEYS = {
     "subagents": [], "delegation_calls": [], "error_clusters": [], "gaps": [],
     "signals": [], "serial": {}, "usage": {}, "ptc": {}, "integrity": {},
     "adequacy": {}, "turn_reasons": {}, "signals_detail": [],
+    "compaction_risks": [], "constraint_conflicts": [],
 }
 
 

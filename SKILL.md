@@ -28,7 +28,7 @@ description: "分析 AI Agent 会话日志（DSH / DeepSeek Harness 原生 sessi
    - `E1` 硬证据：结构化字段（`isError`、`status`、`turn/end.reason`、`approval/decided.outcome`）
    - `E2` 结构证据：计数与序列（同参重复次数、失败后未换策略、串行步骤占比）
    - `E3` 文本线索：正文措辞、"看起来像"——**只能进「待复核」，不能作为结论**
-3. **没有锚点的结论不写**。锚点格式：`L128 event=912`（行号 + 事件序号），必要时加 `turn=3 step=2`。
+3. **没有锚点的结论不写**。锚点格式：`L128 event=912`（行号 + 事件序号），必要时加 `turn=3 step=2`。行号会因日志追加而漂移，**对不上时以 `event=<seq>` 为准**。
 4. **样本门槛**：事件 < 20 或工具调用 < 3 或完整轮次 < 1 时，只输出「数据缺口」+ 需要用户补什么，不硬分析。
 5. **先脱敏再产出**。报告默认可分享；带原始密钥/路径/个人信息的片段必须打码。
 6. **不认识的字段就写 `unknown`**。不同 DSH 版本字段可能变化，按候选键探测，探不到不补造。
@@ -49,7 +49,7 @@ description: "分析 AI Agent 会话日志（DSH / DeepSeek Harness 原生 sessi
 
 不确定路径时先列目录，不要猜。
 
-### 1.2 四种入口
+### 1.2 五种入口
 
 ```bash
 # a) 体检：哪个会话最值得复盘（按病灶分 = 失败 + 重试×2 + 中止×3 排序）
@@ -61,7 +61,10 @@ python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --check
 # c) 单会话完整报告
 python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --out report.md
 
-# d) 管道 / 用户直接粘贴的文本
+# d) 子代理是独立会话文件：要评第五维就先关联（father 会话 + 兄弟目录）
+python scripts/dsh_log_scan.py <parent/session.v4.jsonl.zstd> --link-subagents
+
+# e) 管道 / 用户直接粘贴的文本
 type log.txt | python scripts/dsh_log_scan.py -
 ```
 
@@ -169,8 +172,9 @@ type log.txt | python scripts/dsh_log_scan.py -
 | 后台任务失败（`status=failed`）且无后续处理 | `后台任务` | 失败未收口（E1，规则 R10） | 失败是预期内的探测 |
 | 委派后父代理长时间无动作（> 子代理耗时 2 倍） | `轮次与步骤`（长间隔） | 空等（E2） | 父代理在做别的思考 |
 | 子代理描述（`subagent/descriptor`）与任务不匹配 | `子代理与委派` | 委派指令不清（E2） | 多面手代理 |
-| 有委派类调用但无子代理记录 | `子代理与委派` | 委派没落地（E2，规则 R14） | 日志未记录子代理 |
+| 发起型委派（`subagent`/`subagent_fork`）参数里没有目标/输入/输出/验收 | `子代理与委派` | 委派指令太粗（E2，规则 R14） | 提示词隐含在上下文里；`wait_agent`/`send_message` 属控制面不评 |
 | 无子代理但任务明显可拆（≥5 个独立读取） | `并行与串行` | 未委派（E2） | 拆了反而更贵 |
+| 父会话扫不出子代理（`subagents=[]`） | `子代理与委派` | **不构成问题**：子代理是独立会话文件 | 要评估需 `--link-subagents`；关联不上只写"未关联" |
 
 > 详细阈值推导与"证据不足时怎么写"见 `references/diagnosis-playbook.md`。
 
@@ -189,6 +193,14 @@ type log.txt | python scripts/dsh_log_scan.py -
 - 每条修正必须写**验收标准**（"下一轮 glob 调用降到 1 次"），否则无法验证。
 - 补丁优先改"约束句"，其次改"流程句"，最后才改"角色设定"（角色设定改动风险最大）。
 - 规则引擎已给出 `patch.kind`，但你要判断它是否对得上根因；对不上就自己写，别照抄。
+
+## 脚本输出与报告的关系（先读这段）
+
+- **脚本输出 = 素材**：20 节原始数据 + 每条 finding 的 `root_cause` / `impact` / `evidence` / `patch` / `verify`。
+- **四块报告 = 交付物**：你要在素材上做取舍、复核、改写成能拍板的诊断。
+- **根因不要自己编**：finding 里的 `root_cause` 已带置信度与 `hypothesis` 标记；`hypothesis=true` 的必须写成"待验证的假设"，不能写成事实。`impact` 同理。
+- 规则没命中的维度也要交代一句"未发现"，不要为了凑四块编问题。
+- 报告里出现脚本没有的数字时，必须能在日志里指出出处（行号或 seq），否则删掉。
 
 ## 第 4 步：输出四块
 

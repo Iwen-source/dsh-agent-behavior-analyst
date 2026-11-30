@@ -100,13 +100,16 @@ zstd -d -c session.v4.jsonl.zstd > session.jsonl
 | `llm/retry` | `failure{message,code},retry,maxRetries,policyKey,delayMs` | 如 `code=TRANSPORT`；重试次数是成本的隐性来源 |
 | `llm/retry-started` | 同上 | 重试真正开始的时点 |
 
-缓存命中：
+**一次调用的 token 怎么拆**（实测样本 `input=4408, output=584, cacheRead=18176, cacheWrite=0, total=23168`）：
 
 ```
-命中率 = ΣcacheReadTokens / ΣinputTokens
+prompt = inputTokens + cacheReadTokens + cacheWriteTokens
+total   = prompt + outputTokens
+命中率   = cacheReadTokens / prompt
+上下文占用 = prompt / request.context.contextWindow
 ```
 
-> 90%+ 是正常长会话；持续 <70% 说明前缀在反复变（系统提示改动、工具集变化、首条消息差异、温度/参数抖动）。
+> 关键：`inputTokens` 只是**未命中缓存的那一段**。把 `inputTokens` 当"上下文占用"会低估一个数量级（真实会话实测 726560 vs 149181）。90%+ 命中是正常长会话；持续 <70% 说明前缀在反复变（系统提示改动、工具集变化、首条消息差异、参数抖动）。
 
 ### 4.4 上下文管理
 
@@ -158,35 +161,44 @@ zstd -d -c session.v4.jsonl.zstd > session.jsonl
 | 工具失败率 | `isError=true` 的 result / 关联上的 result | 用正文关键词匹配 |
 | PTC 扇出 | 每个 `rootCallId` 下的 distinct `subCallId` | 用 `tool/call` 算 |
 | 轮次数 | distinct `turn`，优先 `turn/start` | 用 `user/message` 数（一条消息可能是补充说明） |
-| prompt 峰值 | 单次 `inputTokens` 最大值 | 用总 token 累加 |
-| 上下文占用 | 峰值 inputTokens / `request/context.contextWindow` | 猜窗口大小（1M / 200K / 128K 都可能） |
+| prompt 峰值 | 单次 `inputTokens + cacheReadTokens + cacheWriteTokens` 的最大值 | 只取 `inputTokens`（会低估数倍）；把 `totalTokens` 当 prompt（含输出） |
+| 上下文占用 | 峰值 prompt / `request/context.contextWindow` | 猜窗口大小（1M / 200K / 128K 都可能） |
+| 缓存命中率 | ΣcacheReadTokens / Σprompt | `cacheRead/inputTokens`（能算出 >100%） |
 | 压缩次数 | distinct `compactionId`（`compaction/start`） | 数 `compaction/summary`（可能重试多次） |
 
-## 6. 脚本章节 ↔ 事件映射
+## 6. 报告章节 ↔ 事件映射
 
-运行 `dsh_log_scan.py` 后报告的每一节都来自确定的字段，便于交叉验证：
+`dsh-log-scan` 的 md 报告固定 20 节（节号按实际出现的章节动态编，不保证与下面序号一一对应，看标题即可）。每一节都能回溯到确定的字段，便于交叉验证：
 
-| 报告章节 | 数据来源 |
-|---|---|
-| 1 规模 | 事件数 / `turn/start` / `step/start` / `assistant/message` / `tool/call` / 失败 result / `tool/ptc-dispatch` / `user/message` |
-| 2 会话与环境 | `session` + `request/header` + `request/context` |
-| 3 样本充分性 | 上述计数与必需事件是否存在 |
-| 4 事件构成 | `type` 直方图（判断日志类型、噪声占比） |
-| 5 工具调用 | `tool/call` + 关联 result 的 `isError` |
-| 6 PTC 扇出 | `tool/ptc-dispatch` 按 `rootCallId` 分组 |
-| 7 上下文与成本 | `assistant/message.usage` + `request/context.contextWindow` |
-| 8 上下文增长曲线 | usage 按时间排序分桶 |
-| 9 轮次概览 / 10 轮次终止 / 11 重试 | `turn/start`+`turn/end.reason`、`llm/retry`、`assistant/attempt` |
-| 12 审批摩擦 | `approval/asked` + `approval/decided` |
-| 13 压缩记录 | `compaction/*` |
-| 14 后台任务 | `job/settled` |
-| 15 子代理与委派 | `subagent/*`、`agent/inbox/spliced`、`delegationDepth>0` |
-| 16 用户消息 | `user/message`（含 kind 分类与相似度） |
-| 17 约束候选 | `system/developer/user/message` 正文的约束句 |
-| 18 重复调用 | `tool/call` 指纹 |
-| 19 冗余读取 / 20 连续单调用步骤 / 21 错误聚类 | 指纹、step 分组、错误归一化 |
-| 22 待复核信号 | 以上各项的硬/软汇总 |
-| 23 时间线长间隔 | 相邻事件 `time` 差 > 60s |
+| 报告章节 | 数据来源 | 备注 |
+|---|---|---|
+| 结论摘要 | `evaluation.findings`（规则引擎） | 只放 high/medium，最多 5 条；每条带 `[R0x][severity]` |
+| 诊断边界与数据缺口 | `report.adequacy` + `integrity` + 跳过的规则 | 缺什么数据、哪条规则因数据不足没评 |
+| 快速体检 | `counts` + `usage` | 一屏看完 |
+| 工具使用与失败 | `tool/call` + 关联 result 的 isError | 失败率分母是"关联上的 result" |
+| 无效重试与重复调用 | `tool/call` 指纹（`name + 规范化参数`） | 全失败/部分失败分开看 |
+| 上下文与缓存成本 | `assistant/message.usage` + `request/context.contextWindow` | prompt = input+cacheRead+cacheWrite |
+| 轮次与步骤 | `turn/start`、`turn/end.reason`、`step/start` | 轮次终止原因与单步工具数 |
+| 压缩与裁剪 | `compaction/*`、`compaction/prune` | 含压缩后约束复核（R19） |
+| 审批与权限 | `approval/asked` + `approval/decided.outcome` | rejected 是硬信号 |
+| 模型重试与中断 | `llm/retry`、`assistant/attempt.stream[].chunk.reason` | error 尝试也要计 |
+| 后台任务 | `job/settled.status` | 只看 failed |
+| 子代理与委派 | `delegation_calls`（spawn/control 分开）+ `--link-subagents` 的 `children` | 子代理是独立文件，见 §6.1 |
+| 用户输入与目标 | `user/message` 的 kind 分类（用户/系统注入/代理消息/附件/压缩摘要） | 只有"用户"类才算意图 |
+| 约束清单 | user/developer/system 正文里的约束句 | 表格行、标题、问句已排除 |
+| 并行与串行 | `step` 分组 + 只读工具集 | 只看"连续 ≥4 步各调一次只读" |
+| 错误聚类 | 错误正文归一化 | 不用参数聚类 |
+| 信号总表 | `report.signals`（全部读 `--config` 阈值） | 软信号不进结论 |
+| 逐条诊断与策略 | `findings` 全文 | 每条含 root_cause/impact/evidence/patch/verify |
+| 原始事件类型 | `type` 直方图 | 判断日志类型与噪声占比 |
+| 建议的下一步 | 空报告时给可执行命令 | 扫描失败时也有用 |
+
+### 6.1 子代理为什么在父会话里看不到
+
+- 子代理（`subagent` / `subagent_fork`）会**另开一个独立会话文件**，父会话只记录"发起调用的 `tool/call`"与"结果回流"（`agent/inbox/spliced`）。
+- 子会话里才有 `subagent/descriptor`（`mode,label,provider,agentModel`），且**没有 `parentSession` 字段**。
+- 因此父会话扫出 `subagents=[]` 是正常的；要评估第五维，用 `--link-subagents`：按"同 workspace 目录组 + 发起调用时间 ±5 分钟 + label 命中"关联。
+- 关联不上就只能写"未关联到子会话"，**不能据此判断"委派没落地"**。
 
 ## 7. 版本差异与缺失
 
@@ -194,3 +206,9 @@ zstd -d -c session.v4.jsonl.zstd > session.jsonl
 - 不同渠道（web / IM）可能不写 `origin`；`--list` 的"来源"列会退化为 `dsh-v4`。
 - 日志被外部工具截断时，尾部可能出现半行 JSON——脚本跳过坏行并在"数据缺口"里报数。
 - 有些会话的 `usage` 完全缺失（早期版本或中断），此时成本章节显示"无数据"而不是 0。
+
+## 8. 锚点怎么读
+
+- `L128 event=912`：`L` 是事件在 JSONL 里的行号，`event` 是 `data.seq`。
+- 行号会因日志追加/截断而漂移，**seq 更稳**；对不上时以 seq 为准，行号只作定位提示。
+- 通用格式（非 DSH）没有 seq，锚点退化为 `L###`。

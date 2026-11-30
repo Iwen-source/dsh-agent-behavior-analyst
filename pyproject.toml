@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dsh-agent-behavior-analyst"
-version = "0.3.0"
+version = "0.3.1"
 description = "Diagnose AI agent session logs (DeepSeek Harness v4, or generic JSONL) for goal drift, wasted retries, tool inefficiency, context decay and constraint loss — with evidence-anchored fixes."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -42,7 +42,8 @@ zstd = ["zstandard>=0.21"]
 dsh-log-scan = "scanlib.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/your-name/dsh-agent-behavior-analyst"
+# 上传到 GitHub 后把 OWNER 改成实际账号（脚本与 README 都不依赖这个地址）
+Homepage = "https://github.com/OWNER/dsh-agent-behavior-analyst"
 
 [tool.setuptools]
 package-dir = { "" = "scripts" }

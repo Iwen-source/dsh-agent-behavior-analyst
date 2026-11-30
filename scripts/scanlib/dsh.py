@@ -38,7 +38,8 @@ USER_KIND_PATTERNS = (
         r"^\s*(?:<system-reminder>|<available_skills>|\[memsearch\]|\[bili\]|"
         r"Time sampled while preparing|A skill is a reusable set|"
         r"The user changed the|Note: the user|"
-        r"以下是本轮|可用技能)", re.I)),
+        r"以下是(?:本轮|压缩摘要|对话摘要)|以下是压缩|Conversation summary|"
+        r"Summary of the conversation|本段对话的摘要|压缩摘要[：:]|可用技能)", re.I)),
     ("attachment", re.compile(r"^\s*<path>[^<]{1,400}</path>\s*<type>[^<]{1,40}</type>", re.I)),
     ("agent", re.compile(r"^\s*Agent\s+\S+\s+sent a message", re.I)),
 )
@@ -73,10 +74,10 @@ CONSTRAINT_RE = re.compile(
 )
 SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n]+")
 
-DELEGATION_TOOLS = {
-    "subagent", "subagent_fork", "list_agents", "send_message", "wait_agent",
-    "de_task", "de_session", "workflow", "task",
-}
+# 发起型：真正把任务交给子代理；控制面（wait/send/list）不是委派提示词
+SPAWN_TOOLS = {"subagent", "subagent_fork", "task", "de_task", "workflow"}
+CONTROL_TOOLS = {"send_message", "wait_agent", "list_agents", "de_session", "de_channel_send"}
+DELEGATION_TOOLS = SPAWN_TOOLS | CONTROL_TOOLS
 READ_TOOLS = {"read", "grep", "glob", "ls", "list_files", "view", "cat", "search", "find"}
 # 互不依赖、可并行：只读类 + 联网检索类
 READONLY_TOOLS = READ_TOOLS | {"read_image", "web_fetch", "web_search", "list_dir", "tree"}
@@ -128,7 +129,9 @@ class DshAnalyser:
         self.delegation_calls = []
         self.users = []
         self.user_kinds = Counter()
+        self.injected_chars = 0
         self.constraints = []
+        self._constraint_seen = set()
         self.timeline = []       # (line, type, turn)
         self.gaps = []
         self.steps = {}
@@ -159,7 +162,7 @@ class DshAnalyser:
                 delta = ts - self._last_time
                 if delta > IDLE_GAP_MS:
                     self.gaps.append({"ms": delta, "line": self._last_time_line,
-                                      "next_line": line, "ts": ts,
+                                      "next_line": line, "next_seq": seq, "ts": ts,
                                       "after": self._last_type,
                                       "resume": delta >= RESUME_GAP_MS,
                                       "waiting": self._is_wait_after(self._last_type)})
@@ -225,8 +228,9 @@ class DshAnalyser:
         })
         if name in DELEGATION_TOOLS:
             self.delegation_calls.append({
-                "line": line, "turn": turn, "name": name,
-                "args": clip(str(args), 160),
+                "line": line, "seq": seq, "ts": ts, "turn": turn, "name": name,
+                "spawn": name in SPAWN_TOOLS,
+                "args": clip(str(args_text), 4000),
             })
         key = (turn, data.get("step"))
         step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
@@ -245,12 +249,11 @@ class DshAnalyser:
             is_error = data.get("isError")
         body = text_of_content(message.get("content") or data.get("content"))
         if call_id is None:
-            self.results_without_call += 1
             return
         if call_id in self.results:
             self.counts["duplicate_results"] += 1
         self.results[call_id] = {
-            "line": line, "is_error": bool(is_error),
+            "line": line, "seq": seq, "is_error": bool(is_error),
             "size": len(body), "text": body[:2000],
         }
 
@@ -311,7 +314,7 @@ class DshAnalyser:
     def _h_llm_retry(self, data, line, seq, ts, turn):
         failure = data.get("failure") or {}
         self.retries.append({
-            "line": line, "turn": turn, "step": data.get("step"),
+            "line": line, "seq": seq, "turn": turn, "step": data.get("step"),
             "code": str(failure.get("code") or failure.get("name") or "?"),
             "message": clip(str(failure.get("message") or failure or ""), 160),
             "retry": data.get("retry"), "max": data.get("maxRetries"),
@@ -319,24 +322,25 @@ class DshAnalyser:
 
     def _h_approval_asked(self, data, line, seq, ts, turn):
         self.approvals_asked.append({
-            "line": line, "id": data.get("id"), "tool": data.get("toolName") or "?",
+            "line": line, "seq": seq, "id": data.get("id"), "tool": data.get("toolName") or "?",
             "call_id": data.get("callId"), "reason": clip(str(data.get("reason") or ""), 160),
         })
 
     def _h_approval_decided(self, data, line, seq, ts, turn):
         self.approvals_decided[data.get("id")] = {
-            "line": line, "outcome": data.get("outcome") or "?",
+            "line": line, "seq": seq, "outcome": data.get("outcome") or "?",
         }
 
     def _compaction(self, data, line):
         cid = data.get("compactionId") or line
         return self.compactions.setdefault(cid, {
-            "id": cid, "start_line": line, "end_line": None,
+            "id": cid, "start_line": line, "start_seq": None,
+            "end_line": None, "end_seq": None,
             "summary_chars": 0, "summary_line": None,
         })
 
     def _h_compaction_start(self, data, line, seq, ts, turn):
-        self._compaction(data, line)
+        self._compaction(data, line)["start_seq"] = seq
 
     def _h_compaction_summary(self, data, line, seq, ts, turn):
         entry = self._compaction(data, line)
@@ -344,21 +348,24 @@ class DshAnalyser:
         text = text_of_content(summary)
         entry["summary_chars"] = len(text)
         entry["summary_line"] = line
+        entry["summary_seq"] = seq
         entry["summary_text"] = clip(text, 12000)
 
     def _h_compaction_end(self, data, line, seq, ts, turn):
-        self._compaction(data, line)["end_line"] = line
+        entry = self._compaction(data, line)
+        entry["end_line"] = line
+        entry["end_seq"] = seq
 
     def _h_compaction_prune(self, data, line, seq, ts, turn):
         region = data.get("shadowedRange") or {}
         self.prunes.append({
-            "line": line, "tokens": int(data.get("shadowedTokenCount") or 0),
+            "line": line, "seq": seq, "tokens": int(data.get("shadowedTokenCount") or 0),
             "seqs": region.get("seqs") if isinstance(region, dict) else None,
         })
 
     def _h_job_settled(self, data, line, seq, ts, turn):
         self.jobs[data.get("jobId")] = {
-            "line": line, "kind": data.get("kind"),
+            "line": line, "seq": seq, "kind": data.get("kind"),
             "label": clip(str(data.get("label") or ""), 120),
             "status": data.get("status"), "started": data.get("startedAt"),
             "finished": data.get("finishedAt"), "cause": data.get("cause"),
@@ -377,8 +384,10 @@ class DshAnalyser:
         if t is None:
             return
         entry = self.turns.setdefault(t, {"turn": t, "start_line": line, "end_line": None,
+                                          "start_seq": seq, "end_seq": None,
                                           "start_ms": ts, "end_ms": None, "reason": None})
         entry["start_line"] = line
+        entry["start_seq"] = seq
         if entry["start_ms"] is None:
             entry["start_ms"] = ts
         if t not in self.turn_order:
@@ -397,43 +406,70 @@ class DshAnalyser:
 
     def _h_step_start(self, data, line, seq, ts, turn):
         key = (data.get("turn", turn), data.get("step"))
-        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
-                                           "end": None, "names": []})
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "seq": seq,
+                                           "start": ts, "end": None, "names": []})
         if step["start"] is None:
             step["start"] = ts
+        step.setdefault("seq", seq)
 
     def _h_step_end(self, data, line, seq, ts, turn):
         key = (data.get("turn", turn), data.get("step"))
-        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
-                                           "end": None, "names": []})
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "seq": seq,
+                                           "start": ts, "end": None, "names": []})
         step["end"] = ts
+        step.setdefault("seq", seq)
 
     def _h_user_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("content") or data.get("message") or data.get("text"))
         kind = classify_user_text(text)
         self.user_kinds[kind] += 1
-        self.users.append({"line": line, "turn": None, "text": text[:6000], "kind": kind})
+        if kind == "injected":
+            self.injected_chars += len(text)
+        self.users.append({"line": line, "seq": seq, "turn": None, "text": text[:6000], "kind": kind})
         if kind == "user":
-            self._collect_constraints(text, "user", line)
+            self._collect_constraints(text, "user", line, seq)
 
     def _h_system_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("message") or data.get("content"))
         self._sys_prompt_chars = max(self._sys_prompt_chars, len(text))
-        self._collect_constraints(text, "system", line)
+        self._collect_constraints(text, "system", line, seq)
 
     def _h_developer_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("message") or data.get("content"))
-        self._collect_constraints(text, "developer", line)
+        self._collect_constraints(text, "developer", line, seq)
 
-    def _collect_constraints(self, text, source, line):
+    @staticmethod
+    def _sentence_is_constraint_candidate(sentence):
+        """排除"长得像句子、其实不是指令"的行：表格行、纯标题、引用块、代码、问句。"""
+        if sentence.startswith(("|", ">", "#", "```", "~~~")):
+            return False
+        if " | " in sentence or sentence.count("|") >= 2:  # markdown 表格行
+            return False
+        if re.fullmatch(r"【[^】]{1,24}】", sentence):  # 纯标题
+            return False
+        if sentence.endswith(("?", "？")):  # 问句
+            return False
+        if re.fullmatch(r"[\W_]+", sentence):  # 只有符号
+            return False
+        return True
+
+    def _collect_constraints(self, text, source, line, seq):
         if not text:
             return
         for sentence in SENTENCE_SPLIT.split(text):
             sentence = sentence.strip()
             if not (4 <= len(sentence) <= 200):
                 continue
-            if CONSTRAINT_RE.search(sentence):
-                self.constraints.append({"source": source, "line": line, "text": sentence})
+            if not self._sentence_is_constraint_candidate(sentence):
+                continue
+            if not CONSTRAINT_RE.search(sentence):
+                continue
+            key = sentence[:120]
+            if key in self._constraint_seen:
+                continue
+            self._constraint_seen.add(key)
+            self.constraints.append({"source": source, "line": line, "seq": seq,
+                                     "text": sentence})
 
     # ------------------------------------------------------------- turn fill
     def _fill_user_turns(self):
@@ -459,7 +495,8 @@ class DshAnalyser:
             user["turn"] = by_line.get(user["line"])
 
     # ----------------------------------------------------------------- report
-    def report(self, top=12):
+    def report(self, top=12, thresholds=None, children=None):
+        th = thresholds or {}
         self._fill_user_turns()
 
         call_by_id = {c["call_id"]: c for c in self.calls if c["call_id"]}
@@ -488,12 +525,11 @@ class DshAnalyser:
                 stat["errors"] += 1
                 error_texts.append(result["text"])
                 if stat["first_error"] is None:
-                    stat["first_error"] = {"line": result["line"],
+                    stat["first_error"] = {"line": result["line"], "seq": result.get("seq"),
                                            "text": clip(result["text"], 160)}
 
-        for call_id in self.results:
-            if call_id not in call_by_id:
-                self.results_without_call += 1
+        # 结果无对应调用：本地计数，不修改实例状态（report 必须可重复调用）
+        results_without_call = sum(1 for cid in self.results if cid not in call_by_id)
 
         total = len(self.calls)
         tools = sorted(per_tool.values(), key=lambda s: (-s["calls"], s["name"]))
@@ -552,7 +588,7 @@ class DshAnalyser:
                 "turn": number, "steps": steps_here, "calls": calls_here,
                 "peak_prompt": max(prompts_here) if prompts_here else 0,
                 "reason": entry.get("reason"), "line": entry.get("start_line"),
-                "duration_s": duration,
+                "seq": entry.get("start_seq"), "duration_s": duration,
             })
         reasons = Counter(row["reason"] or "?" for row in turn_rows)
 
@@ -572,6 +608,7 @@ class DshAnalyser:
             loops.append({
                 "name": name, "count": len(items), "errors": failed,
                 "first_line": items[0]["line"], "last_line": items[-1]["line"],
+                "seq": items[0]["seq"],
                 "turn": items[0]["turn"], "args": items[0]["args"],
                 "all_failed": failed == len(items),
             })
@@ -595,7 +632,8 @@ class DshAnalyser:
             names = step.get("names") or []
             if step["calls"] == 1 and names and names[0] in READONLY_TOOLS:
                 current.append({"turn": key[0], "step": key[1],
-                                "tool": names[0], "line": step["line"]})
+                                "tool": names[0], "line": step["line"],
+                                "seq": step.get("seq")})
             else:
                 if len(current) >= 2:
                     windows.append(current)
@@ -609,7 +647,7 @@ class DshAnalyser:
             longest = {"length": len(head), "tool": head[0]["tool"],
                        "from_turn": head[0]["turn"], "to_turn": head[-1]["turn"],
                        "from_step": head[0]["step"], "to_step": head[-1]["step"],
-                       "line": head[0]["line"]}
+                       "line": head[0]["line"], "seq": head[0].get("seq")}
 
         # error clusters
         clusters = []
@@ -644,8 +682,8 @@ class DshAnalyser:
         compactions = sorted(self.compactions.values(),
                              key=lambda c: c["start_line"] or 0)
 
-        users = [{"line": u["line"], "turn": u["turn"], "chars": len(u["text"]),
-                  "kind": u.get("kind", "user"),
+        users = [{"line": u["line"], "seq": u.get("seq"), "turn": u["turn"],
+                  "chars": len(u["text"]), "kind": u.get("kind", "user"),
                   "text": clip(u["text"], 300)} for u in self.users]
 
         # user repeats: 只看用户真实输入，且忽略过短消息（"继续"/"好" 这类不算重复交代）
@@ -655,25 +693,27 @@ class DshAnalyser:
             if user.get("kind") != "user" or len(user["text"]) < 24:
                 continue
             key = re.sub(r"\s+", "", user["text"]).lower()
-            for line, other in seen[-50:]:
+            for line, seq, other in seen[-50:]:
                 ratio = difflib.SequenceMatcher(None, key, other).ratio()
                 if ratio >= 0.80:
                     repeats.append({"from_line": line, "to_line": user["line"],
+                                    "from_seq": seq, "to_seq": user.get("seq"),
                                     "similarity": round(ratio, 2)})
                     break
-            seen.append((user["line"], key))
+            seen.append((user["line"], user.get("seq"), key))
 
         read_repeats = [row for row in loops if row["name"] in READ_TOOLS]
 
         constraints = self._rank_constraints()
         compaction_risks = self._compaction_risks(constraints)
+        constraint_conflicts = self._constraint_conflicts(constraints)
 
         types = self.event_types
         missing = sorted(t for t in EXPECTED_TYPES if not types.get(t))
         integrity = {
             "event_types": len(types),
             "seq_breaks": self.seq_breaks,
-            "results_without_call": self.results_without_call,
+            "results_without_call": results_without_call,
             "calls_without_result": unpaired,
             "duplicate_results": self.counts.get("duplicate_results", 0),
             "bad_arguments": sum(1 for c in self.calls if c["bad_args"]),
@@ -695,6 +735,7 @@ class DshAnalyser:
         adequacy["reasons"] = reasons_list
 
         signals = self._signals(
+            th,
             errors=errors, total=total, tools=tools, loops=loops,
             reasons=reasons, rejected=rejected, job_failed=job_failed,
             usage_view=usage_view, unpaired=unpaired, peak_jumps=peak_jumps,
@@ -752,6 +793,7 @@ class DshAnalyser:
             "user_count": len(users),
             "user_repeats": repeats[:top],
             "constraints": constraints,
+            "constraint_conflicts": constraint_conflicts,
             "loops": loops[:top],
             "loop_count": len(loops),
             "serial": {
@@ -765,6 +807,13 @@ class DshAnalyser:
             "gaps": sorted(self.gaps, key=lambda g: -g["ms"])[:top],
             "read_repeats": read_repeats[:top],
             "signals": signals[:40],
+            "injected_chars": self.injected_chars,
+            "children": children or [],
+            "delegation": {
+                "spawn_calls": sum(1 for call in self.delegation_calls if call.get("spawn")),
+                "control_calls": sum(1 for call in self.delegation_calls if not call.get("spawn")),
+                "children_linked": len(children or []),
+            },
         }
 
     # -------------------------------------------------------------- helpers
@@ -810,59 +859,133 @@ class DshAnalyser:
                     risky.append({
                         "compaction": comp.get("id"), "start_line": start,
                         "summary_line": comp.get("summary_line"),
-                        "constraint_line": item["line"], "kept": round(kept, 2),
-                        "text": clip(item["text"], 160),
+                        "summary_seq": comp.get("summary_seq"),
+                        "constraint_line": item["line"],
+                        "constraint_seq": item.get("seq"),
+                        "kept": round(kept, 2), "text": clip(item["text"], 160),
                     })
         return risky
 
-    def _signals(self, **kw):
-        def add(severity, dimension, label, line, note):
+    def _constraint_conflicts(self, constraints):
+        """压缩后出现与压缩前硬约束冲突的写操作（E1，可证伪的行为证据）。
+
+        只看"约束里点到具体路径/文件"的情形：例如约束写"禁止修改 data/"，之后又对
+        data/ 下的文件执行 write/edit/rm。纯语义约束（如"不要编造数据"）不在此判定，
+        否则会退化成关键词游戏。
+        """
+        write_tools = {"write", "edit", "delete", "remove", "rm", "mv", "move",
+                       "rename", "apply_patch", "multi_edit", "write_file"}
+        shell_write = re.compile(
+            r"(?:\b(?:rm|del|mv|move|cp|copy|New-Item|Set-Content|Add-Content|"
+            r"Out-File|Remove-Item|robocopy|xcopy)\b|>{1,2}\s*\S+)", re.I)
+        path_re = re.compile(
+            r"[A-Za-z]:\\[^\s\"'`;,|)]+|(?:[\w.-]+[/\\])+[\w.-]+\.[A-Za-z0-9]{1,6}|"
+            r"[\w-]+/")
+        conflicts = []
+        users = [c for c in constraints if c["source"] == "user" and c.get("line")]
+        if not users:
+            return conflicts
+        for comp in self.compactions.values():
+            start = comp.get("start_line")
+            if not start:
+                continue
+            for item in users:
+                if item["line"] >= start:
+                    continue
+                paths = {p.strip() for p in path_re.findall(item["text"]) if len(p.strip()) >= 2}
+                if not paths:
+                    continue
+                for call in self.calls:
+                    if call["line"] <= start:
+                        continue
+                    if call["name"] not in write_tools and call["name"] not in ("pwsh", "run_code"):
+                        continue
+                    args = call.get("args") or ""
+                    if call["name"] in ("pwsh", "run_code") and not shell_write.search(args):
+                        continue
+                    hit = next((p for p in paths if p in args), None)
+                    if not hit:
+                        continue
+                    conflicts.append({
+                        "compaction": comp.get("id"), "start_line": start,
+                        "constraint_line": item["line"], "constraint_seq": item.get("seq"),
+                        "constraint": clip(item["text"], 120),
+                        "tool": call["name"], "line": call["line"], "seq": call.get("seq"),
+                        "args": clip(args, 160), "path": hit,
+                    })
+                    break
+        return conflicts
+
+    def _signals(self, th, **kw):
+        def add(severity, dimension, label, line, note, seq=None):
             out.append({"severity": severity, "dimension": dimension,
-                        "label": label, "line": line, "note": note})
+                        "label": label, "line": line, "seq": seq, "note": note})
+
+        def t(key, fallback):
+            return th.get(key, fallback)
 
         out = []
         errors = kw["errors"]
         total = kw["total"]
-        if total and errors / total >= 0.15:
+        if total and errors / total >= t("error_rate_high", 0.15):
             add("hard", "工具效率", "失败率偏高", None,
                 "%d/%d 次工具调用 isError=真" % (errors, total))
         for loop in kw["loops"][:5]:
-            if loop["count"] >= 3 and loop["all_failed"]:
+            if loop["count"] >= t("loop_hard", 2) and loop["all_failed"]:
                 add("hard", "无效重试", "同一调用重复且全部失败",
-                    loop["first_line"], "%s ×%d" % (loop["name"], loop["count"]))
-            elif loop["count"] >= 3:
+                    loop["first_line"], "%s ×%d" % (loop["name"], loop["count"]), loop.get("seq"))
+            elif loop["count"] >= t("loop_soft", 3):
                 add("soft", "工具效率", "同一调用重复",
-                    loop["first_line"], "%s ×%d" % (loop["name"], loop["count"]))
-        for reason, count in kw["reasons"].items():
-            if reason == "aborted" and count:
-                add("soft", "目标漂移", "轮次被中止", None, "aborted ×%d" % count)
+                    loop["first_line"], "%s ×%d" % (loop["name"], loop["count"]), loop.get("seq"))
+        reasons = kw["reasons"]
+        turns_total = sum(reasons.values()) or 0
+        if reasons.get("aborted") and turns_total:
+            ratio = reasons["aborted"] / float(turns_total)
+            if ratio >= t("aborted_pct", 0.2):
+                add("soft", "目标漂移", "轮次被中止", None,
+                    "aborted %d/%d（%.0f%%）" % (reasons["aborted"], turns_total, ratio * 100))
         if kw["rejected"]:
             add("hard", "提示词失效", "审批被拒", None, "rejected ×%d" % kw["rejected"])
         prompt_chars = self._sys_prompt_chars
-        if prompt_chars >= SYSTEM_PROMPT_WARN:
+        if prompt_chars >= t("system_prompt_chars", SYSTEM_PROMPT_WARN):
             add("soft", "提示词失效", "系统提示词偏大", None,
                 "%d 字符（技能/记忆一次注入的固定成本）" % prompt_chars)
+        turns = len(self.turns)
+        injected_n = self.user_kinds.get("injected", 0)
+        if turns >= 2:
+            if self.injected_chars / float(turns) >= t("injected_per_turn_chars", 8000):
+                add("soft", "上下文健康", "每轮注入成本偏高", None,
+                    "注入 %d 条 / 共 %d 字符 / 每轮约 %d 字符"
+                    % (injected_n, self.injected_chars, self.injected_chars // turns))
+        elif self.injected_chars >= t("injected_per_turn_chars", 8000):
+            # 只有 1 轮时"每轮"没有意义，直接报总量
+            add("soft", "上下文健康", "注入成本较高", None,
+                "注入 %d 条 / 共 %d 字符（本会话仅 %d 轮，按总量看）"
+                % (injected_n, self.injected_chars, turns))
         if kw["job_failed"]:
             add("soft", "工具效率", "后台任务失败", kw["job_failed"][0]["line"],
                 "%d 个 job 状态 failed" % len(kw["job_failed"]))
         usage = kw["usage_view"]
-        if usage.get("peak_pct") and usage["peak_pct"] >= 85:
+        peak_pct = usage.get("peak_pct") or 0
+        if peak_pct >= t("context_pct_high", 0.85) * 100:
             add("hard", "上下文健康", "接近上下文上限",
                 None, "峰值 %d / 窗口 %d" % (usage["prompt_max"], usage["context_window"]))
-        elif usage.get("peak_pct") and usage["peak_pct"] >= 60:
-            add("soft", "上下文健康", "上下文消耗较大", None, "峰值占比 %s%%" % usage["peak_pct"])
+        elif peak_pct >= t("context_pct_medium", 0.6) * 100:
+            add("soft", "上下文健康", "上下文消耗较大", None, "峰值占比 %s%%" % peak_pct)
         for jump in kw["peak_jumps"][:3]:
             add("soft", "上下文健康", "轮间 prompt 跳增", None,
                 "第 %d→%d 轮 %.1fx" % (jump["from_turn"], jump["to_turn"], jump["ratio"]))
         if kw["unpaired"] and total and kw["unpaired"] / total >= 0.02:
             add("soft", "工具效率", "工具结果缺失", None, "未配对 %d/%d" % (kw["unpaired"], total))
         for retry in kw["retries"][:3]:
-            add("soft", "工具效率", "模型层重试", retry["line"], retry["code"])
+            add("soft", "工具效率", "模型层重试", retry["line"], retry["code"], retry.get("seq"))
         for repeat in kw["repeats"][:2]:
             add("soft", "目标漂移", "用户重复交代", repeat["to_line"],
-                "与 L%d 相似度 %.2f" % (repeat["from_line"], repeat["similarity"]))
+                "与 L%d 相似度 %.2f" % (repeat["from_line"], repeat["similarity"]),
+                repeat.get("to_seq"))
         for gap in kw["gaps"][:4]:
-            if gap["ms"] >= 480_000 and not gap.get("resume") and not gap.get("waiting"):
+            if (gap["ms"] >= t("idle_gap_ms", 480_000)
+                    and not gap.get("resume") and not gap.get("waiting")):
                 add("soft", "工具效率", "长时间空转", gap["next_line"],
                     "%.0f 秒无事件（前一事件 %s）" % (gap["ms"] / 1000.0, gap.get("after") or "?"))
         if kw["integrity"]["missing_expected"]:
@@ -871,9 +994,9 @@ class DshAnalyser:
         return out
 
 
-def analyse(events, top=12):
+def analyse(events, top=12, thresholds=None, children=None):
     """Run the analyser over an event iterable and return the report dict."""
     analyser = DshAnalyser()
     for event in events:
         analyser.feed(event)
-    return analyser.report(top=top)
+    return analyser.report(top=top, thresholds=thresholds, children=children)

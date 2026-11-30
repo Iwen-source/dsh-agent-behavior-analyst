@@ -274,17 +274,34 @@ def _jobs(rep):
 
 
 def _subagents(rep):
-    body = "（无子代理事件）"
+    parts = []
     if rep.get("subagents"):
-        body = table(["行", "模式", "标签", "模型"],
-                     [[item["line"], item.get("mode"), item.get("label"), item.get("model")]
-                      for item in rep["subagents"]], ["r", "l", "l", "l"])
+        parts.append(table(["行", "模式", "标签", "模型"],
+                           [[item["line"], item.get("mode"), item.get("label"),
+                             item.get("model")] for item in rep["subagents"]],
+                           ["r", "l", "l", "l"]))
+    children = rep.get("children") or []
+    if children:
+        parts.append("关联到的子代理会话：\n\n" + table(
+            ["会话", "标签", "模式", "关联依据", "时间差"],
+            [[item["session"][:16], item.get("label") or "—", item.get("mode") or "—",
+              {"label": "提示词里出现标签", "time": "首事件与发起时间相邻"}.get(item["matched"], item["matched"]),
+              "—" if item.get("delta_s") is None else "%.0f 秒" % item["delta_s"]]
+             for item in children],
+            ["l", "l", "l", "l", "r"]))
+        parts.append("> 子代理会话是**独立日志文件**，父会话里只有发起调用、没有子会话事件。"
+                     "上表是本扫描器按标签或时间相邻做的关联；关联不上时不要据此判断"
+                     "\"委派没落地\"。")
+    elif rep.get("delegation_calls"):
+        parts.append("（本文件内无子代理事件；子代理若已运行，会写在独立日志文件里，"
+                     "可用 --link-subagents 关联）")
     if rep.get("delegation_calls"):
-        body += "\n\n委派调用：\n\n" + table(
-            ["行", "工具", "参数摘录"],
-            [[item["line"], item["name"], item["args"]] for item in rep["delegation_calls"]],
-            ["r", "l", "l"])
-    return body
+        parts.append("委派调用：\n\n" + table(
+            ["行", "工具", "类型", "参数摘录"],
+            [[item["line"], item["name"], "发起" if item.get("spawn") else "控制面",
+              clip(item["args"] or "", 200)] for item in rep["delegation_calls"]],
+            ["r", "l", "l", "l"]))
+    return "\n\n".join(parts) or "（无）"
 
 
 def _users(rep):
@@ -358,6 +375,14 @@ def _findings(evaluation):
                  ""]
         if finding["detail"]:
             lines += [finding["detail"], ""]
+        cause = finding.get("root_cause") or {}
+        if cause.get("text"):
+            raw = str(cause.get("confidence") or "?")
+            tag = raw if raw[:1].upper() == "E" else "E" + raw
+            extra = "（待验证的假设）" if cause.get("hypothesis") else ""
+            lines += ["**根因**：%s（%s）%s" % (cause["text"], tag, extra), ""]
+        if finding.get("impact"):
+            lines += ["**影响**：%s" % finding["impact"], ""]
         if finding["evidence"]:
             lines.append("**证据**")
             lines.append("")

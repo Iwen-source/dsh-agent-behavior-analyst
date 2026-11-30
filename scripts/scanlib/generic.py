@@ -106,6 +106,7 @@ def analyse_generic(events, top=12):
             calls.append({"line": line, "name": name,
                           "fp": fingerprint(name, args),
                           "args": clip(canonical(args) if args is not None else "", 200),
+                          "error_text": clip(str(text or ""), 400),
                           "hard": hard, "soft": soft,
                           "size": len(str(text or ""))})
         elif role in USER_ROLES and text:
@@ -148,7 +149,9 @@ def analyse_generic(events, top=12):
 
     hard_errors = [call for call in calls if call["hard"]]
     clusters = []
-    for norm, count in Counter(norm_error(call["args"]) for call in hard_errors).most_common(30):
+    # 聚类键用"错误正文"而不是调用参数：同一参数失败与不同参数失败不是同一类故障
+    keys = (norm_error(call.get("error_text") or call["args"]) for call in hard_errors)
+    for norm, count in Counter(keys).most_common(30):
         if norm:
             clusters.append({"count": count, "error": clip(norm, 220)})
 

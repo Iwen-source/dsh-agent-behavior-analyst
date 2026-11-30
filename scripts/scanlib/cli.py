@@ -17,7 +17,7 @@ from pathlib import Path
 from . import __version__
 from .dsh import DshAnalyser
 from .generic import analyse_generic
-from .model import iter_events, looks_like_dsh
+from .model import event_meta, iter_events, looks_like_dsh
 from .reader import open_text
 from .redact import redact_str
 from .render import human_bytes, render_json, render_markdown, table
@@ -32,7 +32,7 @@ class ScanError(RuntimeError):
     pass
 
 
-def scan(src, top=12, thresholds=None):
+def scan(src, top=12, thresholds=None, children=None, link=False):
     """Analyse one source. Returns (report, evaluation, meta)."""
     started = time.time()
     meta = {"path": "<stdin>" if src == "-" else str(src), "bytes": 0}
@@ -57,9 +57,16 @@ def scan(src, top=12, thresholds=None):
                 analyser.feed(event)
             for event in iterator:
                 analyser.feed(event)
-            report = analyser.report(top=top)
+            report = analyser.report(top=top, thresholds=thresholds, children=children)
         else:
             report = analyse_generic(chain(head, iterator), top=top)
+    if link:
+        try:
+            children = link_children(src, report)
+            report["children"] = children
+            report["delegation"]["children_linked"] = len(children)
+        except OSError:
+            pass
     report["format_detail"] = {
         "mode": meta.get("mode"), "decoder": meta.get("decoder"),
         "syntax": meta.get("syntax"), "bad_lines": meta.get("bad_lines", 0),
@@ -73,6 +80,8 @@ def scan(src, top=12, thresholds=None):
 
 def check(src):
     """Integrity self-check: what the reader saw and what is missing."""
+    if str(src) != "-" and Path(src).is_dir():
+        raise ScanError("--check 只接受单个日志文件；目录请用 --list 先看各会话概况")
     report, evaluation, meta = scan(src, top=0)
     integrity = report.get("integrity") or {}
     rows = [
@@ -101,6 +110,16 @@ def check(src):
     return table(["项", "值"], rows), problems
 
 
+def count_files(target):
+    path = Path(target)
+    if path.is_file():
+        return 1
+    if not path.is_dir():
+        return 0
+    return sum(1 for item in path.rglob("*")
+               if item.is_file() and item.suffix.lower() in SESSION_SUFFIXES)
+
+
 def collect_files(target):
     path = Path(target)
     if path.is_file():
@@ -114,10 +133,18 @@ def collect_files(target):
 
 
 def _display_name(path):
-    """DSH 的日志都叫 session.v4.jsonl.zstd，用会话目录名更有辨识度。"""
-    folder = path.parent.name
-    if folder.startswith("session-"):
-        return folder[:16]  # session-xxxxxxxx，够区分同目录多个会话
+    """DSH 的日志都叫 session.v4.jsonl.zstd，用会话目录名更有辨识度。
+
+    会话目录有两种：`session-<uuid>`（主会话/继续会话）与裸 `<uuid>`（子代理，
+    origin=spawn）。两种都要取目录名，否则整列全是同一个文件名。
+    """
+    if path.name.startswith("session.v4."):
+        folder = path.parent.name
+        for prefix in ("session-", "sess-"):
+            if folder.startswith(prefix):
+                return folder[:16]
+        if len(folder) >= 8:  # 裸 uuid 目录：子代理会话
+            return folder[:8]
     return path.name
 
 
@@ -130,15 +157,18 @@ def quick_row(path):
     reasons = report.get("turn_reasons") or {}
     aborted = reasons.get("aborted", 0)
     retries = report.get("retry_count", 0)
-    score = counts["tool_errors"] + retries * 2 + aborted * 3
+    calls = counts["tool_calls"]
+    # 病灶分按"每 100 次调用的病灶数"归一化，避免长会话仅凭体量排到前面；
+    # 再给小于分母下限的会话加 20% 的分母下限，防止 2 次调用 1 次失败就登顶。
+    score = (counts["tool_errors"] + retries * 2 + aborted * 3) / float(max(20, calls)) * 100
     return {
         "name": _display_name(path), "path": str(path),
         "bytes": meta["bytes"], "events": counts["events"],
-        "tools": counts["tool_calls"], "error_pct": counts["error_pct"],
+        "tools": calls, "error_pct": counts["error_pct"],
         "retries": retries, "aborted": aborted,
         "cache": (report.get("usage") or {}).get("hit_pct", 0),
         "compactions": len(report.get("compactions") or []),
-        "score": score,
+        "score": round(score, 1),
     }
 
 
@@ -164,9 +194,85 @@ def list_sessions(target):
     if broken:
         body += "\n\n无法读取：\n\n" + table(["文件", "原因"],
                                             [[row["name"], row["error"]] for row in broken])
-    body += "\n\n共 %d 个文件，%d 个可读，耗时 %.2f s。病灶分 = 失败 + 重试×2 + 中止轮×3。" % (
-        len(files), len(rows), time.time() - started)
+    total = count_files(target)
+    body += ("\n\n共 %d 个文件，本次显示 %d 个（%d 个可读），耗时 %.2f s。"
+             "病灶分 =（失败 + 重试×2 + 中止轮×3）÷ max(20, 调用数) × 100，长会话不再靠体量占位。"
+             % (total, len(files), len(rows), time.time() - started))
+    if total > len(files):
+        body += "\n\n注意：只扫描了最近的 %d 个文件；要看更早的会话，请把目录或文件直接传给扫描器。" % len(files)
     return body
+
+
+CHILD_WINDOW_MS = 300_000   # 父子会话时间相邻性：±5 分钟
+HEAD_EVENTS = 8
+
+
+def _head_meta(path):
+    """只读前几条事件：session 的 createdAt 与 subagent/descriptor。"""
+    try:
+        with open_text(str(path)) as (handle, _info):
+            created, descriptor = None, None
+            for index, event in enumerate(iter_events(handle, {})):
+                etype, data, _seq, _ts = event_meta(event)
+                if etype == "session":
+                    created = data.get("createdAt")
+                elif etype == "subagent/descriptor":
+                    descriptor = data
+                if descriptor is not None or index >= HEAD_EVENTS:
+                    break
+            return {"created_at": created, "descriptor": descriptor}
+    except (OSError, RuntimeError, ValueError):
+        return {}
+
+
+def link_children(path, report):
+    """把同一 workspace 目录下的子代理会话关联到父会话。
+
+    子代理会话是独立文件，父会话里只有 subagent 调用、没有子会话的事件；
+    关联依据（报告里会写明用的是哪条）：label 命中 > 时间相邻（±5 分钟）。
+    """
+    folder = Path(path).parent
+    workspace = folder.parent
+    spawns = [call for call in (report.get("delegation_calls") or []) if call.get("spawn")]
+    if not workspace.is_dir() or not spawns:
+        return []
+    children = []
+    for candidate in workspace.iterdir():
+        if not candidate.is_dir() or candidate.name == folder.name:
+            continue
+        log = None
+        for name in ("session.v4.jsonl.zstd", "session.v4.jsonl", "session.jsonl"):
+            if (candidate / name).is_file():
+                log = candidate / name
+                break
+        if log is None:
+            continue
+        head = _head_meta(log)
+        if not head.get("descriptor"):
+            continue
+        label = str(head["descriptor"].get("label") or "")
+        matched, delta = None, None
+        for call in spawns:
+            if label and len(label) >= 4 and label in (call.get("args") or ""):
+                matched = "label"
+                break
+        if matched is None and head.get("created_at"):
+            for call in spawns:
+                if not call.get("ts"):
+                    continue
+                gap = abs(head["created_at"] - call["ts"])
+                if gap <= CHILD_WINDOW_MS and (delta is None or gap < delta):
+                    matched, delta = "time", gap
+        if matched is None:
+            continue
+        children.append({
+            "session": candidate.name, "label": label,
+            "mode": head["descriptor"].get("mode"),
+            "created_at": head.get("created_at"), "matched": matched,
+            "delta_s": None if delta is None else round(delta / 1000.0, 1),
+        })
+    children.sort(key=lambda row: row.get("created_at") or 0)
+    return children
 
 
 def load_config(path):
@@ -202,6 +308,8 @@ def build_parser():
     parser.add_argument("--top", type=int, default=12, help="每节最多显示多少行（默认 12）")
     parser.add_argument("--list", action="store_true", help="目录模式下先做多会话体检")
     parser.add_argument("--check", action="store_true", help="只做完整性自检")
+    parser.add_argument("--link-subagents", action="store_true",
+                        help="关联同一 workspace 下的子代理会话（独立日志文件）")
     parser.add_argument("--config", help="JSON 配置文件：{top, thresholds}")
     parser.add_argument("--no-redact", action="store_true", help="关闭脱敏（不建议）")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -211,11 +319,12 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):
-            pass
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
     try:
         config = load_config(args.config)
         top = int(config.get("top", args.top))
@@ -236,7 +345,8 @@ def main(argv=None):
                 code = 0
         else:
             report, evaluation, meta = scan(args.source, top=top,
-                                            thresholds=thresholds)
+                                            thresholds=thresholds,
+                                            link=args.link_subagents)
             if args.format == "json":
                 text = render_json(report, evaluation, meta)
             else:

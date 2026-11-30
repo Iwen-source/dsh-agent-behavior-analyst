@@ -143,7 +143,15 @@ def _zstd_via_cli(raw: bytes):
 def decompress_zstd(raw: bytes):
     """Decode multi-frame zstd bytes. Returns (bytes, decoder_name)."""
     if not raw.startswith(ZSTD_MAGIC):
+        if len(raw) > MAX_INFLATE_BYTES:
+            raise RuntimeError("文件 %d MB，超过单次读取上限 %d MB"
+                               % (len(raw) // (1 << 20), MAX_INFLATE_BYTES // (1 << 20)))
         return raw, "plain"
+    # node/CLI 回退路径无法流式输出，只能整体缓冲：压缩包本身过大就先拒绝，
+    # 免得解压到一半把内存撑爆（zstandard 路径有 max_output_size 兜底）。
+    if len(raw) > MAX_INFLATE_BYTES // 2:
+        raise RuntimeError("压缩包 %d MB，解压后很可能超过上限，请先手工解压"
+                           % (len(raw) // (1 << 20)))
     for name, fn in (("zstandard", _zstd_via_zstandard),
                      ("node:zlib", _zstd_via_node),
                      ("zstd-cli", _zstd_via_cli)):

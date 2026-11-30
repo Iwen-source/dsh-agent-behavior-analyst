@@ -35,7 +35,7 @@ def scan(path, top=12):
 def run_cli(*args, stdin=None, timeout=120):
     cmd = [sys.executable, "-B", str(SCRIPTS / "dsh_log_scan.py")] + [str(a) for a in args]
     return subprocess.run(cmd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=timeout)
+                          timeout=timeout, encoding="utf-8", errors="replace")
 
 
 class ReaderTests(unittest.TestCase):
@@ -286,14 +286,30 @@ class RuleTests(unittest.TestCase):
                           "longest_readonly_window": None}}
         self.assertIsNone(rules.r13(rules._normalise(rep), dict(rules.DEFAULTS)))
 
-    def test_r19_flags_missing_constraint_after_compaction(self):
+    def test_r19_flags_conflicting_call_after_compaction(self):
+        # 主判据是行为证据：压缩后真的动了被约束禁止的路径
         rep = {"format": "dsh-v4", "counts": {"events": 100, "tool_calls": 10},
-               "compaction_risks": [{"compaction": "c1", "start_line": 10,
-                                     "summary_line": 12, "constraint_line": 5,
-                                     "kept": 0.0, "text": "禁止修改 data/ 下的原始文件"}]}
+               "constraint_conflicts": [{
+                   "compaction": "c1", "start_line": 10, "constraint_line": 5,
+                   "constraint_seq": 5, "constraint": "禁止修改 data/ 下的原始文件",
+                   "tool": "write", "line": 20, "seq": 20,
+                   "args": "data/raw.csv", "path": "data/"}]}
         out = rules.r19(rules._normalise(rep), dict(rules.DEFAULTS))
         self.assertIsNotNone(out)
-        self.assertEqual(out["severity"], "medium")
+        self.assertEqual(out["severity"], "high")
+        self.assertEqual(out["confidence"], "E1")
+        self.assertIn("L20 event=20", out["evidence"][1]["anchor"])
+
+    def test_r19_retention_alone_is_only_a_hint(self):
+        # 只有保留率、没有行为证据时最多 low，且需要多份摘要全 0
+        rows = [{"compaction": "c%d" % i, "start_line": 10, "summary_line": 12,
+                 "constraint_line": 5, "kept": 0.0, "text": "禁止修改 data/"}
+                for i in range(3)]
+        rep = {"format": "dsh-v4", "counts": {"events": 100, "tool_calls": 10},
+               "compaction_risks": rows}
+        out = rules.r19(rules._normalise(rep), dict(rules.DEFAULTS))
+        self.assertIsNotNone(out)
+        self.assertEqual(out["severity"], "low")
         self.assertEqual(out["confidence"], "E3")
 
     def test_r19_silent_without_risk(self):
@@ -379,23 +395,30 @@ class RenderTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_markdown_renders_root_cause_and_impact(self):
+        done = run_cli(SAMPLE)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("**根因**", done.stdout)
+        self.assertIn("**影响**", done.stdout)
+        self.assertNotIn("（EE", done.stdout)
+
     def test_markdown_run(self):
         done = run_cli(SAMPLE)
-        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[:400])
-        text = done.stdout.decode("utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr[:400])
+        text = done.stdout
         self.assertIn("结论摘要", text)
         self.assertIn("## 1.", text)
 
     def test_json_run(self):
         done = run_cli(SAMPLE, "--format", "json")
         self.assertEqual(done.returncode, 0)
-        data = json.loads(done.stdout.decode("utf-8"))
+        data = json.loads(done.stdout)
         self.assertEqual(data["report"]["counts"]["events"], 40)
 
     def test_check_clean_file(self):
         done = run_cli(SAMPLE, "--check")
         self.assertEqual(done.returncode, 0)
-        self.assertIn("无阻断性问题", done.stdout.decode("utf-8"))
+        self.assertIn("无阻断性问题", done.stdout)
 
     def test_check_detects_bad_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,23 +426,23 @@ class CliTests(unittest.TestCase):
             path.write_text('{"type":"session","version":4,"id":"s"}\n{broken\n', encoding="utf-8")
             done = run_cli(path, "--check")
             self.assertEqual(done.returncode, 2)
-            self.assertIn("坏行", done.stdout.decode("utf-8"))
+            self.assertIn("坏行", done.stdout)
 
     def test_stdin(self):
-        payload = SAMPLE.read_bytes()
+        payload = SAMPLE.read_text(encoding="utf-8")
         done = run_cli("-", "--format", "json", stdin=payload)
-        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[:400])
-        self.assertEqual(json.loads(done.stdout.decode("utf-8"))["report"]["counts"]["events"], 40)
+        self.assertEqual(done.returncode, 0, done.stderr[:400])
+        self.assertEqual(json.loads(done.stdout)["report"]["counts"]["events"], 40)
 
     def test_version(self):
         done = run_cli("--version")
         self.assertEqual(done.returncode, 0)
-        self.assertIn("0.3.0", done.stdout.decode("utf-8") + done.stderr.decode("utf-8"))
+        self.assertIn("0.3.1", done.stdout + done.stderr)
 
     def test_missing_path(self):
         done = run_cli(ROOT / "definitely-missing.jsonl")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("出错", done.stderr.decode("utf-8", "replace"))
+        self.assertIn("出错", done.stderr)
 
     def test_out_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,7 +454,7 @@ class CliTests(unittest.TestCase):
     def test_bad_config_missing_file(self):
         done = run_cli(SAMPLE, "--config", ROOT / "no-such-config.json")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("读不到配置文件", done.stderr.decode("utf-8", "replace"))
+        self.assertIn("读不到配置文件", done.stderr)
 
     def test_bad_config_unknown_key(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -439,7 +462,7 @@ class CliTests(unittest.TestCase):
             path.write_text('{"error_rate_hi": 0.2}', encoding="utf-8")
             done = run_cli(SAMPLE, "--config", path)
             self.assertEqual(done.returncode, 1)
-            err = done.stderr.decode("utf-8", "replace")
+            err = done.stderr
             self.assertIn("未知阈值", err)
             self.assertIn("error_rate_high", err)
 
@@ -449,7 +472,7 @@ class CliTests(unittest.TestCase):
             path.write_text("not json", encoding="utf-8")
             done = run_cli(SAMPLE, "--config", path)
             self.assertEqual(done.returncode, 1)
-            self.assertIn("不是合法 JSON", done.stderr.decode("utf-8", "replace"))
+            self.assertIn("不是合法 JSON", done.stderr)
 
     def test_good_config_changes_threshold(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -457,7 +480,7 @@ class CliTests(unittest.TestCase):
             path.write_text('{"error_rate_high": 0.99}', encoding="utf-8")
             done = run_cli(SAMPLE, "--config", path, "--format", "json")
             self.assertEqual(done.returncode, 0)
-            data = json.loads(done.stdout.decode("utf-8"))
+            data = json.loads(done.stdout)
             evaluation = data["evaluation"]["findings"]
             r01 = [f for f in evaluation if f["id"] == "R01"]
             self.assertTrue(r01)
@@ -469,7 +492,7 @@ class CliTests(unittest.TestCase):
             path.write_text('User: hello\n{{"broken": \nAssistant: hi\n', encoding="utf-8")
             done = run_cli(path, "--check")
             self.assertEqual(done.returncode, 2)
-            self.assertIn("坏行", done.stdout.decode("utf-8"))
+            self.assertIn("坏行", done.stdout)
 
     def test_list_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -477,7 +500,7 @@ class CliTests(unittest.TestCase):
             shutil.copy(SAMPLE, Path(tmp) / "two.jsonl")
             done = run_cli(tmp, "--list")
             self.assertEqual(done.returncode, 0)
-            text = done.stdout.decode("utf-8")
+            text = done.stdout
             self.assertIn("病灶分", text)
             self.assertIn("共 2 个文件", text)
 
@@ -493,7 +516,7 @@ class CliTests(unittest.TestCase):
                                       "text": "key sk-abcdefghijklmnop mail a.b@corp.com"}]},
             }) + "\n", encoding="utf-8")
             done = run_cli(path)
-            text = done.stdout.decode("utf-8")
+            text = done.stdout
             self.assertNotIn("sk-abcdefghijklmnop", text)
             self.assertNotIn("a.b@corp.com", text)
 

@@ -62,9 +62,14 @@ dsh-log-scan session.v4.jsonl.zstd --check
 dsh-log-scan session.jsonl --format json --out report.json
 dsh-log-scan session.jsonl --config examples/thresholds.json
 
-# 5) 从管道读
+# 5) 子代理是独立会话文件：父会话要评估第五维就加关联
+dsh-log-scan "sessions/.../parent/session.v4.jsonl.zstd" --link-subagents
+
+# 6) 从管道读
 type conversation.txt | dsh-log-scan -
 ```
+
+所有阈值只有一个来源（`scanlib/rules.py` 的 `DEFAULTS`）；报告里的"信号总表"也读同一份阈值，不会出现"规则关了、信号还在报"的情况。
 
 Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`，路径加引号即可。
 
@@ -79,25 +84,42 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 
 ## 输出长什么样
 
-报告是结论先行的 markdown，第一节直接给三件事（节选）：
+报告是结论先行的 markdown，第一节直接给三件事（节选，来自 `examples/sample_session.v4.jsonl`）：
 
 ```text
-## 1. 结论摘要（先看这三件事）
-1. [high] R01 工具失败率 80.0%，集中在 glob、pwsh —— 先修工具调用本身，再谈提示词。
-   证据：L14 glob / L29 pwsh
+## 1. 结论摘要
 
-## 4. 快速体检
-| 事件 | 轮次 | 工具 | 失败 | 缓存命中 | prompt 峰值 | 占窗 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 40 | 2 | 5 | 4 | 73.0% | 34800 | 27.2% |
+- 事件 **40** 条，工具调用 **5** 次（失败 4，80.0%），完整轮次 **2**。
+- 峰值上下文 **34800** token（窗口占比 27.2%），缓存命中 **73.0%**。
+- 首条结论：**[R02][high] 同一调用失败后原样重试**
+- 分级统计：高危 1 / 中危 5 / 低危 0；未评估检查项 0 条。
 
-## 17. 逐条诊断（按严重度）
-### R02 · high · 同参重复调用且全部失败
-- 现象：glob 以相同参数重复 3 次，其中失败 3 次
-- 证据：L14 "{\"pattern\":\"data/*.csv\"}"
-- 建议：把"失败两次即换策略"写进提示词，或改用一次列目录 + 批量读取
-- 验证：改完重跑同一任务，重复组应归零
-- 置信：E2（硬信号缺失，但有行号佐证）
+## 3. 快速体检
+
+| 指标         | 值    | 说明                   |
+| ------------ | ----- | ---------------------- |
+| 工具调用     | 5     | -                      |
+| 失败调用     | 4     | isError=真             |
+| 失败率       | 80.0% | 样本 <20 次时仅作参考  |
+| 轮次         | 2     | turn/start 计数        |
+| 步骤         | 4     | step/start 计数        |
+| LLM 调用     | 4     | assistant/message 计数 |
+| PTC 子调用   | 0     | 根调用 0 个            |
+| 结果体积 p95 | 109   | 字符                   |
+
+## 18. 逐条诊断与策略
+
+### [R02][high] 同一调用失败后原样重试
+
+1 组调用参数完全相同且全部失败，最多的一组是 glob ×3（L14–L18）。这是最典型的空转：模型没有拿到新信息，却再次提交同一请求。
+
+**证据**
+
+- `L14 event=12` glob ×3，参数：{"pattern":"data/*.csv"}
+
+**建议动作（prompt）**：同一工具同一参数失败一次后，禁止原样重试；必须先读取错误原文并改参数或换工具。
+
+**验收**：重跑后 R02 不再触发（无 all_failed 重复组）
 ```
 
 技能在此基础上产出四块报告：`【行为诊断总览】`、`【逐条诊断与策略】`、`【立即行动清单】`、`【诊断边界与数据缺口】`。
@@ -109,7 +131,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | R01 | 工具失败率 ≥ 8%（≥15% 升 high） | 工具 |
 | R02 | 同参调用重复 ≥ 2 次且全部失败 | 漂移 |
 | R03 | 同一文件被重复读取 ≥ 3 次 | 工具 |
-| R04 | 中止轮占比 ≥ 20% | 漂移 |
+| R04 | 中止轮占比 ≥ 20%（且 ≥10 轮；200 轮里 1 次不报） | 漂移 |
 | R05 | 审批被拒 ≥ 1 次 | 提示词 |
 | R06 | prompt 峰值占窗 ≥ 60%（≥85% 升 high） | 上下文 |
 | R07 | 压缩 ≥ 3 次，或摘要 < 200 字 | 上下文 |
@@ -117,14 +139,14 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | R09 | LLM 重试 ≥ 3 次 | 漂移 |
 | R10 | 后台任务失败 ≥ 1 次 | 协作 |
 | R11 | 同一用户指令被重复交代 ≥ 2 次 | 提示词 |
-| R12 | 约束句 ≥ 12 条（含"系统提示过长"） | 提示词 |
-| R13 | 连续 ≥4 步各只调一次只读工具 | 工具 |
-| R14 | 委派调用但无子代理记录 | 协作 |
-| R15 | 工具返回 p95 ≥ 20 KB | 工具 |
-| R16 | 相邻步骤重复且无变化（空转） | 漂移 |
+| R12 | 真实用户约束 ≥ 12 条（表格行/标题/问句不计；系统提示词规模改为软信号） | 提示词 |
+| R13 | 连续 ≥4 步各只调一次只读工具（≥8 步升 high；不再用"单调用占比"） | 工具 |
+| R14 | 发起型委派（`subagent`/`subagent_fork`）提示词缺目标/输入/输出/验收 | 协作 |
+| R15 | 工具返回 p95 ≥ 20000 字符 | 工具 |
+| R16 | 两次交互之间静默 ≥ 5 分钟（轮次结束/审批后等待不算） | 漂移 |
 | R17 | 日志完整性异常（坏行/缺配对/seq 回退） | 数据 |
 | R18 | 样本不足（< 20 事件或 < 3 次工具调用） | 数据 |
-| R19 | 压缩后用户硬约束在摘要里特征词保留率 <0.5（需回原文确认） | 上下文健康 |
+| R19 | 压缩后出现违反压缩前用户硬约束的写操作（E1）；保留率 <0.5 只是辅助信号（E3） | 上下文健康 |
 
 阈值都可以用 `--config` 覆盖（示例见 [`examples/thresholds.json`](examples/thresholds.json)）。
 
@@ -166,17 +188,17 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 63 条回归测试
+    └── test_scan.py               # 65 条回归测试
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v     # 59 tests, 纯标准库
+python -m unittest discover -s tests -v     # 65 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
-测试覆盖：压缩后约束保留（R19）、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、半截报告不崩、CJK 表格对齐、章节号连续、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
+测试覆盖：约束冲突/保留（R19）、父子会话关联、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、半截报告不崩、CJK 表格对齐、章节号连续、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
 
 ## 设计原则
 
