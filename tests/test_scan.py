@@ -368,6 +368,49 @@ class CliTests(unittest.TestCase):
             self.assertEqual(done.returncode, 0)
             self.assertIn("结论摘要", out.read_text(encoding="utf-8"))
 
+    def test_bad_config_missing_file(self):
+        done = run_cli(SAMPLE, "--config", ROOT / "no-such-config.json")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("读不到配置文件", done.stderr.decode("utf-8", "replace"))
+
+    def test_bad_config_unknown_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text('{"error_rate_hi": 0.2}', encoding="utf-8")
+            done = run_cli(SAMPLE, "--config", path)
+            self.assertEqual(done.returncode, 1)
+            err = done.stderr.decode("utf-8", "replace")
+            self.assertIn("未知阈值", err)
+            self.assertIn("error_rate_high", err)
+
+    def test_bad_config_not_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text("not json", encoding="utf-8")
+            done = run_cli(SAMPLE, "--config", path)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("不是合法 JSON", done.stderr.decode("utf-8", "replace"))
+
+    def test_good_config_changes_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text('{"error_rate_high": 0.99}', encoding="utf-8")
+            done = run_cli(SAMPLE, "--config", path, "--format", "json")
+            self.assertEqual(done.returncode, 0)
+            data = json.loads(done.stdout.decode("utf-8"))
+            evaluation = data["evaluation"]["findings"]
+            r01 = [f for f in evaluation if f["id"] == "R01"]
+            self.assertTrue(r01)
+            self.assertNotEqual(r01[0]["severity"], "high")
+
+    def test_text_mode_counts_json_like_bad_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mixed.txt"
+            path.write_text('User: hello\n{{"broken": \nAssistant: hi\n', encoding="utf-8")
+            done = run_cli(path, "--check")
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("坏行", done.stdout.decode("utf-8"))
+
     def test_list_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             shutil.copy(SAMPLE, Path(tmp) / "one.jsonl")

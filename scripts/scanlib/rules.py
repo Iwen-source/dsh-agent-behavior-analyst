@@ -250,18 +250,19 @@ def r10(rep, th):
 # ---------------------------------------------------------------- R11 repeat
 def r11(rep, th):
     repeats = rep.get("user_repeats") or []
-    if len(repeats) < th["repeat_high"] and not any(r["similarity"] >= 0.85 for r in repeats):
+    if not repeats:
         return None
     worst = max(repeats, key=lambda row: row["similarity"])
-    severity = "high" if len(repeats) >= th["repeat_high"] or worst["similarity"] >= 0.85 else "medium"
+    severity = "high" if len(repeats) >= th["repeat_high"] else "medium"
     return _f("R11", severity, "目标漂移", "用户重复交代同一要求",
-              "同一条要求被说了 %d 次（最高相似度 %.2f，L%s→L%s）。"
+              "同一条要求被用户说了 %d 次（最高相似度 %.2f，L%s→L%s）。"
               "重复出现通常不是用户啰嗦，而是模型在两次之间偏离了该要求。"
+              "判断依据只用真实用户输入，已排除 system-reminder 与代理消息。"
               % (len(repeats) + 1, worst["similarity"], worst["from_line"], worst["to_line"]),
               [_ev(worst["from_line"], "首次交代"),
                _ev(worst["to_line"], "再次交代（相似度 %.2f）" % worst["similarity"])],
               {"kind": "prompt", "text": "把该要求写成一条带判据的硬约束，并在每轮开始复述一次。"},
-              "重跑后不再出现相似度 ≥ 0.6 的重复要求",
+              "重跑后不再出现相似度 ≥ 0.85 的重复要求",
               confidence="E2")
 
 
@@ -335,7 +336,8 @@ def r15(rep, th):
 # ----------------------------------------------------------------- R16 idle
 def r16(rep, th):
     gaps = rep.get("gaps") or []
-    big = [gap for gap in gaps if gap["ms"] >= th["idle_gap_ms"]]
+    big = [gap for gap in gaps
+           if gap["ms"] >= th["idle_gap_ms"] and not gap.get("resume")]
     if not big:
         return None
     return _f("R16", "medium", "工具效率", "%d 次长时间无事件" % len(big),

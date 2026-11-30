@@ -27,6 +27,7 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 - **结论先行**：报告第一节就是"最该修的三件事"，后面才是数据表；可疑信号按维度归到"漂移 / 工具 / 上下文 / 提示词 / 协作"。
 - **硬信号 / 软信号分离**：结构化字段（`isError`、`status`、`turn/end.reason`）算硬证据；文本里出现 "error" 字样只算软信号，单独列出，不污染失败率。
 - **PTC 扇出分析**：区分根调用与 `tool/ptc-dispatch` 子调用，统计每次 `run_code` 实际调度了几个子工具——扇出为 1 说明用 PTC 反而不划算。
+- **系统注入不冒充用户**：`user/message` 里混着 `<system-reminder>`、`Time sampled…`、技能清单、审批策略变更，报告按 `用户 / 系统注入 / 代理消息` 分列，只有真实用户输入参与"目标漂移 / 重复交代 / 约束抽取"；跨天恢复（间隔 ≥1 小时）也不算"空转"。
 - **成本、轮次与压缩**：token 分类、缓存命中、prompt 峰值与窗口余量、轮次终止原因（completed / aborted）、每轮最大跳变、compaction 耗时与摘要长度。
 - **失败链路**：LLM 重试码、流式响应异常、审批通过/拒绝、后台任务失败。
 - **完整性自检**：`--check` 报告坏行、seq 回退、call/result 不配对、参数非法（它们决定报告可信度）。
@@ -164,13 +165,13 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 52 条回归测试
+    └── test_scan.py               # 57 条回归测试
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v     # 52 tests, 纯标准库
+python -m unittest discover -s tests -v     # 57 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
@@ -200,3 +201,4 @@ python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ## License
 
 [MIT](LICENSE)
+

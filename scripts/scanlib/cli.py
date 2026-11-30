@@ -66,6 +66,7 @@ def scan(src, top=12, thresholds=None):
     }
     evaluation = evaluate(report, thresholds)
     meta["elapsed_s"] = round(time.time() - started, 3)
+    meta["generated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     meta["top"] = top
     return report, evaluation, meta
 
@@ -171,10 +172,22 @@ def list_sessions(target):
 def load_config(path):
     if not path:
         return {}
-    with open(path, "r", encoding="utf-8") as handle:
-        data = json.load(handle)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except OSError as exc:
+        raise ScanError("读不到配置文件 %s：%s" % (path, exc.strerror or exc))
+    except ValueError as exc:
+        raise ScanError("配置文件不是合法 JSON（%s）：%s" % (path, exc))
     if not isinstance(data, dict):
-        raise ScanError("配置文件必须是 JSON 对象")
+        raise ScanError("配置文件必须是 JSON 对象，例如 {\"error_rate_high\": 0.2}")
+    unknown = [key for key in data
+               if key not in DEFAULTS and key not in ("top", "thresholds")
+               and not key.startswith("_")]
+    if unknown:
+        raise ScanError(
+            "配置文件里有未知阈值：%s\n可用键：%s"
+            % (", ".join(sorted(unknown)), ", ".join(sorted(DEFAULTS))))
     return data
 
 
@@ -203,10 +216,12 @@ def main(argv=None):
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except (ValueError, OSError):
             pass
-    config = load_config(args.config)
-    top = int(config.get("top", args.top))
-
     try:
+        config = load_config(args.config)
+        top = int(config.get("top", args.top))
+        thresholds = dict(config.get("thresholds") or {})
+        thresholds.update({k: v for k, v in config.items() if k in DEFAULTS})
+
         if args.list:
             text = "# 多会话体检\n\n" + list_sessions(args.source)
             code = 0
@@ -221,7 +236,7 @@ def main(argv=None):
                 code = 0
         else:
             report, evaluation, meta = scan(args.source, top=top,
-                                            thresholds=config.get("thresholds"))
+                                            thresholds=thresholds)
             if args.format == "json":
                 text = render_json(report, evaluation, meta)
             else:

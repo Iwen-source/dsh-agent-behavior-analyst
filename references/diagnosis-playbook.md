@@ -139,12 +139,14 @@
 2. 把 `tool/ptc-dispatch` 计入工具调用总数 → 分表统计。
 3. 用 `tool/result` 找工具名 → 名字只在 `tool/call`。
 4. 用 `user/message` 数当轮次数 → 用 `turn/start`（一条用户消息可能只是补充）。
-5. 用总 token 累加当 prompt 峰值 → 用单次 `inputTokens` 最大值。
+5. 用单次 `inputTokens` 最大值当 prompt 峰值 → prompt 是 `inputTokens + cacheReadTokens + cacheWriteTokens`（`totalTokens` 还含输出）。
 6. 猜上下文窗口 → 读 `request/context.contextWindow`。
 7. 把"压缩了"直接等于"丢约束" → 按第 3 节三步验证。
 8. 把"模型没复述约束"当违反 → 看工具调用是否冲突。
 9. 把"重试"一律当坏行为 → 区分传输层抖动与策略失效。
 10. 把 PTC 扇出 1 一律当浪费 → 单动作步骤里它仍省 token。
+11. 把 `user/message` 里的 `<system-reminder>`、`Time sampled…`、技能清单当成用户输入 → 按"类型"列取真实用户，否则"用户反复交代"必假。
+12. 把跨天恢复会话之间的小时级间隔当"空转" → 间隔 ≥1 小时记为 `resume`，不参与空转判定。
 
 ## 9. 从现象追到根因：追问链
 

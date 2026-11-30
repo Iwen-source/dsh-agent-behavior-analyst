@@ -186,10 +186,19 @@ def iter_events(fh, meta=None):
 
 def _text_events(fh, meta):
     meta.setdefault("text_lines", 0)
+    meta.setdefault("bad_lines", 0)
     for line_no, line in enumerate(fh, 1):
         text = line.rstrip("\r\n")
         if not text.strip():
             continue
+        stripped = text.strip()
+        if stripped[:1] in "{[":
+            # 看着像 JSON 却解析失败：这是格式问题，不是正文，必须计数而不是静默吞掉。
+            try:
+                json.loads(stripped)
+            except ValueError:
+                meta["bad_lines"] += 1
+                continue
         meta["text_lines"] += 1
         role = ""
         match = re.match(r"^\s*(user|human|assistant|ai|agent|system|tool|function)\s*[:：]\s*(.*)$",

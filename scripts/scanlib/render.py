@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 
 from .redact import clip
 
@@ -57,6 +58,21 @@ def _section(title, body):
 
 
 # --------------------------------------------------------------------- parts
+def _fmt_ms(value):
+    if not value:
+        return "-"
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if stamp > 1e11:  # 毫秒
+        stamp /= 1000.0
+    try:
+        return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return str(value)
+
+
 def _header(rep, meta):
     session = rep.get("session") or {}
     model = rep.get("model") or {}
@@ -72,7 +88,8 @@ def _header(rep, meta):
         "| 会话 | %s |" % (session.get("id") or "-"),
         "| 模型 / 窗口 | %s / %s |" % (model.get("name") or "-",
                                      ("%d" % model["context_window"]) if model.get("context_window") else "-"),
-        "| 生成时间 | %s |" % meta.get("generated_at", "-"),
+        "| 生成时间 | %s |" % _fmt_ms(session.get("created_at")),
+        "| 扫描时间 | %s |" % (meta.get("generated_at") or "-"),
         "| 耗时 | %.2f s |" % meta.get("elapsed_s", 0.0),
         "",
     ]
@@ -260,10 +277,17 @@ def _subagents(rep):
 
 
 def _users(rep):
+    kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息"}
     rows = [[item["line"], item["turn"] if item.get("turn") is not None else "—",
-             item["chars"], clip(item["text"], 200)]
+             kinds.get(item.get("kind"), "?"),
+             item["chars"], clip(item["text"], 160)]
             for item in rep["users"]]
-    body = table(["行", "轮", "字数", "内容摘录"], rows, ["r", "r", "r", "l"])
+    body = table(["行", "轮", "类型", "字数", "内容摘录"], rows, ["r", "r", "l", "r", "l"])
+    counts = rep["counts"]
+    body += ("\n\n> 真实用户输入 %d 条；系统注入 %d 条、代理消息 %d 条已单独归类，"
+             "不参与\"用户意图/重复交代\"判断。"
+             % (counts.get("user_messages", 0), counts.get("injected_messages", 0),
+                counts.get("agent_messages", 0)))
     if rep.get("user_repeats"):
         body += "\n\n重复交代：\n\n" + table(
             ["首见行", "再次行", "相似度"],

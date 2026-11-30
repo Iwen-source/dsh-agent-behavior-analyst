@@ -19,14 +19,19 @@
 - `--list` 用会话目录名（`session-xxxxxxxx`）而不是统一的 `session.v4.jsonl.zstd` 区分行。
 - 用户消息表新增 `—` 占位与 200 字摘录，避免超长粘贴撑爆表格。
 - 单行 `{"events":[...]}` 包装体先拆一层再当事件流。
+- **用户消息分类**：`user/message` 里混有 `<system-reminder>`、`Time sampled…`、技能清单、审批策略变更等系统注入，现在按 `用户 / 系统注入 / 代理消息` 分列，只有真实用户输入参与目标漂移与约束抽取。
+- 跨天恢复会话（间隔 ≥ 1 小时）不再被当成"长时间空转"。
 
 ### Fixed
 - **上下文规模低估约 5 倍**：prompt 应为 `inputTokens + cacheReadTokens + cacheWriteTokens`，此前只取 `inputTokens`。真实会话实测峰值 726560（69.3% 窗口），旧值 149181。
+- **"用户重复交代"假阳性**：把系统注入的时间戳/技能清单当用户重复输入，并因短消息共用词而误报；改为只对真实用户、≥24 字、`difflib` 相似度 ≥0.80 判定。
+- `--config` 一度不生效（读的是 `thresholds` 子键，而文件是扁平结构），且非法 JSON 会抛 traceback；现在三种错误都给中文提示并退出 1。
+- 纯文本模式下像 JSON 的坏行被静默吞掉，`--check` 显示"坏行 0"；现在计数并退出 2。
 - `rules.evaluate` 遇不完整报告直接 `KeyError`：新增 rep 归一化 + 逐规则容错。
 - `r06` 的 `%` 格式化把裸 `85%` 当占位符，真实会话扫描崩溃。
 - `generic` 模式因缺 `tool/function/command` 键把工具事件当普通事件，`tool_errors` 恒为 0。
 - 脱敏：JWT 短签名漏打码且正则括号不平衡会抛 `re.error`；补 Slack/Teams webhook、PEM 私钥；`sk-` 门槛降到 12 位。
-- CJK 表格分隔行宽度错乱；`_next_steps` 编号出现 `1,1,1,4,5`。
+- CJK 表格分隔行宽度错乱；`_next_steps` 编号出现 `1,1,1,4,5`；`生成时间` 显示 `-`；`--list` 每行同名。
 
 ## v0.2.0 — 2026-11-30
 

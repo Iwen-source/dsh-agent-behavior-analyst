@@ -18,6 +18,7 @@ Field notes that shaped this file:
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from collections import Counter, defaultdict
@@ -26,7 +27,28 @@ from .model import event_meta, fingerprint, norm_error, text_of_content
 from .redact import clip
 
 IDLE_GAP_MS = 60_000
+RESUME_GAP_MS = 3_600_000  # >1h 视为会话恢复/用户离开，不是空转
 MAX_CLUSTERS = 200
+
+# user/message 里混着：用户真实输入、系统注入（记忆/技能/时间提示）、代理间消息。
+# 只有第一种能当"用户意图"用；其余参与统计但必须分类，否则会产出"用户重复交代"这类假结论。
+USER_KIND_PATTERNS = (
+    ("injected", re.compile(
+        r"^\s*(?:<system-reminder>|<available_skills>|\[memsearch\]|\[bili\]|"
+        r"Time sampled while preparing|A skill is a reusable set|"
+        r"The user changed the|Note: the user|"
+        r"以下是本轮|可用技能)", re.I)),
+    ("agent", re.compile(r"^\s*Agent\s+\S+\s+sent a message", re.I)),
+)
+
+
+def classify_user_text(text):
+    head = (text or "")[:400]
+    for kind, pattern in USER_KIND_PATTERNS:
+        if pattern.search(head):
+            return kind
+    return "user"
+
 
 CONSTRAINT_RE = re.compile(
     r"(禁止|不得|不要|不许|必须|务必|只能|一律|铁律|严禁|不允许|强制|"
@@ -87,6 +109,7 @@ class DshAnalyser:
         self.subagents = []
         self.delegation_calls = []
         self.users = []
+        self.user_kinds = Counter()
         self.constraints = []
         self.timeline = []       # (line, type, turn)
         self.gaps = []
@@ -112,7 +135,8 @@ class DshAnalyser:
                 delta = ts - self._last_time
                 if delta > IDLE_GAP_MS:
                     self.gaps.append({"ms": delta, "line": self._last_time_line,
-                                      "next_line": line, "ts": ts})
+                                      "next_line": line, "ts": ts,
+                                      "resume": delta >= RESUME_GAP_MS})
             self._last_time = ts
             self._last_time_line = line
 
@@ -352,8 +376,11 @@ class DshAnalyser:
 
     def _h_user_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("content") or data.get("message") or data.get("text"))
-        self.users.append({"line": line, "turn": None, "text": text[:6000]})
-        self._collect_constraints(text, "user", line)
+        kind = classify_user_text(text)
+        self.user_kinds[kind] += 1
+        self.users.append({"line": line, "turn": None, "text": text[:6000], "kind": kind})
+        if kind == "user":
+            self._collect_constraints(text, "user", line)
 
     def _h_system_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("message") or data.get("content"))
@@ -559,27 +586,23 @@ class DshAnalyser:
                              key=lambda c: c["start_line"] or 0)
 
         users = [{"line": u["line"], "turn": u["turn"], "chars": len(u["text"]),
+                  "kind": u.get("kind", "user"),
                   "text": clip(u["text"], 300)} for u in self.users]
 
-        # user repeats: near-duplicate instructions
+        # user repeats: 只看用户真实输入，且忽略过短消息（"继续"/"好" 这类不算重复交代）
         repeats = []
         seen = []
         for user in self.users:
-            words = re.findall(r"[\w\u4e00-\u9fff]+", user["text"].lower())
-            gram = set(words)
-            if len(gram) < 4:
-                seen.append((user["line"], gram))
+            if user.get("kind") != "user" or len(user["text"]) < 24:
                 continue
-            for line, other in seen:
-                if not other:
-                    continue
-                inter = len(gram & other)
-                union = len(gram | other)
-                if union and inter / union >= 0.6:
+            key = re.sub(r"\s+", "", user["text"]).lower()
+            for line, other in seen[-50:]:
+                ratio = difflib.SequenceMatcher(None, key, other).ratio()
+                if ratio >= 0.80:
                     repeats.append({"from_line": line, "to_line": user["line"],
-                                    "similarity": round(inter / union, 2)})
+                                    "similarity": round(ratio, 2)})
                     break
-            seen.append((user["line"], gram))
+            seen.append((user["line"], key))
 
         read_repeats = [row for row in loops if row["name"] in READ_TOOLS]
 
@@ -631,6 +654,9 @@ class DshAnalyser:
                 "steps": len(self.steps), "turns": len(turn_rows),
                 "result_bytes_median": _median(sizes), "result_bytes_p95": _p95(sizes),
                 "system_prompt_chars": self._sys_prompt_chars,
+                "user_messages": self.user_kinds.get("user", 0),
+                "injected_messages": self.user_kinds.get("injected", 0),
+                "agent_messages": self.user_kinds.get("agent", 0),
             },
             "event_types": [{"type": k, "count": v} for k, v in types.most_common()],
             "adequacy": adequacy,
@@ -736,7 +762,7 @@ class DshAnalyser:
             add("soft", "目标漂移", "用户重复交代", repeat["to_line"],
                 "与 L%d 相似度 %.2f" % (repeat["from_line"], repeat["similarity"]))
         for gap in kw["gaps"][:2]:
-            if gap["ms"] >= 480_000:
+            if gap["ms"] >= 480_000 and not gap.get("resume"):
                 add("soft", "工具效率", "长时间空转", gap["next_line"],
                     "%.0f 秒无事件" % (gap["ms"] / 1000.0))
         if kw["integrity"]["missing_expected"]:
