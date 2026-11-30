@@ -12,9 +12,9 @@
   "repeat_high": 2,
   "constraint_overload": 12,
   "system_prompt_chars": 20000,
-  "one_call_step_ratio": 0.5,
   "result_p95_big": 20000,
   "idle_gap_ms": 300000,
   "compaction_many": 3,
   "compaction_summary_min": 200
 }
+

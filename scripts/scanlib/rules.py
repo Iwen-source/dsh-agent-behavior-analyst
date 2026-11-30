@@ -25,7 +25,6 @@ DEFAULTS = {
     "repeat_high": 2,
     "constraint_overload": 12,
     "system_prompt_chars": 20000,
-    "one_call_step_ratio": 0.5,
     "result_p95_big": 20000,
     "idle_gap_ms": 300000,
     "compaction_many": 3,
@@ -286,20 +285,28 @@ def r12(rep, th):
 
 # ---------------------------------------------------------------- R13 serial
 def r13(rep, th):
-    steps = rep["counts"].get("steps") or 0
-    if steps < 6:
+    """只读串行窗口：连续多步各只调一次只读工具，本可并行。
+
+    不再用"单调用步骤占比"判定——编码型会话几乎每步一次工具调用，
+    占比高是正常形态，用它报"没并行"会变成全员误报。
+    """
+    serial = rep["serial"]
+    longest = serial.get("longest_readonly_window") or {}
+    length = longest.get("length") or 0
+    if length < 4:
         return None
-    one_call = rep["serial"]["one_call_steps"]
-    ratio = one_call / steps
-    if ratio < th["one_call_step_ratio"]:
-        return None
-    return _f("R13", "medium", "工具效率", "%d/%d 步只有一个工具调用" % (one_call, steps),
-              "单调用步骤占比 %s%%，说明多数步骤没有并行化：可以合并的独立读取被拆成多轮，"
-              "每轮都要付一次完整推理成本。" % _pct(ratio),
-              [_ev(rep["serial"]["examples"][0]["line"], "串行样例：%s" % rep["serial"]["examples"][0]["name"])]
-              if rep["serial"]["examples"] else [],
-              {"kind": "prompt", "text": "把互不依赖的读取/检查合并到同一轮并行执行，只在结果互相依赖时串行。"},
-              "重跑后单调用步骤占比 < %d%%" % _pct(th["one_call_step_ratio"]),
+    tool = longest.get("tool") or "?"
+    span = "L%s" % longest["line"] if longest.get("line") else "?"
+    return _f("R13", "high" if length >= 8 else "medium", "工具效率",
+              "连续 %d 步只读串行（%s）" % (length, tool),
+              "同一工具 `%s` 连续 %d 步各只调一次，从 %s（turn %s step %s 到 turn %s step %s）。"
+              "这些读取互不依赖，合并成一次批量调用/PTC 扇出即可省掉 %d 次完整推理。"
+              % (tool, length, span, longest.get("from_turn"), longest.get("from_step"),
+                 longest.get("to_turn"), longest.get("to_step"), length - 1),
+              [_ev(longest["line"], "串行窗口起点：%s" % tool)] if longest.get("line") else [],
+              {"kind": "workflow",
+               "text": "遇到 ≥3 个互不依赖的读取，用一次 PTC/批量调用取完；依赖关系写进注释再串行。"},
+              "重跑后最长只读串行窗口 < 4 步",
               confidence="E2")
 
 
@@ -465,3 +472,4 @@ def evaluate(rep, thresholds=None):
         "thresholds": th,
     }
     return {"findings": findings, "skipped": skipped, "rule_errors": rule_errors, "summary": summary}
+

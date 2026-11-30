@@ -256,6 +256,23 @@ class RuleTests(unittest.TestCase):
                 out = rule(rules._normalise(dict(self.report)), dict(rules.DEFAULTS))
                 self.assertTrue(out is None or isinstance(out, dict))
 
+    def test_r13_flags_readonly_serial_window(self):
+        rep = {"format": "dsh-v4", "counts": {"steps": 12},
+               "serial": {"longest_readonly_window": {
+                   "length": 6, "tool": "read", "line": 42,
+                   "from_turn": 1, "from_step": 3, "to_turn": 1, "to_step": 8}}}
+        out = rules.r13(rules._normalise(rep), dict(rules.DEFAULTS))
+        self.assertIsNotNone(out)
+        self.assertEqual(out["severity"], "medium")
+        self.assertIn("read", out["title"])
+
+    def test_r13_ignores_high_single_call_ratio(self):
+        # 编码型会话每步一次调用是常态：只看占比会全员误报
+        rep = {"format": "dsh-v4", "counts": {"steps": 985},
+               "serial": {"one_call_steps": 839, "readonly_windows": 0,
+                          "longest_readonly_window": None}}
+        self.assertIsNone(rules.r13(rules._normalise(rep), dict(rules.DEFAULTS)))
+
     def test_thresholds_are_overridable(self):
         relaxed = rules.evaluate(dict(self.report), {"error_rate_high": 0.9})
         r01 = [item for item in relaxed["findings"] if item["id"] == "R01"][0]

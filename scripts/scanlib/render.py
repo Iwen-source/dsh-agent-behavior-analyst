@@ -304,13 +304,21 @@ def _constraints(rep):
 
 
 def _serial(rep):
+    longest = rep["serial"].get("longest_readonly_window") or {}
     rows = [
+        ["最长只读串行", longest.get("length", 0), "连续步各只调一次只读工具（可并行）"],
+        ["只读串行段数", rep["serial"].get("readonly_windows", 0), "长度 ≥2 的连续段"],
         ["单调用步骤", rep["serial"]["one_call_steps"], "步骤总数 %d" % rep["counts"]["steps"]],
         ["连续同名调用", rep["serial"]["serial_runs"], "相邻两次工具名相同"],
     ]
     body = table(["项", "次数", "说明"], rows, ["l", "r", "l"])
+    if longest:
+        body += ("\n\n最长窗口：`%s` 从 L%s 起连续 %d 步（turn %s step %s → turn %s step %s）。"
+                 % (longest.get("tool", "?"), longest.get("line"), longest.get("length", 0),
+                    longest.get("from_turn"), longest.get("from_step"),
+                    longest.get("to_turn"), longest.get("to_step")))
     if rep["serial"]["examples"]:
-        body += "\n\n样例：\n\n" + table(
+        body += "\n\n相邻同名样例：\n\n" + table(
             ["行", "工具"], [[item["line"], item["name"]] for item in rep["serial"]["examples"]],
             ["r", "l"])
     return body

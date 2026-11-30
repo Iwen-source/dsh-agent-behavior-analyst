@@ -118,7 +118,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | R10 | 后台任务失败 ≥ 1 次 | 协作 |
 | R11 | 同一用户指令被重复交代 ≥ 2 次 | 提示词 |
 | R12 | 约束句 ≥ 12 条（含"系统提示过长"） | 提示词 |
-| R13 | 单调用步骤占比 ≥ 50% | 工具 |
+| R13 | 连续 ≥4 步各只调一次只读工具 | 工具 |
 | R14 | 委派调用但无子代理记录 | 协作 |
 | R15 | 工具返回 p95 ≥ 20 KB | 工具 |
 | R16 | 相邻步骤重复且无变化（空转） | 漂移 |
@@ -165,13 +165,13 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 57 条回归测试
+    └── test_scan.py               # 59 条回归测试
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v     # 57 tests, 纯标准库
+python -m unittest discover -s tests -v     # 59 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
@@ -188,7 +188,7 @@ python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ## 已知局限
 
 - 规则阈值是通用起点，不是绝对标准；不同任务类型（探索型 vs 交付型）应各自校准，`--config` 就是为此准备的。
-- "单调用步骤占比"在探索型会话里天然偏高，报告只给 medium 并提示人工判断。
+- "只读串行"只在同一工具连续 ≥4 步时提示：编码型会话本来就一步一次调用，用占比判定会全员误报。
 - 纯文本对话记录只能做时间线重建，统计置信度低，报告会明确标注。
 - 日志被截断时 `tool/result` 可能找不到对应的 `tool/call`，归为未配对而不是猜一个。
 - PTC 子调用与根调用是两套计数，分表呈现，不做加总。
@@ -201,4 +201,6 @@ python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ## License
 
 [MIT](LICENSE)
+
+
 

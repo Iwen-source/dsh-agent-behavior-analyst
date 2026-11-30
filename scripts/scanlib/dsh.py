@@ -62,6 +62,8 @@ DELEGATION_TOOLS = {
     "de_task", "de_session", "workflow", "task",
 }
 READ_TOOLS = {"read", "grep", "glob", "ls", "list_files", "view", "cat", "search", "find"}
+# 互不依赖、可并行：只读类 + 联网检索类
+READONLY_TOOLS = READ_TOOLS | {"read_image", "web_fetch", "web_search", "list_dir", "tree"}
 
 EXPECTED_TYPES = {
     "session", "turn/start", "turn/end", "step/start", "assistant/message",
@@ -202,9 +204,12 @@ class DshAnalyser:
                 "args": clip(str(args), 160),
             })
         key = (turn, data.get("step"))
-        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts, "end": None})
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
+                                           "end": None, "names": []})
         step["calls"] += 1
         step["end"] = ts
+        if len(step["names"]) < 4:
+            step["names"].append(name)
 
     def _h_tool_result(self, data, line, seq, ts, turn):
         message = data.get("message") if isinstance(data.get("message"), dict) else data
@@ -365,13 +370,15 @@ class DshAnalyser:
 
     def _h_step_start(self, data, line, seq, ts, turn):
         key = (data.get("turn", turn), data.get("step"))
-        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts, "end": None})
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
+                                           "end": None, "names": []})
         if step["start"] is None:
             step["start"] = ts
 
     def _h_step_end(self, data, line, seq, ts, turn):
         key = (data.get("turn", turn), data.get("step"))
-        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts, "end": None})
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
+                                           "end": None, "names": []})
         step["end"] = ts
 
     def _h_user_message(self, data, line, seq, ts, turn):
@@ -552,6 +559,31 @@ class DshAnalyser:
                 serial_runs.append({"name": call["name"], "line": call["line"]})
             previous = call
 
+        # 只读串行窗口：连续多步每步只调一次只读工具（可并行却没并行）
+        windows = []
+        current = []
+        for key in sorted(self.steps, key=lambda k: (k[0] if k[0] is not None else -1,
+                                                     k[1] if k[1] is not None else -1)):
+            step = self.steps[key]
+            names = step.get("names") or []
+            if step["calls"] == 1 and names and names[0] in READONLY_TOOLS:
+                current.append({"turn": key[0], "step": key[1],
+                                "tool": names[0], "line": step["line"]})
+            else:
+                if len(current) >= 2:
+                    windows.append(current)
+                current = []
+        if len(current) >= 2:
+            windows.append(current)
+        windows.sort(key=len, reverse=True)
+        longest = None
+        if windows:
+            head = windows[0]
+            longest = {"length": len(head), "tool": head[0]["tool"],
+                       "from_turn": head[0]["turn"], "to_turn": head[-1]["turn"],
+                       "from_step": head[0]["step"], "to_step": head[-1]["step"],
+                       "line": head[0]["line"]}
+
         # error clusters
         clusters = []
         norm_counts = Counter(norm_error(text) for text in error_texts)
@@ -694,6 +726,8 @@ class DshAnalyser:
                 "one_call_steps": len(one_call_steps),
                 "serial_runs": len(serial_runs),
                 "examples": serial_runs[:top],
+                "readonly_windows": len(windows),
+                "longest_readonly_window": longest,
             },
             "error_clusters": clusters[:top],
             "gaps": sorted(self.gaps, key=lambda g: -g["ms"])[:top],
