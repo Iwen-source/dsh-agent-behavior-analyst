@@ -23,7 +23,7 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 
 - **DSH v4 原生解析**：直接读 `session.v4.jsonl.zstd`（多帧 zstd 自动解码），按 `callId` 把 `tool/call` 与 `tool/result` 关联，用 `isError` 判定失败，而不是靠关键词猜。
 - **token 口径正确**：`prompt = inputTokens + cacheReadTokens + cacheWriteTokens`，`total = totalTokens`，缓存命中率 = `cacheRead / prompt`。把 `inputTokens` 当上下文规模是这类工具最常见的错（在真实会话上会低估 5 倍）。
-- **规则引擎**：18 条可解释规则（R01–R18）把统计翻译成"结论 + 证据行 + 补丁"，每条都带严重度、置信等级（E1/E2/E3）与验证方式；数据不足时规则显式跳过，不硬造结论。
+- **规则引擎**：19 条可解释规则（R01–R19）把统计翻译成"结论 + 证据行 + 补丁"，每条都带严重度、置信等级（E1/E2/E3）与验证方式；数据不足时规则显式跳过，不硬造结论。
 - **结论先行**：报告第一节就是"最该修的三件事"，后面才是数据表；可疑信号按维度归到"漂移 / 工具 / 上下文 / 提示词 / 协作"。
 - **硬信号 / 软信号分离**：结构化字段（`isError`、`status`、`turn/end.reason`）算硬证据；文本里出现 "error" 字样只算软信号，单独列出，不污染失败率。
 - **PTC 扇出分析**：区分根调用与 `tool/ptc-dispatch` 子调用，统计每次 `run_code` 实际调度了几个子工具——扇出为 1 说明用 PTC 反而不划算。
@@ -124,6 +124,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | R16 | 相邻步骤重复且无变化（空转） | 漂移 |
 | R17 | 日志完整性异常（坏行/缺配对/seq 回退） | 数据 |
 | R18 | 样本不足（< 20 事件或 < 3 次工具调用） | 数据 |
+| R19 | 压缩后用户硬约束在摘要里特征词保留率 <0.5（需回原文确认） | 上下文健康 |
 
 阈值都可以用 `--config` 覆盖（示例见 [`examples/thresholds.json`](examples/thresholds.json)）。
 
@@ -161,11 +162,11 @@ dsh-agent-behavior-analyst/
 │       ├── model.py               # 事件模型、指纹、错误归一、脱敏引用
 │       ├── dsh.py                 # DSH v4 流式分析器
 │       ├── generic.py             # 通用 JSONL/纯文本回退
-│       ├── rules.py               # R01–R18 规则引擎
+│       ├── rules.py               # R01–R19 规则引擎
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 59 条回归测试
+    └── test_scan.py               # 60 条回归测试
 ```
 
 ## 开发与测试
@@ -175,7 +176,7 @@ python -m unittest discover -s tests -v     # 59 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
-测试覆盖：多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、半截报告不崩、CJK 表格对齐、章节号连续、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
+测试覆盖：压缩后约束保留（R19）、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、半截报告不崩、CJK 表格对齐、章节号连续、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
 
 ## 设计原则
 

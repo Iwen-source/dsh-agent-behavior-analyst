@@ -229,6 +229,13 @@ def _compaction(rep):
         rows.append(["#%s" % item["id"], item.get("start_line"), item.get("end_line"),
                      item.get("summary_chars", 0), item.get("summary_line")])
     body = table(["压缩", "开始行", "结束行", "摘要字数", "摘要行"], rows, ["l", "r", "r", "r", "r"])
+    risks = rep.get("compaction_risks") or []
+    if risks:
+        body += ("\n\n**压缩后约束复核**（特征词保留率 <0.5，需回原文确认）：\n\n"
+                 + table(["压缩前约束行", "摘要行", "保留率", "约束"],
+                         [[item["constraint_line"], item["summary_line"],
+                           "%.2f" % item["kept"], item["text"]] for item in risks[:8]],
+                         ["r", "r", "r", "l"]))
     if rep.get("prunes"):
         body += "\n\n" + table(["裁剪行", "shadowed tokens"],
                                [[item["line"], item["tokens"]] for item in rep["prunes"]], ["r", "r"])

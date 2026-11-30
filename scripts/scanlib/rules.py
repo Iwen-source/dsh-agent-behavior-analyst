@@ -397,8 +397,26 @@ def r18(rep, th):
               confidence="E1")
 
 
+def r19(rep, th):
+    """压缩摘要是否还带着压缩前的用户硬约束（E3 启发式，需人工复核）。"""
+    risks = rep.get("compaction_risks") or []
+    if not risks:
+        return None
+    worst = min(risks, key=lambda row: row["kept"])
+    return _f("R19", "medium", "上下文健康", "压缩后约束可能没带过来",
+              "%d 条压缩前的用户硬约束，在摘要里的特征词保留率低于 0.5（最低 %.2f）。"
+              "这是启发式：摘要可能把约束改写得更抽象，所以必须回原文确认，不能直接判“丢了”。"
+              % (len(risks), worst["kept"]),
+              [_ev(worst["constraint_line"], "压缩前约束：%s" % worst["text"]),
+               _ev(worst["summary_line"], "压缩摘要行（L%s 之后）" % worst["start_line"])],
+              {"kind": "prompt",
+               "text": "把硬约束放进每次都会注入的位置（system 段/技能/记忆 key），不要只依赖历史摘要。"},
+              "压缩后原文复述或每次注入里能查到该约束",
+              confidence="E3")
+
+
 RULES = (r01, r02, r03, r04, r05, r06, r07, r08, r09, r10,
-         r11, r12, r13, r14, r15, r16, r17, r18)
+         r11, r12, r13, r14, r15, r16, r17, r18, r19)
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 

@@ -44,6 +44,19 @@ USER_KIND_PATTERNS = (
 )
 
 
+def _terms(text):
+    """可比对的特征词：中文二元组 + 英文词 + 3 位以上数字。"""
+    terms = set()
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", text or ""):
+        for i in range(len(run) - 1):
+            terms.add(run[i:i + 2])
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9_./-]{3,}", text or ""):
+        terms.add(word.lower())
+    for num in re.findall(r"\d{3,}", text or ""):
+        terms.add(num)
+    return terms
+
+
 def classify_user_text(text):
     head = (text or "")[:600]
     for kind, pattern in USER_KIND_PATTERNS:
@@ -328,8 +341,10 @@ class DshAnalyser:
     def _h_compaction_summary(self, data, line, seq, ts, turn):
         entry = self._compaction(data, line)
         summary = data.get("summary") or data.get("content") or ""
-        entry["summary_chars"] = len(text_of_content(summary))
+        text = text_of_content(summary)
+        entry["summary_chars"] = len(text)
         entry["summary_line"] = line
+        entry["summary_text"] = clip(text, 12000)
 
     def _h_compaction_end(self, data, line, seq, ts, turn):
         self._compaction(data, line)["end_line"] = line
@@ -651,6 +666,7 @@ class DshAnalyser:
         read_repeats = [row for row in loops if row["name"] in READ_TOOLS]
 
         constraints = self._rank_constraints()
+        compaction_risks = self._compaction_risks(constraints)
 
         types = self.event_types
         missing = sorted(t for t in EXPECTED_TYPES if not types.get(t))
@@ -724,7 +740,9 @@ class DshAnalyser:
             "approvals": approvals[:top],
             "approval_count": len(approvals),
             "approval_rejected": rejected,
-            "compactions": compactions,
+            "compactions": [{k: v for k, v in item.items() if k != "summary_text"}
+                            for item in compactions],
+            "compaction_risks": compaction_risks,
             "prunes": self.prunes,
             "jobs": jobs[:top],
             "job_failed": job_failed[:top],
@@ -766,6 +784,36 @@ class DshAnalyser:
             ranked.extend(buckets[source][:quotas[source]])
         ranked.sort(key=lambda item: order.get(item["source"], 9))
         return ranked[:limit]
+
+    def _compaction_risks(self, constraints):
+        """压缩摘要是否还带着压缩前的用户硬约束。
+
+        E3 启发式：摘要里找不到约束的关键词，不代表约束一定丢了（可能被改写成
+        更抽象的一句话），但足以要求人工回原文复核。
+        """
+        risky = []
+        users = [c for c in constraints if c["source"] == "user"]
+        for comp in self.compactions.values():
+            text = comp.get("summary_text") or ""
+            start = comp.get("start_line")
+            if not text or not start:
+                continue
+            summary_terms = _terms(text)
+            for item in users:
+                if item["line"] >= start:
+                    continue
+                terms = _terms(item["text"])
+                if not terms:
+                    continue
+                kept = len(terms & summary_terms) / float(len(terms))
+                if kept < 0.5:
+                    risky.append({
+                        "compaction": comp.get("id"), "start_line": start,
+                        "summary_line": comp.get("summary_line"),
+                        "constraint_line": item["line"], "kept": round(kept, 2),
+                        "text": clip(item["text"], 160),
+                    })
+        return risky
 
     def _signals(self, **kw):
         def add(severity, dimension, label, line, note):

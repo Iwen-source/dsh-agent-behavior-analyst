@@ -6,7 +6,9 @@
 
 ### Added
 - `scripts/scanlib/` 包：`reader`（多帧 zstd / gz / stdin / 编码回退）、`model`（事件模型、指纹、错误归一）、`dsh`（DSH v4 流式分析器）、`generic`（通用回退）、`rules`（R01–R18）、`render`（markdown/JSON）、`cli`。
-- **规则引擎 R01–R18**：每条 finding 带 `severity / dimension / title / detail / evidence(行号+原文) / patch / verify / confidence`；无法评估时显式跳过并记入 `rule_errors`。
+- **规则引擎 R01–R19**：每条 finding 带 `severity / dimension / title / detail / evidence(行号+原文) / patch / verify / confidence`；无法评估时显式跳过并记入 `rule_errors`。
+- **R19 压缩后约束复核**：把每次 `compaction/summary` 的摘要文本与压缩前的用户硬约束做特征词保留率比对（<0.5 才报，E3 需回原文确认），回答"压缩之后那条铁律还在不在"。
+- **R13 改为只读串行窗口**：连续 ≥4 步各只调一次只读工具（read/read_image/grep/glob…）才报，不再用"单调用步骤占比"（编码型会话会全员误报）。
 - **结论先行报告**：第 1 节"最该修的三件事"，第 20 节"建议的下一步"按维度生成。
 - `--check`：坏行、seq 回退、缺事件、call/result 未配对、参数非法、样本判定六项完整性自检，异常时退出码 2。
 - `--config`：阈值 JSON 覆盖，样例 `examples/thresholds.json`。
@@ -21,6 +23,9 @@
 - 单行 `{"events":[...]}` 包装体先拆一层再当事件流。
 - **用户消息分类**：`user/message` 里混有 `<system-reminder>`、`Time sampled…`、技能清单、审批策略变更等系统注入，现在按 `用户 / 系统注入 / 代理消息` 分列，只有真实用户输入参与目标漂移与约束抽取。
 - 跨天恢复会话（间隔 ≥ 1 小时）不再被当成"长时间空转"。
+- 轮次结束/审批之后的静默（等父代理派活、等人工点点）不计入空转，单独统计为 `waiting_gaps`。
+- 图片/文件附件行（`<path>…</path><type>image</type>`）归为"附件"，不再当成用户指令参与重复交代判定。
+- R12"约束密度过高"只数真实用户约束，系统提示词规模改为软信号"系统提示词偏大"（>20000 字符）。
 
 ### Fixed
 - **上下文规模低估约 5 倍**：prompt 应为 `inputTokens + cacheReadTokens + cacheWriteTokens`，此前只取 `inputTokens`。真实会话实测峰值 726560（69.3% 窗口），旧值 149181。
