@@ -29,6 +29,7 @@ from .redact import clip
 IDLE_GAP_MS = 60_000
 RESUME_GAP_MS = 3_600_000  # >1h 视为会话恢复/用户离开，不是空转
 MAX_CLUSTERS = 200
+SYSTEM_PROMPT_WARN = 20_000  # 系统提示词字符数，超过即单列为注入成本
 
 # user/message 里混着：用户真实输入、系统注入（记忆/技能/时间提示）、代理间消息。
 # 只有第一种能当"用户意图"用；其余参与统计但必须分类，否则会产出"用户重复交代"这类假结论。
@@ -38,12 +39,13 @@ USER_KIND_PATTERNS = (
         r"Time sampled while preparing|A skill is a reusable set|"
         r"The user changed the|Note: the user|"
         r"以下是本轮|可用技能)", re.I)),
+    ("attachment", re.compile(r"^\s*<path>[^<]{1,400}</path>\s*<type>[^<]{1,40}</type>", re.I)),
     ("agent", re.compile(r"^\s*Agent\s+\S+\s+sent a message", re.I)),
 )
 
 
 def classify_user_text(text):
-    head = (text or "")[:400]
+    head = (text or "")[:600]
     for kind, pattern in USER_KIND_PATTERNS:
         if pattern.search(head):
             return kind
@@ -51,9 +53,10 @@ def classify_user_text(text):
 
 
 CONSTRAINT_RE = re.compile(
-    r"(禁止|不得|不要|不许|必须|务必|只能|一律|铁律|严禁|不允许|强制|"
-    r"never|must|always|do not|forbidden|required)",
-    re.I,
+    r"(禁止|不得|不要|不许|必须|务必|只能|一律|铁律|严禁|不允许|强制)|"
+    # 英文约束必须是"句首祈使/情态"，否则 "the artifacts do not support" 也会被当成约束
+    r"(?:^|[\n。；;]|\.\s+)\s*(?:never|must|always|only|do not|don't|forbidden|required)\b",
+    re.I | re.M,
 )
 SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n]+")
 
@@ -120,9 +123,15 @@ class DshAnalyser:
         self._last_seq = None
         self._last_time = None
         self._last_time_line = None
+        self._last_type = None
         self._sys_prompt_chars = 0
 
     # ------------------------------------------------------------------ feed
+    @staticmethod
+    def _is_wait_after(etype):
+        """这几类事件之后的静默是"等下一轮/等审批"，不是空转。"""
+        return etype in {"turn/end", "session/end-seed", "approval/asked"}
+
     def feed(self, ev):
         etype, data, seq, ts = event_meta(ev)
         line = ev.get("_line")
@@ -138,9 +147,12 @@ class DshAnalyser:
                 if delta > IDLE_GAP_MS:
                     self.gaps.append({"ms": delta, "line": self._last_time_line,
                                       "next_line": line, "ts": ts,
-                                      "resume": delta >= RESUME_GAP_MS})
+                                      "after": self._last_type,
+                                      "resume": delta >= RESUME_GAP_MS,
+                                      "waiting": self._is_wait_after(self._last_type)})
             self._last_time = ts
             self._last_time_line = line
+        self._last_type = etype
 
         turn = data.get("turn") if isinstance(data.get("turn"), int) else None
         if etype in ("turn/start", "turn/end", "user/message"):
@@ -689,6 +701,8 @@ class DshAnalyser:
                 "user_messages": self.user_kinds.get("user", 0),
                 "injected_messages": self.user_kinds.get("injected", 0),
                 "agent_messages": self.user_kinds.get("agent", 0),
+                "attachment_messages": self.user_kinds.get("attachment", 0),
+                "waiting_gaps": sum(1 for gap in self.gaps if gap.get("waiting")),
             },
             "event_types": [{"type": k, "count": v} for k, v in types.most_common()],
             "adequacy": adequacy,
@@ -776,6 +790,10 @@ class DshAnalyser:
                 add("soft", "目标漂移", "轮次被中止", None, "aborted ×%d" % count)
         if kw["rejected"]:
             add("hard", "提示词失效", "审批被拒", None, "rejected ×%d" % kw["rejected"])
+        prompt_chars = self._sys_prompt_chars
+        if prompt_chars >= SYSTEM_PROMPT_WARN:
+            add("soft", "提示词失效", "系统提示词偏大", None,
+                "%d 字符（技能/记忆一次注入的固定成本）" % prompt_chars)
         if kw["job_failed"]:
             add("soft", "工具效率", "后台任务失败", kw["job_failed"][0]["line"],
                 "%d 个 job 状态 failed" % len(kw["job_failed"]))
@@ -795,10 +813,10 @@ class DshAnalyser:
         for repeat in kw["repeats"][:2]:
             add("soft", "目标漂移", "用户重复交代", repeat["to_line"],
                 "与 L%d 相似度 %.2f" % (repeat["from_line"], repeat["similarity"]))
-        for gap in kw["gaps"][:2]:
-            if gap["ms"] >= 480_000 and not gap.get("resume"):
+        for gap in kw["gaps"][:4]:
+            if gap["ms"] >= 480_000 and not gap.get("resume") and not gap.get("waiting"):
                 add("soft", "工具效率", "长时间空转", gap["next_line"],
-                    "%.0f 秒无事件" % (gap["ms"] / 1000.0))
+                    "%.0f 秒无事件（前一事件 %s）" % (gap["ms"] / 1000.0, gap.get("after") or "?"))
         if kw["integrity"]["missing_expected"]:
             add("soft", "数据质量", "缺少预期事件", None,
                 "、".join(kw["integrity"]["missing_expected"]))

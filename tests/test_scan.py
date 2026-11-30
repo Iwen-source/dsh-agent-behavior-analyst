@@ -149,6 +149,19 @@ class DshReportTests(unittest.TestCase):
     def setUpClass(cls):
         cls.report, cls.evaluation, cls.meta = scan(SAMPLE)
 
+    def test_user_message_kinds(self):
+        cases = {
+            "Time sampled while preparing turn 1, step 1: ...": "injected",
+            "<system-reminder> rules </system-reminder>": "injected",
+            "Agent lead sent a message: please redo": "agent",
+            "<path>D:\\x\\a.png</path>\n<type>image</type>\n<content>image/webp ...":
+                "attachment",
+            "帮我改一下 README 的安装说明": "user",
+        }
+        for text, expected in cases.items():
+            with self.subTest(expected=expected):
+                self.assertEqual(dsh.classify_user_text(text), expected)
+
     def test_headline_counts(self):
         counts = self.report["counts"]
         self.assertEqual(counts["events"], 40)

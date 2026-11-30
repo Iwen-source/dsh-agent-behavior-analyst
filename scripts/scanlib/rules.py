@@ -268,14 +268,15 @@ def r11(rep, th):
 # ----------------------------------------------------------- R12 constraints
 def r12(rep, th):
     users = [c for c in rep.get("constraints") or [] if c["source"] == "user"]
-    chars = rep["counts"].get("system_prompt_chars") or 0
-    if len(users) < th["constraint_overload"] and chars < th["system_prompt_chars"]:
+    if len(users) < th["constraint_overload"]:
         return None
-    detail = "用户侧约束 %d 条" % len(users)
+    chars = rep["counts"].get("system_prompt_chars") or 0
+    detail = "用户侧硬约束 %d 条" % len(users)
     if chars:
         detail += "，系统提示词 %d 字符" % chars
     return _f("R12", "medium", "提示词失效", "约束密度过高",
-              detail + "。约束越多，模型越容易选择性遵守，且互相冲突时无法判断优先级。",
+              detail + "。约束越多，模型越容易选择性遵守，且互相冲突时无法判断优先级。"
+              "只看用户侧条数：系统提示词大是注入成本问题，不该算成\"约束过多\"。",
               [_ev(item["line"], "%s（%s）" % (item["text"], item["source"]))
                for item in (rep.get("constraints") or [])[:3]],
               {"kind": "prompt", "text": "按“必须/优先/禁止”三档重写约束，合并同类项，总数控制在 8 条以内。"},
@@ -344,7 +345,8 @@ def r15(rep, th):
 def r16(rep, th):
     gaps = rep.get("gaps") or []
     big = [gap for gap in gaps
-           if gap["ms"] >= th["idle_gap_ms"] and not gap.get("resume")]
+           if gap["ms"] >= th["idle_gap_ms"] and not gap.get("resume")
+           and not gap.get("waiting")]
     if not big:
         return None
     return _f("R16", "medium", "工具效率", "%d 次长时间无事件" % len(big),

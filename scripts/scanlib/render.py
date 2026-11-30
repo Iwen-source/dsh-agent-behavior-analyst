@@ -216,6 +216,10 @@ def _turns(rep, top):
                  ["r", "r", "r", "r", "l", "r"])
     if rep.get("turn_reasons"):
         body += "\n\n结束原因分布：" + "、".join("%s×%d" % pair for pair in rep["turn_reasons"].items())
+    waiting = rep["counts"].get("waiting_gaps") or 0
+    if waiting:
+        body += ("\n\n> 另有 %d 段静默出现在轮次结束/审批之后，属于等待下一轮或等待人工，"
+                 "不计入空转。" % waiting)
     return body
 
 
@@ -277,17 +281,17 @@ def _subagents(rep):
 
 
 def _users(rep):
-    kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息"}
+    kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息", "attachment": "附件"}
     rows = [[item["line"], item["turn"] if item.get("turn") is not None else "—",
              kinds.get(item.get("kind"), "?"),
              item["chars"], clip(item["text"], 160)]
             for item in rep["users"]]
     body = table(["行", "轮", "类型", "字数", "内容摘录"], rows, ["r", "r", "l", "r", "l"])
     counts = rep["counts"]
-    body += ("\n\n> 真实用户输入 %d 条；系统注入 %d 条、代理消息 %d 条已单独归类，"
-             "不参与\"用户意图/重复交代\"判断。"
+    body += ("\n\n> 真实用户输入 %d 条；系统注入 %d 条、代理消息 %d 条、附件 %d 条已单独归类，"
+             "不参与\"用户意图/重复交代\"判断。附件行只是图片/文件元数据，不是指令。"
              % (counts.get("user_messages", 0), counts.get("injected_messages", 0),
-                counts.get("agent_messages", 0)))
+                counts.get("agent_messages", 0), counts.get("attachment_messages", 0)))
     if rep.get("user_repeats"):
         body += "\n\n重复交代：\n\n" + table(
             ["首见行", "再次行", "相似度"],
