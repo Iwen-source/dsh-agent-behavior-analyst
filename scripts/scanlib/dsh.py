@@ -24,6 +24,7 @@ import re
 from collections import Counter, defaultdict
 
 from .model import event_meta, fingerprint, norm_error, text_of_content
+from .rules import DEFAULTS
 from .redact import clip
 
 IDLE_GAP_MS = 60_000
@@ -65,6 +66,15 @@ def classify_user_text(text):
             return kind
     return "user"
 
+
+# 只有"否定型"约束才可能被违反；"必须/务必/只能"是正向指令，写同一路径是遵守，不是冲突
+NEGATION_RE = re.compile(
+    r"(禁止|不得|不要|不许|严禁|不允许|不能|不可|切勿|禁止修改|禁止写入|"
+    r"\bdo not\b|\bdon't\b|\bnever\b|\bmust not\b|\bforbidden\b|\bavoid\b)",
+    re.I,
+)
+ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s\"'`;,|)]+")
+REL_PATH_RE = re.compile(r"(?<![\w:/\\])[\w.-]+(?:[/\\][\w.-]+)+")
 
 CONSTRAINT_RE = re.compile(
     r"(禁止|不得|不要|不许|必须|务必|只能|一律|铁律|严禁|不允许|强制)|"
@@ -284,7 +294,7 @@ class DshAnalyser:
         out = int(usage.get("outputTokens") or 0)
         total = int(usage.get("totalTokens") or 0) or (inp + read + write + out)
         self.usage.append({
-            "line": line, "turn": data.get("turn", turn), "step": data.get("step"),
+            "line": line, "seq": seq, "turn": data.get("turn", turn), "step": data.get("step"),
             "input": inp, "cache_read": read, "cache_write": write, "output": out,
             "prompt": inp + read + write, "total": total,
         })
@@ -496,7 +506,9 @@ class DshAnalyser:
 
     # ----------------------------------------------------------------- report
     def report(self, top=12, thresholds=None, children=None):
-        th = thresholds or {}
+        # 阈值只有一个来源（rules.DEFAULTS）：直接调 analyse() 时也要与 CLI 一致
+        th = dict(DEFAULTS)
+        th.update({k: v for k, v in (thresholds or {}).items() if k in th})
         self._fill_user_turns()
 
         call_by_id = {c["call_id"]: c for c in self.calls if c["call_id"]}
@@ -506,6 +518,7 @@ class DshAnalyser:
         error_texts = []
         sizes = []
         per_tool = {}
+        biggest = {"line": None, "seq": None, "tool": None, "chars": 0}
         for call in self.calls:
             stat = per_tool.setdefault(call["name"], {
                 "name": call["name"], "calls": 0, "errors": 0, "paired": 0, "sizes": [],
@@ -520,6 +533,9 @@ class DshAnalyser:
             stat["paired"] += 1
             stat["sizes"].append(result["size"])
             sizes.append(result["size"])
+            if result["size"] > biggest["chars"]:
+                biggest = {"line": result["line"], "seq": result.get("seq"),
+                           "tool": call["name"], "chars": result["size"]}
             if result["is_error"]:
                 errors += 1
                 stat["errors"] += 1
@@ -563,6 +579,10 @@ class DshAnalyser:
             "cache_write_total": sum(u["cache_write"] for u in self.usage),
             "hit_pct": round(100.0 * cache_read / prompt_all, 1) if prompt_all else 0.0,
         }
+        if self.usage:
+            peak = max(self.usage, key=lambda u: u["prompt"])
+            usage_view["peak_line"] = peak["line"]
+            usage_view["peak_seq"] = peak.get("seq")
         window = int(self.model.get("context_window") or 0)
         usage_view["context_window"] = window
         usage_view["peak_pct"] = (round(100.0 * usage_view["prompt_max"] / window, 1)
@@ -772,6 +792,7 @@ class DshAnalyser:
                 "tools": sorted(ptc_by_name.values(), key=lambda s: -s["calls"])[:top],
             },
             "usage": usage_view,
+            "largest_result": biggest,
             "turns": turn_rows,
             "turn_reasons": dict(reasons),
             "peak_jumps": peak_jumps,
@@ -866,54 +887,84 @@ class DshAnalyser:
                     })
         return risky
 
-    def _constraint_conflicts(self, constraints):
-        """压缩后出现与压缩前硬约束冲突的写操作（E1，可证伪的行为证据）。
+    @staticmethod
+    def _norm_path(text):
+        """把路径归一化成可比较的形式：去 JSON 转义、统一分隔符、Windows 盘符小写。"""
+        p = str(text or "").strip().strip("\"'`")
+        p = p.replace("\\\\", "\\").replace("\\", "/")
+        p = re.sub(r"/{2,}", "/", p)
+        # 盘符大小写不敏感（Windows），且要处理 args 里"路径夹在 JSON 中间"的情况
+        p = re.sub(r"([A-Za-z]):/", lambda m: m.group(1).lower() + ":/", p)
+        return p.rstrip("/")
 
-        只看"约束里点到具体路径/文件"的情形：例如约束写"禁止修改 data/"，之后又对
-        data/ 下的文件执行 write/edit/rm。纯语义约束（如"不要编造数据"）不在此判定，
-        否则会退化成关键词游戏。
+    @classmethod
+    def _constraint_paths(cls, text):
+        """从约束句里抽出被点名的路径；目录路径统一补 `/` 便于前缀匹配。"""
+        found = []
+        for raw in ABS_PATH_RE.findall(text or ""):
+            found.append(raw)
+        if not found:
+            found = REL_PATH_RE.findall(text or "")
+        out = []
+        for raw in found:
+            norm = cls._norm_path(raw)
+            if len(norm) < 3:
+                continue
+            looks_dir = raw.endswith(("/", "\\")) or "." not in norm.rsplit("/", 1)[-1]
+            if looks_dir and not norm.endswith("/"):
+                norm += "/"
+            out.append(norm)
+        return out
+
+    def _constraint_conflicts(self, constraints):
+        """压缩后出现违反压缩前"否定型"约束的写操作（E1）。
+
+        两条前置条件缺一不可，否则会把"遵守指令"判成"违反约束"：
+        1. 约束句必须是否定语义（禁止/不得/不要/never/do not…）；"必须写到 X"不是禁令。
+        2. 只有"命中约束点名的路径"才算：路径两侧都做归一化（去 JSON 转义、
+           统一成 /、Windows 盘符小写），目录约束按前缀匹配。
         """
         write_tools = {"write", "edit", "delete", "remove", "rm", "mv", "move",
                        "rename", "apply_patch", "multi_edit", "write_file"}
         shell_write = re.compile(
             r"(?:\b(?:rm|del|mv|move|cp|copy|New-Item|Set-Content|Add-Content|"
             r"Out-File|Remove-Item|robocopy|xcopy)\b|>{1,2}\s*\S+)", re.I)
-        path_re = re.compile(
-            r"[A-Za-z]:\\[^\s\"'`;,|)]+|(?:[\w.-]+[/\\])+[\w.-]+\.[A-Za-z0-9]{1,6}|"
-            r"[\w-]+/")
         conflicts = []
         users = [c for c in constraints if c["source"] == "user" and c.get("line")]
         if not users:
             return conflicts
         for comp in self.compactions.values():
-            start = comp.get("start_line")
-            if not start:
+            start_line = comp.get("start_line")
+            if not start_line:
                 continue
             for item in users:
-                if item["line"] >= start:
+                if item["line"] >= start_line:
                     continue
-                paths = {p.strip() for p in path_re.findall(item["text"]) if len(p.strip()) >= 2}
+                if not NEGATION_RE.search(item["text"] or ""):
+                    continue
+                paths = self._constraint_paths(item["text"])
                 if not paths:
                     continue
                 for call in self.calls:
-                    if call["line"] <= start:
+                    if call["line"] <= start_line:
                         continue
                     if call["name"] not in write_tools and call["name"] not in ("pwsh", "run_code"):
                         continue
                     args = call.get("args") or ""
                     if call["name"] in ("pwsh", "run_code") and not shell_write.search(args):
                         continue
-                    hit = next((p for p in paths if p in args), None)
+                    target = self._norm_path(args)
+                    hit = next((p for p in paths
+                                if p in target or (p + "/") in target), None)
                     if not hit:
                         continue
                     conflicts.append({
-                        "compaction": comp.get("id"), "start_line": start,
+                        "compaction": comp.get("id"), "start_line": start_line,
                         "constraint_line": item["line"], "constraint_seq": item.get("seq"),
                         "constraint": clip(item["text"], 120),
                         "tool": call["name"], "line": call["line"], "seq": call.get("seq"),
-                        "args": clip(args, 160), "path": hit,
+                        "args": clip(args, 160), "path": hit.rstrip("/"),
                     })
-                    break
         return conflicts
 
     def _signals(self, th, **kw):

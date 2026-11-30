@@ -62,13 +62,14 @@ python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --check
 python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --out report.md
 
 # d) 子代理是独立会话文件：要评第五维就先关联（father 会话 + 兄弟目录）
+# 关联优先读子会话首行 parentSession，其次 label/±5 分钟；children 表带 轮次/工具/失败/耗时
 python scripts/dsh_log_scan.py <parent/session.v4.jsonl.zstd> --link-subagents
 
 # e) 管道 / 用户直接粘贴的文本
 type log.txt | python scripts/dsh_log_scan.py -
 ```
 
-脚本参数：`--format md|json`、`--top N`（聚类/表格条数，默认 12）、`--out 文件`、`--config 阈值.json`、`--no-redact`（仅完全本地）、`--version`。装了 `pip install -e .` 之后可直接用 `dsh-log-scan`。
+脚本参数：`--format md|json`、`--top N`（聚类/表格条数，默认 12）、`--out 文件`、`--config 阈值.json`、`--link-subagents`、`--no-timestamp`（两次运行做 diff 时用）、`--redact-paths`（对外分享前把绝对路径换成 `<path>`）、`--no-redact`（仅完全本地）、`--version`。装了 `pip install -e .` 之后可直接用 `dsh-log-scan`。
 
 `--check` 的六项（坏行、seq 回退、缺事件、call/result 未配对、参数非法、样本判定）决定报告可信度：任何一项异常，先在「诊断边界」里说明，不要装作没看见。
 
@@ -110,7 +111,7 @@ type log.txt | python scripts/dsh_log_scan.py -
 - **置信 E1/E2/E3** 与硬规则的证据分级一一对应；规则给 E3 的，你的结论也只能写到「待复核」。
 - 规则被跳过（`skipped`）说明日志缺字段（如无 usage、无 system prompt），写进「诊断边界」，不要用别处的数字替代。
 - 阈值不合你的任务类型时，用 `--config examples/thresholds.json` 改，并在报告里写明改了哪几条——否则读者无法复现。
-- **压缩类结论**分开看：R07 只看摘要长度（短摘要易丢细节），R19 做的是"特征词保留率"比对（摘要里找不到约束的关键词），后者只是 E3 嫌疑，必须回原文确认约束是否真的丢了，再决定要不要写"记忆衰退"。
+- **压缩类结论**分开看：R07 只看摘要长度；R19 的主证据是 **E1**——压缩之后出现违反压缩前"否定型"用户约束的写操作（`禁止/不得/不要/严禁` + 路径前缀命中，Windows 盘符与 `/` 都做了归一化）；"3 次以上压缩且保留率全为 0"才是辅助信号（E3）。R19 不会因为"正向指令 + 照做"报冲突，这是 v0.3.2 修掉的假阳性。
 
 ## 第 2 步：五维诊断
 
@@ -148,7 +149,7 @@ type log.txt | python scripts/dsh_log_scan.py -
 | 每轮 prompt 跳变 >20% | `上下文与缓存成本` | 单步塞入过多内容（E2） | 首轮装载 skill 属正常 |
 | 发生 compaction，且摘要长度 <200 字 | `压缩与裁剪` | 压缩可能丢约束（E2，规则 R07） | 摘要本来就该短 |
 | 压缩后重述同一约束/重复同一动作 | `压缩与裁剪` + `无效重试与重复调用` | 记忆衰退（E2） | 任务本身需要重述 |
-| 压缩前的用户硬约束，在摘要里找不到特征词 | `压缩与裁剪` | 约束可能没带过来（E3，规则 R19；需回原文确认） | 摘要改写了措辞，语义仍在 |
+| 压缩后出现违反压缩前用户禁止性约束的写操作 | `压缩与裁剪` | 约束在压缩后失效（E1，规则 R19） | 用户约束是正向要求，不是禁令 |
 | 用户重复同一指令 ≥2 次（相似度 >0.85） | `用户输入与目标` | 指令未被记住（E2，规则 R11） | 用户强调而非重发 |
 | 系统提示里约束多但从未出现在后续推理中 | `约束清单` | 约束未生效（E3） | 模型遵守了但没复述 |
 | 缓存命中率 <50% | `上下文与缓存成本` | 前缀频繁失效（E2，规则 R08） | 换模型/改系统提示本就会失效 |
@@ -172,7 +173,7 @@ type log.txt | python scripts/dsh_log_scan.py -
 | 后台任务失败（`status=failed`）且无后续处理 | `后台任务` | 失败未收口（E1，规则 R10） | 失败是预期内的探测 |
 | 委派后父代理长时间无动作（> 子代理耗时 2 倍） | `轮次与步骤`（长间隔） | 空等（E2） | 父代理在做别的思考 |
 | 子代理描述（`subagent/descriptor`）与任务不匹配 | `子代理与委派` | 委派指令不清（E2） | 多面手代理 |
-| 发起型委派（`subagent`/`subagent_fork`）参数里没有目标/输入/输出/验收 | `子代理与委派` | 委派指令太粗（E2，规则 R14） | 提示词隐含在上下文里；`wait_agent`/`send_message` 属控制面不评 |
+| 发起型委派参数里缺目标/输出/验收（四槽位分别判定） | `子代理与委派` | 委派指令太粗（E2，规则 R14） | 输入槽可继承上下文；`wait_agent`/`send_message` 属控制面不评 |
 | 无子代理但任务明显可拆（≥5 个独立读取） | `并行与串行` | 未委派（E2） | 拆了反而更贵 |
 | 父会话扫不出子代理（`subagents=[]`） | `子代理与委派` | **不构成问题**：子代理是独立会话文件 | 要评估需 `--link-subagents`；关联不上只写"未关联" |
 
@@ -254,7 +255,7 @@ type log.txt | python scripts/dsh_log_scan.py -
 
 | 文件 | 用途 |
 |---|---|
-| `scripts/dsh_log_scan.py` | 兼容入口（等价 `python -m scanlib`） |
+| `scripts/dsh_log_scan.py` | 兼容入口（等价于在 `scripts/` 目录下 `python -m scanlib`；仓库根直接跑 `python -m scanlib` 会找不到包，需先 `set PYTHONPATH=scripts`） |
 | `scripts/scanlib/` | 扫描器实现：reader / model / dsh / generic / rules / render / cli |
 | `references/dsh-log-format.md` | DSH v4 事件与字段速查、解码坑、章节映射 |
 | `references/diagnosis-playbook.md` | 五维信号表、阈值、误判排除、优先级定级 |

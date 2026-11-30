@@ -82,7 +82,18 @@ def _zstd_via_zstandard(raw: bytes):
         return None
     try:
         dctx = zstd.ZstdDecompressor()
-        return dctx.stream_reader(io.BytesIO(raw), read_across_frames=True).read()
+        stream = dctx.stream_reader(io.BytesIO(raw), read_across_frames=True)
+        chunks, total = [], 0
+        while True:
+            chunk = stream.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_INFLATE_BYTES:
+                raise RuntimeError("解压后超过 %d MB，请先手工解压再扫描"
+                                   % (MAX_INFLATE_BYTES // (1 << 20)))
+            chunks.append(chunk)
+        return b"".join(chunks)
     except Exception:
         try:
             return dctx.decompress(raw, max_output_size=MAX_INFLATE_BYTES)
@@ -197,7 +208,10 @@ def open_text(src: str):
 
     if path.suffix.lower() in (".gz", ".gzip"):
         with gzip.open(path, "rb") as fh:
-            raw = fh.read()
+            raw = fh.read(MAX_INFLATE_BYTES + 1)
+        if len(raw) > MAX_INFLATE_BYTES:
+            raise RuntimeError("解压后超过 %d MB，请先手工解压再扫描"
+                               % (MAX_INFLATE_BYTES // (1 << 20)))
         text, enc = decode_bytes(raw)
         yield io.StringIO(text), {"source": str(path), "mode": "gzip", "decoder": enc}
         return

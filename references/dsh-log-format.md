@@ -196,8 +196,12 @@ total   = prompt + outputTokens
 ### 6.1 子代理为什么在父会话里看不到
 
 - 子代理（`subagent` / `subagent_fork`）会**另开一个独立会话文件**，父会话只记录"发起调用的 `tool/call`"与"结果回流"（`agent/inbox/spliced`）。
-- 子会话里才有 `subagent/descriptor`（`mode,label,provider,agentModel`），且**没有 `parentSession` 字段**。
-- 因此父会话扫出 `subagents=[]` 是正常的；要评估第五维，用 `--link-subagents`：按"同 workspace 目录组 + 发起调用时间 ±5 分钟 + label 命中"关联。
+- 子会话里才有 `subagent/descriptor`（`mode,label,provider,agentModel`），
+  且首行 `session` 事件带 **`parentSession`（父会话 id）**、`origin:"subagent"`、`delegationDepth:1`。
+- 因此父会话扫出 `subagents=[]` 是正常的；要评估第五维，用 `--link-subagents`：
+  优先按子会话的 `parentSession` 精确关联（同 workspace 并发多个父会话也不会串号），
+  label 命中与"发起调用时间 ±5 分钟"只作兜底。
+- 关联后 children 表带 轮次/工具/失败/耗时，可以回答"父代理空等 > 子代理耗时 2 倍"。
 - 关联不上就只能写"未关联到子会话"，**不能据此判断"委派没落地"**。
 
 ## 7. 版本差异与缺失

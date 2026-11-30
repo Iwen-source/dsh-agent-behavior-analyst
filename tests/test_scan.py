@@ -25,6 +25,7 @@ SCRIPTS = ROOT / "scripts"
 SAMPLE = ROOT / "examples" / "sample_session.v4.jsonl"
 sys.path.insert(0, str(SCRIPTS))
 
+import scanlib
 from scanlib import cli, dsh, generic, model, reader, redact, render, rules  # noqa: E402
 
 
@@ -448,7 +449,7 @@ class CliTests(unittest.TestCase):
     def test_version(self):
         done = run_cli("--version")
         self.assertEqual(done.returncode, 0)
-        self.assertIn("0.3.1", done.stdout + done.stderr)
+        self.assertIn(scanlib.__version__, done.stdout + done.stderr)
 
     def test_missing_path(self):
         done = run_cli(ROOT / "definitely-missing.jsonl")
@@ -625,3 +626,147 @@ class FixtureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class RegressionTests(unittest.TestCase):
+    """v0.3.2：R19 极性/路径、父子关联、R14 槽位、--no-timestamp、--list 排序。"""
+
+    @staticmethod
+    def _session_events(constraint, tool_args, tool="write"):
+        events = [
+            {"type": "session", "seq": 1, "time": 1000,
+             "data": {"version": 4, "id": "s1", "cwd": "D:\\x"}},
+            {"type": "user/message", "seq": 2, "time": 1001,
+             "data": {"content": [{"type": "text", "text": constraint}]}},
+            {"type": "compaction/start", "seq": 3, "time": 1002, "data": {"compactionId": "c1"}},
+            {"type": "compaction/summary", "seq": 4, "time": 1003,
+             "data": {"compactionId": "c1",
+                      "summary": {"role": "assistant", "content": [{"type": "text", "text": "摘要"}]}}},
+            {"type": "compaction/end", "seq": 5, "time": 1004, "data": {"compactionId": "c1"}},
+            {"type": "tool/call", "seq": 6, "time": 1005,
+             "data": {"callId": "k1", "name": tool, "arguments": json.dumps(tool_args)}},
+            {"type": "tool/result", "seq": 7, "time": 1006,
+             "data": {"message": {"toolCallId": "k1", "content": "ok", "isError": False}}},
+        ]
+        for index, event in enumerate(events, 1):
+            event["_line"] = index
+        return events
+
+    def _conflicts(self, constraint, tool_args, tool="write"):
+        analyser = dsh.DshAnalyser()
+        for event in self._session_events(constraint, tool_args, tool):
+            analyser.feed(event)
+        return analyser.report()["constraint_conflicts"]
+
+    def test_r19_positive_instruction_is_not_a_conflict(self):
+        got = self._conflicts("必须把清洗结果写到 /home/dev/project/output/results.csv",
+                              {"path": "/home/dev/project/output/results.csv"})
+        self.assertEqual(got, [])
+
+    def test_r19_windows_negative_constraint_is_detected(self):
+        got = self._conflicts("不要改动 D:\\proj\\data 目录",
+                              {"path": "D:\\proj\\data\\b.csv"})
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["tool"], "write")
+        self.assertTrue(got[0]["path"].lower().startswith("d:/proj/data"))
+
+    def test_r19_negative_constraint_ignores_other_paths(self):
+        got = self._conflicts("不要改动 D:\\proj\\data 目录",
+                              {"path": "D:\\proj\\src\\b.py"})
+        self.assertEqual(got, [])
+
+    def test_r19_sees_the_constraint_before_compaction(self):
+        got = self._conflicts("禁止修改 /home/dev/project/data/ 下的任何文件",
+                              {"path": "/home/dev/project/data/a.csv"})
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["constraint_line"], 2)
+
+    def test_link_children_prefers_parent_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            parent = workspace / "session-parent1"
+            parent.mkdir()
+            (parent / "session.v4.jsonl").write_text(
+                json.dumps({"type": "session", "seq": 1,
+                            "data": {"id": "parent-1", "createdAt": 1000}}) + "\n",
+                encoding="utf-8")
+            child = workspace / "child-a"
+            child.mkdir()
+            (child / "session.v4.jsonl").write_text("\n".join([
+                json.dumps({"type": "session", "seq": 1,
+                            "data": {"id": "child-a", "parentSession": "parent-1",
+                                     "createdAt": 1200}}),
+                json.dumps({"type": "subagent/descriptor", "seq": 2,
+                            "data": {"label": "审查 A", "mode": "continuable"}}),
+                json.dumps({"type": "turn/start", "seq": 3, "data": {"turn": 1}}),
+                json.dumps({"type": "tool/call", "seq": 4,
+                            "data": {"callId": "c1", "name": "read", "arguments": "{}"}}),
+                json.dumps({"type": "tool/result", "seq": 5,
+                            "data": {"message": {"toolCallId": "c1", "isError": True}}}),
+            ]) + "\n", encoding="utf-8")
+            other = workspace / "child-b"
+            other.mkdir()
+            (other / "session.v4.jsonl").write_text("\n".join([
+                json.dumps({"type": "session", "seq": 1,
+                            "data": {"id": "child-b", "parentSession": "parent-2",
+                                     "createdAt": 1300}}),
+                json.dumps({"type": "subagent/descriptor", "seq": 2,
+                            "data": {"label": "别的父会话的子代理"}}),
+            ]) + "\n", encoding="utf-8")
+            report = {"session": {"id": "parent-1"}, "delegation_calls": []}
+            got = cli.link_children(parent / "session.v4.jsonl", report)
+            self.assertEqual([row["session"] for row in got], ["child-a"])
+            self.assertEqual(got[0]["matched"], "parentSession")
+            self.assertEqual(got[0]["turns"], 1)
+            self.assertEqual(got[0]["tool_calls"], 1)
+            self.assertEqual(got[0]["tool_errors"], 1)
+
+    def test_r14_requires_goal_output_and_acceptance(self):
+        def spawn(text, line):
+            return {"line": line, "seq": line, "name": "subagent", "spawn": True,
+                    "args": text, "ts": 0}
+        vague = ("只读看一下这个目录，输出结论 + 背景说明，注意不要修改任何文件，"
+                 "路径在 D:/x 下，尽量简洁")
+        structured = ("目标：审查 references 下三个文档；输入：SKILL.md、README.md；"
+                      "输出：表格（文件/问题/建议），每条一行；验收：至少覆盖 3 个文件")
+        self.assertIsNotNone(rules.r14({"delegation_calls": [spawn(vague, i) for i in range(3)]},
+                                       rules.DEFAULTS))
+        self.assertIsNone(rules.r14({"delegation_calls": [spawn(structured, i) for i in range(3)]},
+                                    rules.DEFAULTS))
+
+    def test_no_timestamp_removes_scan_time(self):
+        report, evaluation, meta = cli.scan(str(SAMPLE), top=0)
+        with_stamp = render.render_markdown(report, evaluation, meta)
+        without = render.render_markdown(report, evaluation, meta, no_timestamp=True)
+        self.assertIn("扫描时间", with_stamp)
+        self.assertNotIn("扫描时间", without)
+        self.assertNotIn("耗时", without)
+
+    def test_list_score_is_not_dominated_by_short_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            short = tmp_path / "short.jsonl"
+            short.write_text("\n".join([
+                json.dumps({"type": "session", "seq": 1, "data": {"id": "s"}}),
+                json.dumps({"type": "llm/retry", "seq": 2, "data": {"failure": {"code": "TRANSPORT"}}}),
+                json.dumps({"type": "llm/retry", "seq": 3, "data": {"failure": {"code": "TRANSPORT"}}}),
+            ]) + "\n", encoding="utf-8")
+            long_log = tmp_path / "long.jsonl"
+            lines = [json.dumps({"type": "session", "seq": 1, "data": {"id": "l"}})]
+            for index in range(120):
+                lines.append(json.dumps({"type": "tool/call", "seq": index + 2,
+                                         "data": {"callId": "c%d" % index, "name": "read",
+                                                  "arguments": "{}"}}))
+                is_error = index < 12
+                lines.append(json.dumps({"type": "tool/result", "seq": index + 200,
+                                         "data": {"message": {"toolCallId": "c%d" % index,
+                                                              "isError": is_error}}}))
+            long_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            body = cli.list_sessions(str(tmp_path))
+            self.assertLess(body.index("long.jsonl"), body.index("short.jsonl"))
+    def test_redact_paths_masks_absolute_paths(self):
+        masked = cli.mask_paths("`D:\\a b\\c.txt` 与 C:/tmp/x.log 与 /home/dev/y.py")
+        self.assertEqual(masked.count("<path>"), 3)
+        self.assertNotIn("D:\\", masked)
+        self.assertNotIn("/home/dev", masked)
+        self.assertEqual(cli.mask_paths("`examples/a.jsonl`"), "`examples/a.jsonl`")
+

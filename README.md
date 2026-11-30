@@ -49,7 +49,7 @@ python scripts/dsh_log_scan.py --help
 ### 命令行
 
 ```bash
-# 1) 先体检：哪个会话最值得复盘（"病灶分" = 失败 + 重试×2 + 中止×3）
+# 1) 先体检：哪个会话最值得复盘（"病灶分" = (失败 + 重试×2 + 中止×3)÷调用数 × 活跃度阻尼）
 dsh-log-scan ~/.dsh/sessions --list
 
 # 2) 扫一个会话（.jsonl.zstd / .jsonl / .json / .jsonl.gz / stdin 都行）
@@ -67,6 +67,9 @@ dsh-log-scan "sessions/.../parent/session.v4.jsonl.zstd" --link-subagents
 
 # 6) 从管道读
 type conversation.txt | dsh-log-scan -
+
+# 7) 两次运行做 diff 时去掉时间戳
+dsh-log-scan session.jsonl --no-timestamp --out a.md
 ```
 
 所有阈值只有一个来源（`scanlib/rules.py` 的 `DEFAULTS`）；报告里的"信号总表"也读同一份阈值，不会出现"规则关了、信号还在报"的情况。
@@ -141,12 +144,12 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | R11 | 同一用户指令被重复交代 ≥ 2 次 | 提示词 |
 | R12 | 真实用户约束 ≥ 12 条（表格行/标题/问句不计；系统提示词规模改为软信号） | 提示词 |
 | R13 | 连续 ≥4 步各只调一次只读工具（≥8 步升 high；不再用"单调用占比"） | 工具 |
-| R14 | 发起型委派（`subagent`/`subagent_fork`）提示词缺目标/输入/输出/验收 | 协作 |
+| R14 | 发起型委派（`subagent`/`subagent_fork`/`task`/`workflow`）提示词四槽位缺目标/输出/验收（输入可缺省；≥2 槽缺失升 medium） | 协作 |
 | R15 | 工具返回 p95 ≥ 20000 字符 | 工具 |
 | R16 | 两次交互之间静默 ≥ 5 分钟（轮次结束/审批后等待不算） | 漂移 |
 | R17 | 日志完整性异常（坏行/缺配对/seq 回退） | 数据 |
 | R18 | 样本不足（< 20 事件或 < 3 次工具调用） | 数据 |
-| R19 | 压缩后出现违反压缩前用户硬约束的写操作（E1）；保留率 <0.5 只是辅助信号（E3） | 上下文健康 |
+| R19 | 压缩后出现违反压缩前**否定型**用户约束的写操作（E1：路径前缀命中）；"3 次以上压缩且保留率全为 0"只是辅助信号（E3） | 上下文健康 |
 
 阈值都可以用 `--config` 覆盖（示例见 [`examples/thresholds.json`](examples/thresholds.json)）。
 
@@ -188,7 +191,7 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 66 条回归测试
+    └── test_scan.py               # 74 条回归测试
 ```
 
 ## 开发与测试
@@ -198,7 +201,7 @@ python -m unittest discover -s tests -v     # 66 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
-测试覆盖：约束冲突/保留（R19）、父子会话关联、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、半截报告不崩、CJK 表格对齐、章节号连续、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
+测试覆盖：约束冲突（正向/否定/Windows 路径/C 盘与 Unix 都覆盖）、父子会话关联（parentSession 优先、不串号）、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、R14 四槽位、半截报告不崩、CJK 表格对齐、章节号连续、--no-timestamp、--list 排序、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
 
 ## 设计原则
 
@@ -219,7 +222,7 @@ python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 
 ## 隐私提醒
 
-日志可能包含密钥、客户数据、内网地址。脚本默认脱敏后才输出，但**在上传日志或报告到任何地方之前，请自己再核对一遍**。`--no-redact` 只应在完全本地的场景使用。
+日志可能包含密钥、客户数据、内网地址。脚本默认脱敏后才输出，但**在上传日志或报告到任何地方之前，请自己再核对一遍**。`--no-redact` 只应在完全本地的场景使用；要把报告发给别人，先加 `--redact-paths`（绝对路径整体换成 `<path>`），`--check` 的路径默认也会压成 `盘符\...\末两级`。
 
 ## License
 

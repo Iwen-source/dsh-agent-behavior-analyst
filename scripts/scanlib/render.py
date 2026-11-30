@@ -73,7 +73,7 @@ def _fmt_ms(value):
         return str(value)
 
 
-def _header(rep, meta):
+def _header(rep, meta, no_timestamp=False):
     session = rep.get("session") or {}
     model = rep.get("model") or {}
     lines = [
@@ -89,8 +89,10 @@ def _header(rep, meta):
         "| 模型 / 窗口 | %s / %s |" % (model.get("name") or "-",
                                      ("%d" % model["context_window"]) if model.get("context_window") else "-"),
         "| 生成时间 | %s |" % _fmt_ms(session.get("created_at")),
-        "| 扫描时间 | %s |" % (meta.get("generated_at") or "-"),
-        "| 耗时 | %.2f s |" % meta.get("elapsed_s", 0.0),
+        *([] if no_timestamp else [
+            "| 扫描时间 | %s |" % (meta.get("generated_at") or "-"),
+            "| 耗时 | %.2f s |" % meta.get("elapsed_s", 0.0),
+        ]),
         "",
     ]
     return "\n".join(lines)
@@ -238,7 +240,8 @@ def _compaction(rep):
     body = table(["压缩", "开始行", "结束行", "摘要字数", "摘要行"], rows, ["l", "r", "r", "r", "r"])
     risks = rep.get("compaction_risks") or []
     if risks:
-        body += ("\n\n**压缩后约束复核**（特征词保留率 <0.5，需回原文确认）：\n\n"
+        body += ("\n\n**压缩摘要对硬约束的覆盖**（辅助信号 E3，不代表约束已失效；"
+                 "R19 的 E1 判据是\"压缩后出现违反否定型约束的写操作\"，不在本表）：\n\n"
                  + table(["压缩前约束行", "摘要行", "保留率", "约束"],
                          [[item["constraint_line"], item["summary_line"],
                            "%.2f" % item["kept"], item["text"]] for item in risks[:8]],
@@ -290,15 +293,21 @@ def _subagents(rep):
     children = rep.get("children") or []
     if children:
         parts.append("关联到的子代理会话：\n\n" + table(
-            ["会话", "标签", "模式", "关联依据", "时间差"],
-            [[item["session"][:16], item.get("label") or "—", item.get("mode") or "—",
-              {"label": "提示词里出现标签", "time": "首事件与发起时间相邻"}.get(item["matched"], item["matched"]),
+            ["会话", "标签", "模式", "关联依据", "轮次", "工具", "失败", "耗时", "时间差"],
+            [[item["session"][:16], clip(item.get("label") or "—", 22),
+              item.get("mode") or "—",
+              {"parentSession": "parentSession", "label": "提示词里出现标签",
+               "time": "首事件与发起时间相邻"}.get(item["matched"], item["matched"]),
+              item.get("turns", "—"), item.get("tool_calls", "—"),
+              item.get("tool_errors", "—"),
+              "—" if item.get("duration_s") is None else "%.0f 秒" % item["duration_s"],
               "—" if item.get("delta_s") is None else "%.0f 秒" % item["delta_s"]]
              for item in children],
-            ["l", "l", "l", "l", "r"]))
-        parts.append("> 子代理会话是**独立日志文件**，父会话里只有发起调用、没有子会话事件。"
-                     "上表是本扫描器按标签或时间相邻做的关联；关联不上时不要据此判断"
-                     "\"委派没落地\"。")
+            ["l", "l", "l", "l", "r", "r", "r", "r", "r"]))
+        parts.append("> 关联优先级：**子会话首行 `parentSession`** > 提示词里出现标签 > 首事件与发起时间相邻（±5 分钟）。"
+                     "子代理会话是**独立日志文件**，父会话里只有发起调用、没有子会话事件；"
+                     "用 `parentSession` 关联的不会串号（同 workspace 并发父会话也安全）。"
+                     "关联不上时不要据此判断\"委派没落地\"。")
     elif rep.get("delegation_calls"):
         parts.append("（本文件内无子代理事件；子代理若已运行，会写在独立日志文件里，"
                      "可用 --link-subagents 关联）")
@@ -429,7 +438,7 @@ def _next_steps(rep, evaluation):
 
 
 # -------------------------------------------------------------------- render
-def render_markdown(rep, evaluation, meta):
+def render_markdown(rep, evaluation, meta, no_timestamp=False):
     sections = []
     sections.append(("结论摘要", _verdict(rep, evaluation)))
     sections.append(("诊断边界与数据缺口", _boundary(rep, evaluation)))
@@ -452,7 +461,7 @@ def render_markdown(rep, evaluation, meta):
     sections.append(("原始事件类型", _event_types(rep)))
     sections.append(("建议的下一步", _next_steps(rep, evaluation)))
 
-    out = [_header(rep, meta)]
+    out = [_header(rep, meta, no_timestamp)]
     for index, (title, body) in enumerate(sections, start=1):
         out.append("## %d. %s" % (index, title))
         out.append("")

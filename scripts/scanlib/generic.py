@@ -150,7 +150,9 @@ def analyse_generic(events, top=12):
     hard_errors = [call for call in calls if call["hard"]]
     clusters = []
     # 聚类键用"错误正文"而不是调用参数：同一参数失败与不同参数失败不是同一类故障
-    keys = (norm_error(call.get("error_text") or call["args"]) for call in hard_errors)
+    # 只按错误正文聚类；正文缺失时记"未提供错误信息"，绝不回退到参数——
+    # 参数相同的两次失败未必是同一个错误，按参数聚类会把不同故障合并成一条。
+    keys = (norm_error(call.get("error_text") or "<未提供错误信息>") for call in hard_errors)
     for norm, count in Counter(keys).most_common(30):
         if norm:
             clusters.append({"count": count, "error": clip(norm, 220)})

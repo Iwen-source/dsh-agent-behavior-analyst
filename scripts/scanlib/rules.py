@@ -243,19 +243,18 @@ def r06(rep, th):
     if peak < th["context_pct_medium"] * 100:
         return None
     severity = "high" if peak >= th["context_pct_high"] * 100 else "medium"
-    detail = ("峰值 prompt " + format(usage["prompt_max"], ",") + " / 窗口 "
-              + format(usage.get("context_window") or 0, ",") + "（余量 "
-              + format(usage.get("headroom") or 0, ",") + " token）。占比越高，压缩触发越早，"
-              "早期结论越容易被摘要稀释；接近 85% 时通常已经开始丢细节。")
-    return _f("R06", severity, "上下文健康", "峰值上下文占窗口 " + str(int(peak)) + "%", detail,
-              [_ev(None, "峰值 " + format(usage["prompt_max"], ",") + "，中位 "
-                    + format(usage.get("prompt_median") or 0, ","))],
-              {"kind": "workflow", "text": "把长材料落盘为文件并只引用路径；每轮结束固化已完成清单与未决问题。"},
-              "重跑后峰值占比 < %d%%" % int(th["context_pct_medium"] * 100),
-              confidence="E1")
+    detail = ("单轮 prompt 峰值 %d token，占窗口 %.1f%%。上下文越满，模型对新信息的注意力越分散，"
+              "也越容易触发压缩或截断。" % (usage.get("peak_prompt") or 0, peak))
+    return _f("R06", severity, "上下文健康", "上下文占用 %.1f%%" % peak, detail,
+              [_ev(usage.get("peak_line"), "峰值 %d token（第 %s 轮）"
+                   % (usage.get("peak_prompt") or 0, usage.get("peak_turn") or "?")),
+               _ev(usage.get("peak_line"), "窗口 %d token，余量 %d token"
+                   % (usage.get("context_window") or 0, usage.get("headroom") or 0))],
+              {"kind": "config", "text": "先把压缩/截断阈值降低到窗口的 60–70%；"
+                                         "再把大段读取改为落盘+摘要，避免一次性灌满。"},
+              "重跑后单轮 prompt 峰值 < 窗口的 %.0f%%" % (th["context_pct_medium"] * 100))
 
 
-# ----------------------------------------------------------- R07 compaction
 def r07(rep, th):
     compactions = rep.get("compactions") or []
     if not compactions:
@@ -263,20 +262,21 @@ def r07(rep, th):
     thin = [c for c in compactions if c.get("summary_chars", 0) < th["compaction_summary_min"]]
     if len(compactions) < th["compaction_many"] and not thin:
         return None
-    evidence = [_ev(c["start_line"], "压缩 #%s：摘要 %d 字，L%s–L%s"
-                    % (c["id"], c.get("summary_chars", 0), c.get("start_line"), c.get("end_line")))
-                for c in compactions[:3]]
-    detail = "共 %d 次压缩" % len(compactions)
-    if thin:
-        detail += "，其中 %d 次摘要不足 %d 字，细节丢失风险高" % (len(thin), th["compaction_summary_min"])
-    return _f("R07", "medium", "上下文健康", "上下文压缩 %d 次" % len(compactions), detail,
+    evidence = []
+    for item in (thin or compactions):
+        evidence.append(_ev(item.get("summary_line"),
+                            "压缩 #%s：摘要 %d 字（L%s–L%s，摘要行 L%s）"
+                            % (item["id"], item.get("summary_chars", 0), item.get("start_line"),
+                               item.get("end_line"), item.get("summary_line"))))
+    return _f("R07", "medium", "上下文健康",
+              "压缩次数 %d，其中摘要过短 %d 次" % (len(compactions), len(thin)),
+              "压缩摘要太短会丢掉后续还需要的约束与中间结论；次数太多说明单轮灌入量偏大。",
               evidence,
-              {"kind": "workflow", "text": "压缩前把结论、文件清单、未决问题写到磁盘；压缩后先读该文件再继续。"},
-              "重跑后压缩次数 ≤ %d 且无薄摘要" % (th["compaction_many"] - 1),
-              confidence="E2")
+              {"kind": "workflow", "text": "压缩前把当前任务的目标、已确认结论、硬约束固化到"
+                                           "一个持久位置（或 system），再让压缩做摘要。"},
+              "重跑后摘要 < %d 字的压缩为 0 次" % th["compaction_summary_min"])
 
 
-# ---------------------------------------------------------------- R08 cache
 def r08(rep, th):
     usage = rep.get("usage") or {}
     if not usage.get("samples") or usage["samples"] < 5:
@@ -399,38 +399,61 @@ SPAWN_STRUCTURE = ("目标", "任务", "输入", "输出", "验收", "格式", "
                    "goal", "input", "output", "accept", "format", "path", "test", "do not")
 
 
+SPAWN_SLOTS = {
+    "目标": ("目标", "任务", "要做什么", "goal", "objective", "purpose"),
+    "输入": ("输入", "材料", "日志", "文件", "路径", "目录", "input", "source", "读取", "参考"),
+    "输出": ("输出", "产出", "返回", "格式", "报告", "结论", "表格", "字段", "清单", "output", "format", "deliverable"),
+    "验收": ("验收", "标准", "测试", "至少", "不超过", "必须包含", "检查", "判定", "acceptance", "criteria", "verify", "pass"),
+}
+
+
 def r14(rep, th):
-    """只看"发起委派"的调用；wait_agent/send_message/list_agents 是控制面，不是委派提示词。"""
+    """只看"发起委派"的调用；wait_agent/send_message/list_agents 是控制面，不是委派提示词。
+
+    判据是四个槽位分别命中（目标 / 输入 / 输出 / 验收），不是"关键词袋命中 2 个"——
+    后者会放过"只读看一下这个目录，输出结论 + 背景说明"这类没有目标、没有验收的提示词。
+    """
     calls = [call for call in (rep.get("delegation_calls") or []) if call.get("spawn")]
     if len(calls) < 3:
         return None
     weak = []
     for call in calls:
         text = str(call.get("args") or "").lower()
-        hits = sum(1 for word in SPAWN_STRUCTURE if word in text)
-        if hits < th["spawn_prompt_min_hits"] or len(text) < 60:
-            weak.append((call, hits))
+        missing = [slot for slot, words in SPAWN_SLOTS.items()
+                   if not any(word.lower() in text for word in words)]
+        # 输入可以省略（默认继承上下文）；目标/输出/验收缺一不可
+        hard_missing = [slot for slot in missing if slot != "输入"]
+        if hard_missing:
+            weak.append((call, missing, hard_missing))
     if not weak:
         return None
-    return _f("R14", "medium", "子代理", "委派提示词缺结构",
-              "%d 次发起委派中 %d 次没写清“目标/输入/输出/验收”（命中结构词 < %d 个，或正文 < 60 字符）。"
-              "子代理看不到主会话上下文，缺结构就只能猜范围，返工概率高。"
-              % (len(calls), len(weak), th["spawn_prompt_min_hits"]),
-              [_ev(call["line"], "%s（结构词 %d 个）：%s" % (call["name"], hits, call["args"]),
-                   call.get("seq")) for call, hits in weak[:3]],
-              {"kind": "prompt", "text": "委派时写清目标、输入文件、验收标准与返回格式，禁止只说“看一下这个”。"},
-              "重跑后每次发起委派都覆盖目标/输入/输出/验收四段",
-              confidence="E2")
+    severity = "medium" if any(len(hard) >= 2 for _c, _m, hard in weak) else "low"
+    evidence = [_ev(call.get("line"), "%s(%s) 缺：%s"
+                    % (call["name"], (call.get("args") or "")[:60].replace("\n", " "),
+                       "、".join(missing)), seq=call.get("seq"))
+                for call, missing, _hard in weak[:6]]
+    return _f("R14", severity, "子代理协作", "委派提示词缺结构（%d/%d 次）" % (len(weak), len(calls)),
+              "委派提示词没有把目标、输出格式与验收标准写清时，子代理只能自己猜，"
+              "常见结果是返回一篇散文或做了错误的范围；父代理再花一轮返工。",
+              evidence,
+              {"kind": "prompt", "text": "委派模板固定四段：目标（做什么）、输入（读哪些文件/路径）、"
+                                         "输出（格式/字段/长度）、验收（至少满足哪几条）。"},
+              "重跑后缺目标/输出/验收的委派为 0 次",
+              root_cause="委派时假设子代理共享了父代理的上下文，或认为把任务名字说出来就够了。",
+              impact="子代理返工或产出不可用，父代理需要二次追问，多消耗 1–2 轮。")
 
 
-# --------------------------------------------------------------- R15 blobs
 def r15(rep, th):
     p95 = rep["counts"].get("result_bytes_p95") or 0
     if p95 < th["result_p95_big"]:
         return None
+    biggest = rep.get("largest_result") or {}
     return _f("R15", "medium", "上下文健康", "工具返回体积 p95 = %d 字符" % p95,
               "单次工具返回过大时，内容会长期占据上下文；后续每轮都要为它付缓存与窗口成本。",
-              [_ev(None, "中位 %d，p95 %d" % (rep["counts"].get("result_bytes_median") or 0, p95))],
+              [_ev(biggest.get("line"), "最大单次返回 %d 字符（%s）；中位 %d，p95 %d"
+                   % (biggest.get("chars") or 0, biggest.get("tool") or "?",
+                      rep["counts"].get("result_bytes_median") or 0, p95),
+                   seq=biggest.get("seq"))],
               {"kind": "workflow", "text": "大结果先落盘，只把摘要与文件路径带回上下文；需要细节时再定点读取。"},
               "重跑后 p95 < %d 字符" % th["result_p95_big"],
               confidence="E2")

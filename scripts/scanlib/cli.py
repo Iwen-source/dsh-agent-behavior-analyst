@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from itertools import chain
@@ -34,6 +35,10 @@ class ScanError(RuntimeError):
 
 def scan(src, top=12, thresholds=None, children=None, link=False):
     """Analyse one source. Returns (report, evaluation, meta)."""
+    # 阈值只有一个来源：rules.DEFAULTS。这里补全，信号表与规则表才不会各用一套默认值。
+    merged = dict(DEFAULTS)
+    merged.update({k: v for k, v in (thresholds or {}).items() if k in merged})
+    thresholds = merged
     started = time.time()
     meta = {"path": "<stdin>" if src == "-" else str(src), "bytes": 0}
     with open_text(src) as (handle, info):
@@ -78,14 +83,45 @@ def scan(src, top=12, thresholds=None, children=None, link=False):
     return report, evaluation, meta
 
 
-def check(src):
+def mask_paths(text):
+    """把文本里的绝对路径整体替换成 <path>，用于确实要对外分享的报告。
+
+    报告里的路径通常包在反引号里（表格单元格、证据锚点），也可能裸在句子里。
+    先处理反引号内的，再处理不带空格的裸路径——带空格的 Windows 路径只能靠反引号识别，
+    这也是报告模板坚持给路径加反引号的原因。
+    """
+    def _quoted(match):
+        inner = match.group(1)
+        if re.match(r"(?:[A-Za-z]:[\\/]|\\\\|/)", inner):
+            return "<path>"
+        return match.group(0)
+
+    text = re.sub(r"`([^`\n]+)`", _quoted, text)
+    text = re.sub(r"[A-Za-z]:[\\/][^\s\"'`;,|)]+", "<path>", text)
+    text = re.sub(r"\\\\[^\s\"'`;,|)]+", "<path>", text)
+    return re.sub(r"/(?:home|Users|mnt|opt|srv|var|tmp)/[^\s\"'`;,|)]+", "<path>", text)
+
+
+def mask_path(value, keep=2):
+    """把绝对路径压成 `盘符\...\末两级`，用于可直接分享的自检输出。"""
+    text = str(value or "")
+    if not text:
+        return text
+    parts = [part for part in text.replace("/", "\\").split("\\") if part]
+    if len(parts) <= keep + 1:
+        return text
+    head = parts[0].rstrip(":") + ":\\" if len(parts[0]) == 2 and parts[0][1] == ":" else parts[0] + "\\"
+    return head + "...\\" + "\\".join(parts[-keep:])
+
+
+def check(src, mask=False):
     """Integrity self-check: what the reader saw and what is missing."""
     if str(src) != "-" and Path(src).is_dir():
         raise ScanError("--check 只接受单个日志文件；目录请用 --list 先看各会话概况")
     report, evaluation, meta = scan(src, top=0)
     integrity = report.get("integrity") or {}
     rows = [
-        ["文件", meta["path"]],
+        ["文件", mask_path(meta["path"]) if mask else meta["path"]],
         ["大小", human_bytes(meta["bytes"])],
         ["解码", meta.get("decoder")],
         ["语法", meta.get("syntax")],
@@ -158,9 +194,11 @@ def quick_row(path):
     aborted = reasons.get("aborted", 0)
     retries = report.get("retry_count", 0)
     calls = counts["tool_calls"]
-    # 病灶分按"每 100 次调用的病灶数"归一化，避免长会话仅凭体量排到前面；
-    # 再给小于分母下限的会话加 20% 的分母下限，防止 2 次调用 1 次失败就登顶。
-    score = (counts["tool_errors"] + retries * 2 + aborted * 3) / float(max(20, calls)) * 100
+    # 病灶分 = 每 100 次调用的加权病灶数，再乘"活跃度阻尼"：
+    # 只有 30 个事件、0 次调用的短会话不该因为 2 次重试排到 966 事件、8.5% 失败的会话前面。
+    weighted = counts["tool_errors"] + retries * 2 + aborted * 3
+    activity = min(1.0, calls / 50.0)
+    score = weighted / float(max(20, min(calls, 200))) * 100 * activity
     return {
         "name": _display_name(path), "path": str(path),
         "bytes": meta["bytes"], "events": counts["events"],
@@ -196,7 +234,8 @@ def list_sessions(target):
                                             [[row["name"], row["error"]] for row in broken])
     total = count_files(target)
     body += ("\n\n共 %d 个文件，本次显示 %d 个（%d 个可读），耗时 %.2f s。"
-             "病灶分 =（失败 + 重试×2 + 中止轮×3）÷ max(20, 调用数) × 100，长会话不再靠体量占位。"
+             "病灶分 =（失败 + 重试×2 + 中止轮×3）÷ max(20, 调用数) × 100 × min(1, 调用数/50)；"
+             "后一项是活跃度阻尼，避免只有几次调用的短会话靠少量重试登顶。"
              % (total, len(files), len(rows), time.time() - started))
     if total > len(files):
         body += "\n\n注意：只扫描了最近的 %d 个文件；要看更早的会话，请把目录或文件直接传给扫描器。" % len(files)
@@ -208,33 +247,70 @@ HEAD_EVENTS = 8
 
 
 def _head_meta(path):
-    """只读前几条事件：session 的 createdAt 与 subagent/descriptor。"""
+    """只读前几条事件：session 头（含 parentSession/origin）与 subagent/descriptor。"""
     try:
         with open_text(str(path)) as (handle, _info):
-            created, descriptor = None, None
+            head, descriptor = {}, None
             for index, event in enumerate(iter_events(handle, {})):
                 etype, data, _seq, _ts = event_meta(event)
                 if etype == "session":
-                    created = data.get("createdAt")
+                    head = {"session": data.get("id"), "parent": data.get("parentSession"),
+                            "origin": data.get("origin"),
+                            "depth": data.get("delegationDepth"),
+                            "created_at": data.get("createdAt")}
                 elif etype == "subagent/descriptor":
                     descriptor = data
                 if descriptor is not None or index >= HEAD_EVENTS:
                     break
-            return {"created_at": created, "descriptor": descriptor}
+            head["descriptor"] = descriptor
+            return head
     except (OSError, RuntimeError, ValueError):
         return {}
 
 
-def link_children(path, report):
-    """把同一 workspace 目录下的子代理会话关联到父会话。
+def _child_stats(path):
+    """子会话的轻量指标：轮次、工具调用、失败、耗时。不建整份报告，避免为关联付全量扫描成本。"""
+    turns = calls = errors = 0
+    first_ts = last_ts = None
+    call_ids = set()
+    try:
+        with open_text(str(path)) as (handle, _info):
+            for event in iter_events(handle, {}):
+                etype, data, _seq, ts = event_meta(event)
+                if ts:
+                    first_ts = ts if first_ts is None else min(first_ts, ts)
+                    last_ts = ts if last_ts is None else max(last_ts, ts)
+                if etype == "turn/start":
+                    turns += 1
+                elif etype == "tool/call":
+                    calls += 1
+                    if data.get("callId"):
+                        call_ids.add(data["callId"])
+                elif etype == "tool/result":
+                    message = data.get("message") or {}
+                    if message.get("isError") and message.get("toolCallId") in call_ids:
+                        errors += 1
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    duration = None
+    if first_ts and last_ts:
+        duration = round((last_ts - first_ts) / 1000.0, 1)
+    return {"turns": turns, "tool_calls": calls, "tool_errors": errors,
+            "duration_s": duration}
 
-    子代理会话是独立文件，父会话里只有 subagent 调用、没有子会话的事件；
-    关联依据（报告里会写明用的是哪条）：label 命中 > 时间相邻（±5 分钟）。
+
+def link_children(path, report):
+    """把子代理会话关联到父会话。
+
+    关联优先级：**子会话首行的 `parentSession`**（确定性）> label 命中 > 时间相邻（±5 分钟）。
+    子代理会话是独立文件，父会话里只有发起调用、没有子会话的事件；同 workspace 并发
+    多个父会话时，只有 parentSession 能保证不串号。
     """
     folder = Path(path).parent
     workspace = folder.parent
+    parent_id = (report.get("session") or {}).get("id")
     spawns = [call for call in (report.get("delegation_calls") or []) if call.get("spawn")]
-    if not workspace.is_dir() or not spawns:
+    if not workspace.is_dir():
         return []
     children = []
     for candidate in workspace.iterdir():
@@ -252,10 +328,13 @@ def link_children(path, report):
             continue
         label = str(head["descriptor"].get("label") or "")
         matched, delta = None, None
-        for call in spawns:
-            if label and len(label) >= 4 and label in (call.get("args") or ""):
-                matched = "label"
-                break
+        if parent_id and head.get("parent") == parent_id:
+            matched = "parentSession"
+        if matched is None:
+            for call in spawns:
+                if label and len(label) >= 4 and label in (call.get("args") or ""):
+                    matched = "label"
+                    break
         if matched is None and head.get("created_at"):
             for call in spawns:
                 if not call.get("ts"):
@@ -265,12 +344,15 @@ def link_children(path, report):
                     matched, delta = "time", gap
         if matched is None:
             continue
-        children.append({
+        row = {
             "session": candidate.name, "label": label,
             "mode": head["descriptor"].get("mode"),
-            "created_at": head.get("created_at"), "matched": matched,
+            "origin": head.get("origin"), "created_at": head.get("created_at"),
+            "matched": matched,
             "delta_s": None if delta is None else round(delta / 1000.0, 1),
-        })
+        }
+        row.update(_child_stats(log))
+        children.append(row)
     children.sort(key=lambda row: row.get("created_at") or 0)
     return children
 
@@ -312,6 +394,10 @@ def build_parser():
                         help="关联同一 workspace 下的子代理会话（独立日志文件）")
     parser.add_argument("--config", help="JSON 配置文件：{top, thresholds}")
     parser.add_argument("--no-redact", action="store_true", help="关闭脱敏（不建议）")
+    parser.add_argument("--redact-paths", action="store_true",
+                        help="把报告里的绝对路径换成 <path>（对外分享时用）")
+    parser.add_argument("--no-timestamp", action="store_true",
+                        help="报告里不写扫描时间/耗时，便于两次运行做 diff")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     return parser
 
@@ -335,7 +421,7 @@ def main(argv=None):
             text = "# 多会话体检\n\n" + list_sessions(args.source)
             code = 0
         elif args.check:
-            body, problems = check(args.source)
+            body, problems = check(args.source, mask=not args.no_redact)
             text = "# 日志完整性自检\n\n" + body
             if problems:
                 text += "\n\n**问题**\n\n" + "\n".join("- " + problem for problem in problems)
@@ -350,10 +436,13 @@ def main(argv=None):
             if args.format == "json":
                 text = render_json(report, evaluation, meta)
             else:
-                text = render_markdown(report, evaluation, meta)
+                text = render_markdown(report, evaluation, meta,
+                                       no_timestamp=args.no_timestamp)
             code = 0
         if not args.no_redact:
             text = redact_str(text) if isinstance(text, str) else text
+            if args.redact_paths and isinstance(text, str):
+                text = mask_paths(text)
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
             sys.stderr.write("已写入 %s（%d 字符）\n" % (args.out, len(text)))
