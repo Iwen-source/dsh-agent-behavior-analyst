@@ -1,0 +1,753 @@
+"""DeepSeek Harness v4 session analysis.
+
+One streaming pass collects facts; ``report()`` derives the cross-cutting
+views (pairing rate, cache economics, loops, turn ownership).
+
+Field notes that shaped this file:
+
+* ``tool/result`` carries no tool name - the name only exists on
+  ``tool/call``, so results must be joined through ``toolCallId``.
+* ``tool/result.data.message.isError`` is the only trustworthy failure flag.
+* ``assistant/message.data.usage``: ``totalTokens`` already includes the
+  cache fields, so the prompt size is ``input + cacheRead + cacheWrite``
+  and *never* ``inputTokens`` alone.
+* ``user/message`` has no ``turn``; turn ownership is filled afterwards from
+  the ``turn/start`` / ``turn/end`` skeleton.
+* ``tool/ptc-dispatch`` arguments are a dict, not a JSON string.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter, defaultdict
+
+from .model import event_meta, fingerprint, norm_error, text_of_content
+from .redact import clip
+
+IDLE_GAP_MS = 60_000
+MAX_CLUSTERS = 200
+
+CONSTRAINT_RE = re.compile(
+    r"(禁止|不得|不要|不许|必须|务必|只能|一律|铁律|严禁|不允许|强制|"
+    r"never|must|always|do not|forbidden|required)",
+    re.I,
+)
+SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n]+")
+
+DELEGATION_TOOLS = {
+    "subagent", "subagent_fork", "list_agents", "send_message", "wait_agent",
+    "de_task", "de_session", "workflow", "task",
+}
+READ_TOOLS = {"read", "grep", "glob", "ls", "list_files", "view", "cat", "search", "find"}
+
+EXPECTED_TYPES = {
+    "session", "turn/start", "turn/end", "step/start", "assistant/message",
+    "tool/call", "tool/result", "user/message",
+}
+
+
+def _median(values):
+    if not values:
+        return 0
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) // 2
+
+
+def _p95(values):
+    if not values:
+        return 0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))]
+
+
+class DshAnalyser:
+    def __init__(self):
+        self.counts = Counter()
+        self.event_types = Counter()
+        self.session = {}
+        self.model = {}
+        self.calls = []          # {line,seq,turn,step,call_id,name,args,fp,bad_args}
+        self.results = {}        # callId -> {line,is_error,size,text}
+        self.results_without_call = 0
+        self.ptc = {}            # (root,sub) -> {...}
+        self.usage = []
+        self.turns = {}
+        self.turn_order = []
+        self.retries = []
+        self.attempt_errors = []
+        self.approvals_asked = []
+        self.approvals_decided = {}
+        self.compactions = {}
+        self.prunes = []
+        self.jobs = {}
+        self.subagents = []
+        self.delegation_calls = []
+        self.users = []
+        self.constraints = []
+        self.timeline = []       # (line, type, turn)
+        self.gaps = []
+        self.steps = {}
+        self.seq_breaks = 0
+        self._last_seq = None
+        self._last_time = None
+        self._last_time_line = None
+        self._sys_prompt_chars = 0
+
+    # ------------------------------------------------------------------ feed
+    def feed(self, ev):
+        etype, data, seq, ts = event_meta(ev)
+        line = ev.get("_line")
+        self.event_types[etype] += 1
+        self.counts["events"] += 1
+        if seq is not None:
+            if self._last_seq is not None and seq <= self._last_seq:
+                self.seq_breaks += 1
+            self._last_seq = seq
+        if ts is not None:
+            if self._last_time is not None:
+                delta = ts - self._last_time
+                if delta > IDLE_GAP_MS:
+                    self.gaps.append({"ms": delta, "line": self._last_time_line,
+                                      "next_line": line, "ts": ts})
+            self._last_time = ts
+            self._last_time_line = line
+
+        turn = data.get("turn") if isinstance(data.get("turn"), int) else None
+        if etype in ("turn/start", "turn/end", "user/message"):
+            self.timeline.append((line, etype, turn))
+
+        handler = getattr(self, "_h_" + etype.replace("/", "_").replace("-", "_"), None)
+        if handler:
+            handler(data, line, seq, ts, turn)
+        return self
+
+    # ------------------------------------------------------------- handlers
+    def _h_session(self, data, line, seq, ts, turn):
+        self.session = {
+            "id": data.get("id"), "version": data.get("version"),
+            "origin": data.get("origin"), "preset": data.get("agentPreset"),
+            "cwd": data.get("cwd"), "parent": data.get("parentSession"),
+            "depth": data.get("delegationDepth"), "created_at": data.get("createdAt"),
+        }
+
+    def _h_request_context(self, data, line, seq, ts, turn):
+        if data.get("contextWindow"):
+            self.model["context_window"] = data.get("contextWindow")
+        if data.get("provider"):
+            self.model.setdefault("provider", data.get("provider"))
+        if data.get("model"):
+            self.model.setdefault("name", data.get("model"))
+
+    def _h_request_header(self, data, line, seq, ts, turn):
+        header = data.get("header") or {}
+        config = header.get("config") or {}
+        if config.get("model"):
+            self.model["name"] = config.get("model")
+        if config.get("provider"):
+            self.model["provider"] = config.get("provider")
+        tools = header.get("tools")
+        if isinstance(tools, list):
+            self.model["tools_declared"] = len(tools)
+            self.model["tool_names"] = sorted(
+                str(t.get("name") or t.get("function", {}).get("name") or t)
+                for t in tools)[:80] if all(isinstance(t, dict) for t in tools) else None
+
+    def _h_tool_call(self, data, line, seq, ts, turn):
+        name = data.get("name") or "?"
+        args = data.get("arguments")
+        args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+        fp = fingerprint(name, args)
+        bad_args = False
+        if isinstance(args, str) and args.strip().startswith(("{", "[")):
+            try:
+                json.loads(args)
+            except ValueError:
+                bad_args = True
+        self.calls.append({
+            "line": line, "seq": seq, "turn": turn, "step": data.get("step"),
+            "call_id": data.get("callId"), "name": name, "fp": fp,
+            "args": clip(args_text, 200), "bad_args": bad_args,
+        })
+        if name in DELEGATION_TOOLS:
+            self.delegation_calls.append({
+                "line": line, "turn": turn, "name": name,
+                "args": clip(str(args), 160),
+            })
+        key = (turn, data.get("step"))
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts, "end": None})
+        step["calls"] += 1
+        step["end"] = ts
+
+    def _h_tool_result(self, data, line, seq, ts, turn):
+        message = data.get("message") if isinstance(data.get("message"), dict) else data
+        call_id = (message.get("toolCallId") or data.get("toolCallId")
+                   or data.get("callId") or message.get("callId"))
+        is_error = message.get("isError")
+        if is_error is None:
+            is_error = data.get("isError")
+        body = text_of_content(message.get("content") or data.get("content"))
+        if call_id is None:
+            self.results_without_call += 1
+            return
+        if call_id in self.results:
+            self.counts["duplicate_results"] += 1
+        self.results[call_id] = {
+            "line": line, "is_error": bool(is_error),
+            "size": len(body), "text": body[:2000],
+        }
+
+    def _ptc_entry(self, data, line):
+        key = (data.get("rootCallId"), data.get("subCallId") or data.get("callId") or line)
+        entry = self.ptc.setdefault(key, {
+            "line": line, "root": data.get("rootCallId"), "sub": data.get("subCallId"),
+            "name": data.get("name") or "?", "is_error": False,
+            "parent": data.get("parentCallId"),
+        })
+        return entry
+
+    def _h_tool_ptc_dispatch(self, data, line, seq, ts, turn):
+        entry = self._ptc_entry(data, line)
+        entry["is_error"] = bool(data.get("isError")) or entry["is_error"]
+
+    def _h_tool_ptc_dispatch_start(self, data, line, seq, ts, turn):
+        self._ptc_entry(data, line)
+
+    def _h_assistant_message(self, data, line, seq, ts, turn):
+        self.counts["llm_calls"] += 1
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return
+        inp = int(usage.get("inputTokens") or 0)
+        read = int(usage.get("cacheReadTokens") or 0)
+        write = int(usage.get("cacheWriteTokens") or 0)
+        out = int(usage.get("outputTokens") or 0)
+        total = int(usage.get("totalTokens") or 0) or (inp + read + write + out)
+        self.usage.append({
+            "line": line, "turn": data.get("turn", turn), "step": data.get("step"),
+            "input": inp, "cache_read": read, "cache_write": write, "output": out,
+            "prompt": inp + read + write, "total": total,
+        })
+
+    def _h_assistant_attempt(self, data, line, seq, ts, turn):
+        stream = data.get("stream")
+        if not isinstance(stream, dict):
+            return
+        for value in stream.values():
+            chunks = value if isinstance(value, list) else [value]
+            for chunk in chunks:
+                if not isinstance(chunk, dict):
+                    continue
+                chunk = chunk.get("chunk") if isinstance(chunk.get("chunk"), dict) else chunk
+                if chunk.get("type") != "finish":
+                    continue
+                reason = chunk.get("reason") or {}
+                kind = reason.get("kind")
+                if kind is None or kind in ("stop", "end_turn", "completed"):
+                    continue
+                failure = reason.get("failure") or {}
+                self.attempt_errors.append({
+                    "line": line, "turn": turn, "kind": kind,
+                    "message": clip(str(failure.get("message") or reason), 160),
+                })
+
+    def _h_llm_retry(self, data, line, seq, ts, turn):
+        failure = data.get("failure") or {}
+        self.retries.append({
+            "line": line, "turn": turn, "step": data.get("step"),
+            "code": str(failure.get("code") or failure.get("name") or "?"),
+            "message": clip(str(failure.get("message") or failure or ""), 160),
+            "retry": data.get("retry"), "max": data.get("maxRetries"),
+        })
+
+    def _h_approval_asked(self, data, line, seq, ts, turn):
+        self.approvals_asked.append({
+            "line": line, "id": data.get("id"), "tool": data.get("toolName") or "?",
+            "call_id": data.get("callId"), "reason": clip(str(data.get("reason") or ""), 160),
+        })
+
+    def _h_approval_decided(self, data, line, seq, ts, turn):
+        self.approvals_decided[data.get("id")] = {
+            "line": line, "outcome": data.get("outcome") or "?",
+        }
+
+    def _compaction(self, data, line):
+        cid = data.get("compactionId") or line
+        return self.compactions.setdefault(cid, {
+            "id": cid, "start_line": line, "end_line": None,
+            "summary_chars": 0, "summary_line": None,
+        })
+
+    def _h_compaction_start(self, data, line, seq, ts, turn):
+        self._compaction(data, line)
+
+    def _h_compaction_summary(self, data, line, seq, ts, turn):
+        entry = self._compaction(data, line)
+        summary = data.get("summary") or data.get("content") or ""
+        entry["summary_chars"] = len(text_of_content(summary))
+        entry["summary_line"] = line
+
+    def _h_compaction_end(self, data, line, seq, ts, turn):
+        self._compaction(data, line)["end_line"] = line
+
+    def _h_compaction_prune(self, data, line, seq, ts, turn):
+        region = data.get("shadowedRange") or {}
+        self.prunes.append({
+            "line": line, "tokens": int(data.get("shadowedTokenCount") or 0),
+            "seqs": region.get("seqs") if isinstance(region, dict) else None,
+        })
+
+    def _h_job_settled(self, data, line, seq, ts, turn):
+        self.jobs[data.get("jobId")] = {
+            "line": line, "kind": data.get("kind"),
+            "label": clip(str(data.get("label") or ""), 120),
+            "status": data.get("status"), "started": data.get("startedAt"),
+            "finished": data.get("finishedAt"), "cause": data.get("cause"),
+        }
+
+    def _h_subagent_descriptor(self, data, line, seq, ts, turn):
+        self.subagents.append({
+            "line": line, "mode": data.get("mode"),
+            "label": clip(str(data.get("label") or ""), 100),
+            "model": data.get("agentModel"), "provider": data.get("agentProvider"),
+            "effort": data.get("agentReasoningEffort"),
+        })
+
+    def _h_turn_start(self, data, line, seq, ts, turn):
+        t = data.get("turn")
+        if t is None:
+            return
+        entry = self.turns.setdefault(t, {"turn": t, "start_line": line, "end_line": None,
+                                          "start_ms": ts, "end_ms": None, "reason": None})
+        entry["start_line"] = line
+        if entry["start_ms"] is None:
+            entry["start_ms"] = ts
+        if t not in self.turn_order:
+            self.turn_order.append(t)
+
+    def _h_turn_end(self, data, line, seq, ts, turn):
+        t = data.get("turn")
+        if t is None:
+            return
+        entry = self.turns.setdefault(t, {"turn": t, "start_line": line, "end_line": None,
+                                          "start_ms": None, "end_ms": None, "reason": None})
+        entry["end_line"] = line
+        entry["end_ms"] = ts
+        reason = data.get("reason") or {}
+        entry["reason"] = reason.get("kind") if isinstance(reason, dict) else str(reason)
+
+    def _h_step_start(self, data, line, seq, ts, turn):
+        key = (data.get("turn", turn), data.get("step"))
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts, "end": None})
+        if step["start"] is None:
+            step["start"] = ts
+
+    def _h_step_end(self, data, line, seq, ts, turn):
+        key = (data.get("turn", turn), data.get("step"))
+        step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts, "end": None})
+        step["end"] = ts
+
+    def _h_user_message(self, data, line, seq, ts, turn):
+        text = text_of_content(data.get("content") or data.get("message") or data.get("text"))
+        self.users.append({"line": line, "turn": None, "text": text[:6000]})
+        self._collect_constraints(text, "user", line)
+
+    def _h_system_message(self, data, line, seq, ts, turn):
+        text = text_of_content(data.get("message") or data.get("content"))
+        self._sys_prompt_chars = max(self._sys_prompt_chars, len(text))
+        self._collect_constraints(text, "system", line)
+
+    def _h_developer_message(self, data, line, seq, ts, turn):
+        text = text_of_content(data.get("message") or data.get("content"))
+        self._collect_constraints(text, "developer", line)
+
+    def _collect_constraints(self, text, source, line):
+        if not text:
+            return
+        for sentence in SENTENCE_SPLIT.split(text):
+            sentence = sentence.strip()
+            if not (4 <= len(sentence) <= 200):
+                continue
+            if CONSTRAINT_RE.search(sentence):
+                self.constraints.append({"source": source, "line": line, "text": sentence})
+
+    # ------------------------------------------------------------- turn fill
+    def _fill_user_turns(self):
+        """user/message has no turn; borrow it from the turn skeleton."""
+        turn_at = [None] * (len(self.timeline) + 1)
+        current = None
+        for index, (_line, etype, turn) in enumerate(self.timeline):
+            if etype == "turn/start":
+                current = turn if turn is not None else current
+            turn_at[index] = current
+            if etype == "turn/end":
+                current = None
+        next_turn = None
+        for index in range(len(self.timeline) - 1, -1, -1):
+            line, etype, turn = self.timeline[index]
+            if etype == "turn/start" and turn is not None:
+                next_turn = turn
+            if turn_at[index] is None and next_turn is not None:
+                turn_at[index] = next_turn
+        by_line = {line: turn_at[index]
+                   for index, (line, _etype, _t) in enumerate(self.timeline)}
+        for user in self.users:
+            user["turn"] = by_line.get(user["line"])
+
+    # ----------------------------------------------------------------- report
+    def report(self, top=12):
+        self._fill_user_turns()
+
+        call_by_id = {c["call_id"]: c for c in self.calls if c["call_id"]}
+        errors = 0
+        unpaired = 0
+        paired = 0
+        error_texts = []
+        sizes = []
+        per_tool = {}
+        for call in self.calls:
+            stat = per_tool.setdefault(call["name"], {
+                "name": call["name"], "calls": 0, "errors": 0, "paired": 0, "sizes": [],
+                "first_error": None,
+            })
+            stat["calls"] += 1
+            result = self.results.get(call["call_id"]) if call["call_id"] else None
+            if result is None:
+                unpaired += 1
+                continue
+            paired += 1
+            stat["paired"] += 1
+            stat["sizes"].append(result["size"])
+            sizes.append(result["size"])
+            if result["is_error"]:
+                errors += 1
+                stat["errors"] += 1
+                error_texts.append(result["text"])
+                if stat["first_error"] is None:
+                    stat["first_error"] = {"line": result["line"],
+                                           "text": clip(result["text"], 160)}
+
+        for call_id in self.results:
+            if call_id not in call_by_id:
+                self.results_without_call += 1
+
+        total = len(self.calls)
+        tools = sorted(per_tool.values(), key=lambda s: (-s["calls"], s["name"]))
+        for stat in tools:
+            stat["error_pct"] = round(100.0 * stat["errors"] / stat["calls"], 1) if stat["calls"] else 0.0
+
+        # PTC fan-out
+        ptc_by_name = {}
+        for entry in self.ptc.values():
+            stat = ptc_by_name.setdefault(entry["name"], {"name": entry["name"], "calls": 0, "errors": 0})
+            stat["calls"] += 1
+            if entry["is_error"]:
+                stat["errors"] += 1
+        ptc_roots = {entry["root"] for entry in self.ptc.values()}
+
+        # usage / cache
+        prompts = [u["prompt"] for u in self.usage if u["prompt"]]
+        outputs = [u["output"] for u in self.usage if u["output"]]
+        cache_read = sum(u["cache_read"] for u in self.usage)
+        prompt_all = sum(u["prompt"] for u in self.usage)
+        usage_view = {
+            "samples": len(self.usage),
+            "prompt_min": min(prompts) if prompts else 0,
+            "prompt_median": _median(prompts),
+            "prompt_p95": _p95(prompts),
+            "prompt_max": max(prompts) if prompts else 0,
+            "prompt_last": prompts[-1] if prompts else 0,
+            "output_total": sum(outputs),
+            "output_median": _median(outputs),
+            "cache_read_total": cache_read,
+            "cache_write_total": sum(u["cache_write"] for u in self.usage),
+            "hit_pct": round(100.0 * cache_read / prompt_all, 1) if prompt_all else 0.0,
+        }
+        window = int(self.model.get("context_window") or 0)
+        usage_view["context_window"] = window
+        usage_view["peak_pct"] = (round(100.0 * usage_view["prompt_max"] / window, 1)
+                                  if window else None)
+        if window:
+            usage_view["headroom"] = window - usage_view["prompt_max"]
+
+        # turns
+        turn_rows = []
+        per_turn_usage = defaultdict(list)
+        for usage in self.usage:
+            if usage["turn"] is not None:
+                per_turn_usage[usage["turn"]].append(usage["prompt"])
+        for number in self.turn_order:
+            entry = self.turns.get(number, {})
+            prompts_here = per_turn_usage.get(number, [])
+            calls_here = sum(1 for c in self.calls if c["turn"] == number)
+            steps_here = sum(1 for (t, _s) in self.steps if t == number)
+            duration = None
+            if entry.get("start_ms") and entry.get("end_ms"):
+                duration = round((entry["end_ms"] - entry["start_ms"]) / 1000.0, 1)
+            turn_rows.append({
+                "turn": number, "steps": steps_here, "calls": calls_here,
+                "peak_prompt": max(prompts_here) if prompts_here else 0,
+                "reason": entry.get("reason"), "line": entry.get("start_line"),
+                "duration_s": duration,
+            })
+        reasons = Counter(row["reason"] or "?" for row in turn_rows)
+
+        # fingerprint loops
+        groups = defaultdict(list)
+        for call in self.calls:
+            groups[(call["name"], call["fp"])].append(call)
+        loops = []
+        for (name, _fp), items in groups.items():
+            if len(items) < 2:
+                continue
+            failed = 0
+            for item in items:
+                result = self.results.get(item["call_id"]) if item["call_id"] else None
+                if result and result["is_error"]:
+                    failed += 1
+            loops.append({
+                "name": name, "count": len(items), "errors": failed,
+                "first_line": items[0]["line"], "last_line": items[-1]["line"],
+                "turn": items[0]["turn"], "args": items[0]["args"],
+                "all_failed": failed == len(items),
+            })
+        loops.sort(key=lambda row: (-row["count"], row["name"]))
+
+        # serial steps and per-turn tool mix
+        one_call_steps = [key for key, step in self.steps.items() if step["calls"] == 1]
+        serial_runs = []
+        previous = None
+        for call in self.calls:
+            if previous is not None and previous["name"] == call["name"] and previous["turn"] == call["turn"]:
+                serial_runs.append({"name": call["name"], "line": call["line"]})
+            previous = call
+
+        # error clusters
+        clusters = []
+        norm_counts = Counter(norm_error(text) for text in error_texts)
+        for norm, count in norm_counts.most_common(MAX_CLUSTERS):
+            if not norm:
+                continue
+            clusters.append({"count": count, "error": clip(norm, 220)})
+
+        # turn growth anomalies
+        peaks = [(row["turn"], row["peak_prompt"]) for row in turn_rows if row["peak_prompt"]]
+        peak_jumps = []
+        for index in range(1, len(peaks)):
+            before, after = peaks[index - 1][1], peaks[index][1]
+            if before and after / before >= 1.8:
+                peak_jumps.append({"from_turn": peaks[index - 1][0], "to_turn": peaks[index][0],
+                                   "from": before, "to": after,
+                                   "ratio": round(after / before, 2)})
+
+        approvals = []
+        rejected = 0
+        for asked in self.approvals_asked:
+            decided = self.approvals_decided.get(asked["id"]) or {}
+            outcome = decided.get("outcome") or "pending"
+            if outcome.startswith("reject"):
+                rejected += 1
+            approvals.append({**asked, "outcome": outcome, "decided_line": decided.get("line")})
+
+        jobs = list(self.jobs.values())
+        job_failed = [j for j in jobs if j["status"] == "failed"]
+
+        compactions = sorted(self.compactions.values(),
+                             key=lambda c: c["start_line"] or 0)
+
+        users = [{"line": u["line"], "turn": u["turn"], "chars": len(u["text"]),
+                  "text": clip(u["text"], 300)} for u in self.users]
+
+        # user repeats: near-duplicate instructions
+        repeats = []
+        seen = []
+        for user in self.users:
+            words = re.findall(r"[\w\u4e00-\u9fff]+", user["text"].lower())
+            gram = set(words)
+            if len(gram) < 4:
+                seen.append((user["line"], gram))
+                continue
+            for line, other in seen:
+                if not other:
+                    continue
+                inter = len(gram & other)
+                union = len(gram | other)
+                if union and inter / union >= 0.6:
+                    repeats.append({"from_line": line, "to_line": user["line"],
+                                    "similarity": round(inter / union, 2)})
+                    break
+            seen.append((user["line"], gram))
+
+        read_repeats = [row for row in loops if row["name"] in READ_TOOLS]
+
+        constraints = self._rank_constraints()
+
+        types = self.event_types
+        missing = sorted(t for t in EXPECTED_TYPES if not types.get(t))
+        integrity = {
+            "event_types": len(types),
+            "seq_breaks": self.seq_breaks,
+            "results_without_call": self.results_without_call,
+            "calls_without_result": unpaired,
+            "duplicate_results": self.counts.get("duplicate_results", 0),
+            "bad_arguments": sum(1 for c in self.calls if c["bad_args"]),
+            "missing_expected": missing,
+        }
+
+        adequacy = {
+            "events": self.counts["events"], "tool_calls": total,
+            "turns": len(turn_rows), "llm_calls": self.counts["llm_calls"],
+        }
+        reasons_list = []
+        if adequacy["events"] < 20:
+            reasons_list.append("事件数 < 20")
+        if adequacy["tool_calls"] < 3:
+            reasons_list.append("工具调用 < 3")
+        if adequacy["turns"] < 1:
+            reasons_list.append("无完整轮次")
+        adequacy["verdict"] = "insufficient" if reasons_list else "ok"
+        adequacy["reasons"] = reasons_list
+
+        signals = self._signals(
+            errors=errors, total=total, tools=tools, loops=loops,
+            reasons=reasons, rejected=rejected, job_failed=job_failed,
+            usage_view=usage_view, unpaired=unpaired, peak_jumps=peak_jumps,
+            retries=self.retries, compactions=compactions, repeats=repeats,
+            gaps=self.gaps, one_call_steps=one_call_steps, integrity=integrity,
+        )
+
+        return {
+            "format": "dsh-v4",
+            "session": self.session,
+            "model": self.model,
+            "counts": {
+                "events": self.counts["events"], "llm_calls": self.counts["llm_calls"],
+                "tool_calls": total, "tool_errors": errors,
+                "paired": paired, "unpaired": unpaired,
+                "error_pct": round(100.0 * errors / total, 1) if total else 0.0,
+                "steps": len(self.steps), "turns": len(turn_rows),
+                "result_bytes_median": _median(sizes), "result_bytes_p95": _p95(sizes),
+                "system_prompt_chars": self._sys_prompt_chars,
+            },
+            "event_types": [{"type": k, "count": v} for k, v in types.most_common()],
+            "adequacy": adequacy,
+            "integrity": integrity,
+            "tools": tools[:top],
+            "tools_all": tools,
+            "ptc": {
+                "calls": len(self.ptc), "roots": len(ptc_roots),
+                "errors": sum(s["errors"] for s in ptc_by_name.values()),
+                "tools": sorted(ptc_by_name.values(), key=lambda s: -s["calls"])[:top],
+            },
+            "usage": usage_view,
+            "turns": turn_rows,
+            "turn_reasons": dict(reasons),
+            "peak_jumps": peak_jumps,
+            "retries": self.retries[:top],
+            "retry_count": len(self.retries),
+            "attempt_errors": self.attempt_errors[:top],
+            "approvals": approvals[:top],
+            "approval_count": len(approvals),
+            "approval_rejected": rejected,
+            "compactions": compactions,
+            "prunes": self.prunes,
+            "jobs": jobs[:top],
+            "job_failed": job_failed[:top],
+            "subagents": self.subagents[:top],
+            "delegation_calls": self.delegation_calls[:top],
+            "users": users[:top],
+            "user_count": len(users),
+            "user_repeats": repeats[:top],
+            "constraints": constraints,
+            "loops": loops[:top],
+            "loop_count": len(loops),
+            "serial": {
+                "one_call_steps": len(one_call_steps),
+                "serial_runs": len(serial_runs),
+                "examples": serial_runs[:top],
+            },
+            "error_clusters": clusters[:top],
+            "gaps": sorted(self.gaps, key=lambda g: -g["ms"])[:top],
+            "read_repeats": read_repeats[:top],
+            "signals": signals[:40],
+        }
+
+    # -------------------------------------------------------------- helpers
+    def _rank_constraints(self, limit=40):
+        order = {"user": 0, "developer": 1, "system": 2}
+        quotas = {"user": 18, "developer": 6, "system": 12}
+        buckets = defaultdict(list)
+        seen = set()
+        for item in self.constraints:
+            key = re.sub(r"\s+", "", item["text"])
+            if key in seen:
+                continue
+            seen.add(key)
+            buckets[item["source"]].append(item)
+        ranked = []
+        for source in ("user", "developer", "system"):
+            ranked.extend(buckets[source][:quotas[source]])
+        ranked.sort(key=lambda item: order.get(item["source"], 9))
+        return ranked[:limit]
+
+    def _signals(self, **kw):
+        def add(severity, dimension, label, line, note):
+            out.append({"severity": severity, "dimension": dimension,
+                        "label": label, "line": line, "note": note})
+
+        out = []
+        errors = kw["errors"]
+        total = kw["total"]
+        if total and errors / total >= 0.15:
+            add("hard", "工具效率", "失败率偏高", None,
+                "%d/%d 次工具调用 isError=真" % (errors, total))
+        for loop in kw["loops"][:5]:
+            if loop["count"] >= 3 and loop["all_failed"]:
+                add("hard", "无效重试", "同一调用重复且全部失败",
+                    loop["first_line"], "%s ×%d" % (loop["name"], loop["count"]))
+            elif loop["count"] >= 3:
+                add("soft", "工具效率", "同一调用重复",
+                    loop["first_line"], "%s ×%d" % (loop["name"], loop["count"]))
+        for reason, count in kw["reasons"].items():
+            if reason == "aborted" and count:
+                add("soft", "目标漂移", "轮次被中止", None, "aborted ×%d" % count)
+        if kw["rejected"]:
+            add("hard", "提示词失效", "审批被拒", None, "rejected ×%d" % kw["rejected"])
+        if kw["job_failed"]:
+            add("soft", "工具效率", "后台任务失败", kw["job_failed"][0]["line"],
+                "%d 个 job 状态 failed" % len(kw["job_failed"]))
+        usage = kw["usage_view"]
+        if usage.get("peak_pct") and usage["peak_pct"] >= 85:
+            add("hard", "上下文健康", "接近上下文上限",
+                None, "峰值 %d / 窗口 %d" % (usage["prompt_max"], usage["context_window"]))
+        elif usage.get("peak_pct") and usage["peak_pct"] >= 60:
+            add("soft", "上下文健康", "上下文消耗较大", None, "峰值占比 %s%%" % usage["peak_pct"])
+        for jump in kw["peak_jumps"][:3]:
+            add("soft", "上下文健康", "轮间 prompt 跳增", None,
+                "第 %d→%d 轮 %.1fx" % (jump["from_turn"], jump["to_turn"], jump["ratio"]))
+        if kw["unpaired"] and total and kw["unpaired"] / total >= 0.02:
+            add("soft", "工具效率", "工具结果缺失", None, "未配对 %d/%d" % (kw["unpaired"], total))
+        for retry in kw["retries"][:3]:
+            add("soft", "工具效率", "模型层重试", retry["line"], retry["code"])
+        for repeat in kw["repeats"][:2]:
+            add("soft", "目标漂移", "用户重复交代", repeat["to_line"],
+                "与 L%d 相似度 %.2f" % (repeat["from_line"], repeat["similarity"]))
+        for gap in kw["gaps"][:2]:
+            if gap["ms"] >= 480_000:
+                add("soft", "工具效率", "长时间空转", gap["next_line"],
+                    "%.0f 秒无事件" % (gap["ms"] / 1000.0))
+        if kw["integrity"]["missing_expected"]:
+            add("soft", "数据质量", "缺少预期事件", None,
+                "、".join(kw["integrity"]["missing_expected"]))
+        return out
+
+
+def analyse(events, top=12):
+    """Run the analyser over an event iterable and return the report dict."""
+    analyser = DshAnalyser()
+    for event in events:
+        analyser.feed(event)
+    return analyser.report(top=top)

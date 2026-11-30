@@ -1,229 +1,490 @@
-#!/usr/bin/env python3
-"""dsh_log_scan.py 的回归测试（只用标准库）。
+"""dsh-agent-behavior-analyst 的回归测试。
 
 运行：
     python -m unittest discover -s tests -v
+    python -m pytest tests/ -q
+
+设计原则：
+1. 只为“会悄悄给错数字”的地方写断言（prompt 口径、失败判定、配对、编号）。
+2. 真实日志不进仓库，用 examples/ 里的合成会话当 fixture。
+3. 外部依赖（node）缺失时跳过，而不是失败。
 """
-
-import importlib.util
+import gzip
+import io
 import json
-import pathlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("dsh_log_scan", ROOT / "scripts" / "dsh_log_scan.py")
-scan = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(scan)
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+SAMPLE = ROOT / "examples" / "sample_session.v4.jsonl"
+sys.path.insert(0, str(SCRIPTS))
 
-EXAMPLE = ROOT / "examples" / "sample_session.v4.jsonl"
-
-
-def analyse_file(path):
-    text, meta = scan.load_text(str(path))
-    events, mode = scan.load_events(text)
-    records = [scan.event_meta(e) for e in events]
-    if scan.looks_like_dsh(records):
-        return scan.analyse_dsh(events, 10), "dsh-v4"
-    return scan.analyse_generic(records, 10), "generic"
+from scanlib import cli, dsh, generic, model, reader, redact, render, rules  # noqa: E402
 
 
-def analyse_text(text):
-    events, mode = scan.load_events(text)
-    records = [scan.event_meta(e) for e in events]
-    if scan.looks_like_dsh(records):
-        return scan.analyse_dsh(events, 10)
-    return scan.analyse_generic(records, 10)
+def scan(path, top=12):
+    return cli.scan(str(path), top=top)
 
 
-class DshExampleTest(unittest.TestCase):
+def run_cli(*args, stdin=None, timeout=120):
+    cmd = [sys.executable, "-B", str(SCRIPTS / "dsh_log_scan.py")] + [str(a) for a in args]
+    return subprocess.run(cmd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout)
+
+
+class ReaderTests(unittest.TestCase):
+    def test_decode_utf8_gb18030_utf16(self):
+        self.assertEqual(reader.decode_bytes("中文 ok".encode("utf-8"))[0], "中文 ok")
+        self.assertEqual(reader.decode_bytes("中文".encode("gb18030"))[0], "中文")
+        self.assertEqual(reader.decode_bytes("中文".encode("utf-16"))[0], "中文")
+
+    def test_decode_bom(self):
+        self.assertEqual(reader.decode_bytes(b"\xef\xbb\xbfhello")[0], "hello")
+
+    def test_gzip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "a.jsonl.gz"
+            with gzip.open(target, "wb") as handle:
+                handle.write(b'{"type":"x"}\n')
+            with reader.open_text(str(target)) as (handle, info):
+                self.assertIn("x", handle.read())
+            self.assertEqual(info["mode"], "gzip")
+
+    def test_multiframe_zstd(self):
+        """DSH 的 session.v4.jsonl.zstd 是多帧拼接，必须整段可读。"""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("需要 node 才能造多帧 zstd fixture")
+        payload = SAMPLE.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "payload.txt"
+            src.write_text(payload, encoding="utf-8")
+            out = Path(tmp) / "frames.zst"
+            script = Path(tmp) / "frame.js"
+            script.write_text(
+                "const fs=require('fs'),z=require('zlib');\n"
+                "const text=fs.readFileSync(process.argv[2],'utf8').split('\\n');\n"
+                "const third=Math.ceil(text.length/3);\n"
+                "const parts=[];\n"
+                "for(let i=0;i<3;i++){const chunk=text.slice(i*third,(i+1)*third).join('\\n');\n"
+                "  if(chunk.length) parts.push(z.zstdCompressSync(Buffer.from(chunk,'utf8')));}\n"
+                "fs.writeFileSync(process.argv[3],Buffer.concat(parts));\n",
+                encoding="utf-8")
+            done = subprocess.run([node, str(script), str(src), str(out)],
+                                  capture_output=True, timeout=60)
+            if done.returncode != 0:
+                self.skipTest("node 的 zstd 不可用：%s" % done.stderr[:200])
+            raw = out.read_bytes()
+            self.assertGreater(raw.count(reader.ZSTD_MAGIC), 1, "fixture 必须是多帧")
+            with reader.open_text(str(out)) as (handle, info):
+                text = handle.read()
+            self.assertIn("session-example-0001", text)
+            self.assertEqual(len(text.strip().splitlines()), len(payload.strip().splitlines()))
+            self.assertEqual(info["mode"], "zstd")
+
+
+class ModelTests(unittest.TestCase):
+    def _events(self, text):
+        meta = {}
+        return list(model.iter_events(io.StringIO(text), meta)), meta
+
+    def test_jsonl_skips_bad_lines(self):
+        events, meta = self._events(
+            '{"type":"a","data":{"v":1}}\n'
+            'not json\n'
+            '{"type":"b","data":{}}\n')
+        self.assertEqual([e["type"] for e in events], ["a", "b"])
+        self.assertEqual(meta["bad_lines"], 1)
+        self.assertEqual(events[0]["_line"], 1)
+
+    def test_json_array_and_object(self):
+        events, _ = self._events('[{"type":"a"},{"type":"b"}]')
+        self.assertEqual(len(events), 2)
+        events, _ = self._events('{"events":[{"type":"a"}]}')
+        self.assertEqual(events[0]["type"], "a")
+
+    def test_text_mode(self):
+        events, _ = self._events("User: 你好\nAssistant: 在的\nTool(read): x\n")
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[0]["data"]["text"], "你好")
+
+    def test_fingerprint_ignores_key_order(self):
+        left = model.fingerprint("read", '{"path": "a.txt", "limit": 5}')
+        right = model.fingerprint("read", '{"limit":5,"path":"a.txt"}')
+        self.assertEqual(left, right)
+        self.assertNotEqual(left, model.fingerprint("read", '{"path":"b.txt"}'))
+
+    def test_norm_error(self):
+        left = model.norm_error(r"Error: cannot open C:\work\a.txt (line 12345)")
+        right = model.norm_error(r"Error: cannot open C:\work\b.txt (line 98765)")
+        self.assertEqual(left, right)
+        self.assertIn("<path>", left)
+        self.assertLessEqual(len(left), 120)
+
+    def test_text_of_content(self):
+        content = [{"type": "text", "text": "hello"},
+                   {"type": "image", "data": "x" * 100},
+                   {"type": "text", "text": "world"}]
+        self.assertEqual(model.text_of_content(content), "hello\n[image]\nworld")
+        self.assertEqual(model.text_of_content("plain"), "plain")
+
+    def test_detect_dsh(self):
+        report, _evaluation, _meta = scan(SAMPLE)
+        self.assertEqual(report["format"], "dsh-v4")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plain.jsonl"
+            path.write_text('{"role":"user","content":[{"type":"text","text":"hi"}]}\n',
+                            encoding="utf-8")
+            self.assertEqual(scan(path)[0]["format"], "generic")
+
+
+class DshReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.report, cls.fmt = analyse_file(EXAMPLE)
+        cls.report, cls.evaluation, cls.meta = scan(SAMPLE)
 
-    def test_format_detected(self):
-        self.assertEqual(self.fmt, "dsh-v4")
-
-    def test_session_header(self):
-        self.assertEqual(self.report["session"]["id"], "session-example-0001")
-        self.assertEqual(self.report["model"]["context_window"], 128000)
-
-    def test_counts(self):
+    def test_headline_counts(self):
         counts = self.report["counts"]
         self.assertEqual(counts["events"], 40)
-        self.assertEqual(counts["turns"], 2)
         self.assertEqual(counts["tool_calls"], 5)
         self.assertEqual(counts["tool_errors"], 4)
-        self.assertEqual(counts["tool_error_rate"], 80.0)
+        self.assertEqual(counts["error_pct"], 80.0)
+        self.assertEqual(self.report["session"]["id"], "session-example-0001")
+        self.assertEqual(self.report["model"]["name"], "demo-model")
+        self.assertEqual(self.report["model"]["context_window"], 128000)
 
-    def test_call_result_join_by_call_id(self):
-        tools = {t["name"]: t for t in self.report["tools"]}
-        self.assertEqual(tools["glob"]["errors"], 3)
-        self.assertEqual(tools["read"]["calls"], 1)
-        # 关键回归：read 的返回体里出现 "handle_error()" 字样，但没有 isError，
-        # 不能被算成失败（旧版脚本正是靠关键词判失败，这里必须为 0）。
-        self.assertEqual(tools["read"]["errors"], 0)
+    def test_prompt_uses_cache_terms(self):
+        """prompt = input + cacheRead + cacheWrite；把 inputTokens 当 prompt 会低估数倍。"""
+        usage = self.report["usage"]
+        self.assertEqual(usage["prompt_max"], 34800)
+        self.assertEqual(usage["context_window"], 128000)
+        self.assertEqual(usage["peak_pct"], 27.2)
+        self.assertEqual(usage["hit_pct"], 73.0)
+        self.assertEqual(usage["headroom"], 93200)
 
-    def test_loop_candidate(self):
+    def test_turns_and_reasons(self):
+        turns = self.report["turns"]
+        self.assertEqual([row["turn"] for row in turns], [1, 2])
+        self.assertEqual(turns[0]["reason"], "aborted")
+        self.assertEqual(turns[0]["calls"], 5)
+        self.assertEqual(self.report["turn_reasons"], {"aborted": 1, "completed": 1})
+
+    def test_loops_and_read_repeats(self):
         loops = self.report["loops"]
         self.assertEqual(len(loops), 1)
-        self.assertEqual(loops[0]["tool"], "glob")
+        self.assertEqual(loops[0]["name"], "glob")
         self.assertEqual(loops[0]["count"], 3)
-        self.assertEqual(loops[0]["errors"], 3)
+        self.assertTrue(loops[0]["all_failed"])
+        self.assertEqual(self.report["read_repeats"][0]["first_line"], 14)
 
-    def test_usage_and_cache(self):
-        usage = self.report["usage"]
-        self.assertEqual(usage["input"], 27000)
-        self.assertEqual(usage["cache_read"], 76100)
-        self.assertGreater(usage["cache_hit_pct"], 70)
-        self.assertEqual(self.report["growth"]["context_window"], 128000)
+    def test_users_get_turns_and_repeats(self):
+        users = self.report["users"]
+        self.assertEqual([row["turn"] for row in users], [1, 2])
+        self.assertEqual([row["line"] for row in users], [4, 36])
+        repeat = self.report["user_repeats"][0]
+        self.assertEqual((repeat["from_line"], repeat["to_line"]), (4, 36))
+        self.assertGreaterEqual(repeat["similarity"], 0.6)
 
-    def test_compaction(self):
-        compactions = self.report["compactions"]
-        self.assertEqual(len(compactions), 1)
-        self.assertEqual(compactions[0]["summary_chars"], 98)
-
-    def test_approval_outcome(self):
-        self.assertEqual(self.report["approval_outcomes"].get("rejected"), 1)
-        self.assertEqual(self.report["approvals"][0]["tool"], "pwsh")
-
-    def test_retry_and_abort(self):
-        self.assertEqual(self.report["retries"]["by_code"].get("TRANSPORT"), 1)
-        self.assertEqual(self.report["turn_reasons"].get("aborted"), 1)
-
-    def test_job_failed(self):
-        self.assertEqual(self.report["jobs"]["status"].get("failed"), 1)
-
-    def test_user_repeat_detected(self):
-        repeats = self.report["user_repeats"]
-        self.assertEqual(len(repeats), 1)
-        self.assertEqual(repeats[0]["first_line"], 4)
-        self.assertEqual(repeats[0]["second_line"], 36)
-
-    def test_constraints_user_first(self):
+    def test_constraints_put_user_first(self):
         constraints = self.report["constraints"]
         self.assertTrue(constraints)
         self.assertEqual(constraints[0]["source"], "user")
         self.assertIn("禁止修改 data/", constraints[0]["text"])
+        self.assertEqual(constraints[-1]["source"], "system")
+        self.assertTrue(all(item["text"] for item in constraints))
 
-    def test_user_turn_inferred(self):
-        turns = [u["turn"] for u in self.report["users"]]
-        self.assertEqual(turns, [1, 2])
+    def test_compaction_retry_job_approval(self):
+        self.assertEqual(self.report["compactions"][0]["summary_chars"], 98)
+        self.assertEqual(self.report["retries"][0]["code"], "TRANSPORT")
+        self.assertEqual(self.report["jobs"][0]["status"], "failed")
+        approval = self.report["approvals"][0]
+        self.assertEqual(approval["outcome"], "rejected")
+        self.assertEqual(approval["tool"], "pwsh")
 
-    def test_suspects_have_anchors(self):
-        hard = [s for s in self.report["suspects"] if s["level"] == "hard"]
-        self.assertTrue(hard)
-        anchored = [s for s in hard if s.get("line")]
-        self.assertTrue(anchored)
+    def test_integrity_and_adequacy(self):
+        integrity = self.report["integrity"]
+        self.assertEqual(integrity["duplicate_results"], 0)
+        self.assertEqual(integrity["bad_arguments"], 0)
+        self.assertEqual(integrity["calls_without_result"], 0)
+        self.assertEqual(self.report["adequacy"]["verdict"], "ok")
 
-    def test_render_md_sections_sequential(self):
-        md = scan.render_md(dict(self.report, meta={"source": "x", "decoder": "raw", "encoding": "utf-8"},
-                                 mode="jsonl", generated_at="now"))
-        numbers = [int(line.split(".")[0][3:]) for line in md.splitlines() if line.startswith("## ")]
+    def test_signals_and_findings(self):
+        signals = self.report["signals"]
+        self.assertTrue(any(item["label"] == "失败率偏高" for item in signals))
+        ids = [item["id"] for item in self.evaluation["findings"]]
+        self.assertIn("R01", ids)
+        self.assertIn("R02", ids)
+        self.assertEqual(self.evaluation["rule_errors"], [])
+        severities = [item["severity"] for item in self.evaluation["findings"]]
+        order = {"high": 0, "medium": 1, "low": 2}
+        self.assertEqual(severities, sorted(severities, key=lambda s: order[s]))
+
+    def test_every_finding_is_actionable(self):
+        for finding in self.evaluation["findings"]:
+            with self.subTest(rule=finding["id"]):
+                self.assertTrue(finding["title"])
+                self.assertTrue(finding["detail"])
+                self.assertTrue(finding["verify"])
+                self.assertIn(finding["confidence"], ("E1", "E2", "E3"))
+                self.assertIn(finding["patch"]["kind"], ("prompt", "workflow", "config"))
+                self.assertIsInstance(finding["evidence"], list)
+
+
+class RuleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report, cls.evaluation, _meta = scan(SAMPLE)
+
+    def test_rules_survive_empty_report(self):
+        result = rules.evaluate({})
+        self.assertEqual(result["rule_errors"], [])
+        self.assertEqual(result["findings"], [])
+
+    def test_rules_survive_partial_report(self):
+        result = rules.evaluate({"counts": {"tool_calls": 10, "tool_errors": 3, "events": 100}})
+        self.assertEqual(result["rule_errors"], [])
+
+    def test_every_rule_returns_none_or_dict(self):
+        for rule in rules.RULES:
+            with self.subTest(rule=rule.__name__):
+                out = rule(rules._normalise(dict(self.report)), dict(rules.DEFAULTS))
+                self.assertTrue(out is None or isinstance(out, dict))
+
+    def test_thresholds_are_overridable(self):
+        relaxed = rules.evaluate(dict(self.report), {"error_rate_high": 0.9})
+        r01 = [item for item in relaxed["findings"] if item["id"] == "R01"][0]
+        self.assertEqual(r01["severity"], "medium")
+        strict = rules.evaluate(dict(self.report), {"error_rate_medium": 0.01})
+        self.assertTrue(any(item["id"] == "R01" for item in strict["findings"]))
+
+    def test_insufficient_sample_is_reported(self):
+        rep = dict(self.report)
+        rep["adequacy"] = {"verdict": "insufficient", "reasons": ["事件只有 5 条"]}
+        rep["counts"] = dict(rep["counts"])
+        rep["counts"]["events"] = 5
+        result = rules.evaluate(rep)
+        self.assertTrue(any(item["id"] == "R18" for item in result["findings"]))
+        self.assertFalse(result["summary"]["adequate"])
+
+    def test_generic_format_skips_dsh_rules(self):
+        rep = dict(self.report)
+        rep["format"] = "generic"
+        result = rules.evaluate(rep)
+        self.assertFalse(any(item["id"] == "R01" for item in result["findings"]))
+
+
+class RenderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report, cls.evaluation, cls.meta = scan(SAMPLE)
+        cls.markdown = render.render_markdown(cls.report, cls.evaluation, cls.meta)
+
+    def test_sections_are_sequential(self):
+        numbers = []
+        for line in self.markdown.splitlines():
+            if line.startswith("## "):
+                head = line[3:].split(".", 1)[0]
+                if head.isdigit():
+                    numbers.append(int(head))
         self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
 
+    def test_contains_verdict_and_boundary(self):
+        self.assertIn("结论摘要", self.markdown)
+        self.assertIn("诊断边界", self.markdown)
+        self.assertIn("证据等级", self.markdown)
 
-class GenericLogTest(unittest.TestCase):
-    def test_structured_failure_detected(self):
-        lines = [
-            {"type": "user_message", "role": "user", "content": "please fix"},
-            {"type": "tool_call", "tool": "read_file", "arguments": {"path": "a.txt"}},
-            {"type": "tool_result", "tool": "read_file", "status": "error",
-             "error": "ENOENT: no such file"},
-            {"type": "tool_call", "tool": "read_file", "arguments": {"path": "a.txt"}},
-            {"type": "tool_result", "tool": "read_file", "status": "error",
-             "error": "ENOENT: no such file"},
-            {"type": "tool_call", "tool": "read_file", "arguments": {"path": "a.txt"}},
-            {"type": "tool_result", "tool": "read_file", "status": "error",
-             "error": "ENOENT: no such file"},
-        ]
-        report = analyse_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines))
+    def test_table_separator_matches_header(self):
+        body = render.table(["项", "值"], [["a", "1"]])
+        lines = body.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines[0].split("|")), len(lines[1].split("|")))
+        self.assertTrue(all(set(cell.strip()) <= {"-", ":"} for cell in lines[1].split("|")[1:-1]))
+
+    def test_json_envelope(self):
+        text = render.render_json(self.report, self.evaluation, self.meta)
+        data = json.loads(text)
+        self.assertEqual(data["schema"], "report/v3")
+        self.assertIn("report", data)
+        self.assertIn("evaluation", data)
+        self.assertEqual(data["meta"]["elapsed_s"] >= 0, True)
+
+    def test_no_rule_errors_line_when_clean(self):
+        self.assertNotIn("规则内部错误", self.markdown)
+
+
+class CliTests(unittest.TestCase):
+    def test_markdown_run(self):
+        done = run_cli(SAMPLE)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[:400])
+        text = done.stdout.decode("utf-8")
+        self.assertIn("结论摘要", text)
+        self.assertIn("## 1.", text)
+
+    def test_json_run(self):
+        done = run_cli(SAMPLE, "--format", "json")
+        self.assertEqual(done.returncode, 0)
+        data = json.loads(done.stdout.decode("utf-8"))
+        self.assertEqual(data["report"]["counts"]["events"], 40)
+
+    def test_check_clean_file(self):
+        done = run_cli(SAMPLE, "--check")
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("无阻断性问题", done.stdout.decode("utf-8"))
+
+    def test_check_detects_bad_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "broken.jsonl"
+            path.write_text('{"type":"session","version":4,"id":"s"}\n{broken\n', encoding="utf-8")
+            done = run_cli(path, "--check")
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("坏行", done.stdout.decode("utf-8"))
+
+    def test_stdin(self):
+        payload = SAMPLE.read_bytes()
+        done = run_cli("-", "--format", "json", stdin=payload)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[:400])
+        self.assertEqual(json.loads(done.stdout.decode("utf-8"))["report"]["counts"]["events"], 40)
+
+    def test_version(self):
+        done = run_cli("--version")
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("0.3.0", done.stdout.decode("utf-8") + done.stderr.decode("utf-8"))
+
+    def test_missing_path(self):
+        done = run_cli(ROOT / "definitely-missing.jsonl")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("出错", done.stderr.decode("utf-8", "replace"))
+
+    def test_out_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.md"
+            done = run_cli(SAMPLE, "--out", out)
+            self.assertEqual(done.returncode, 0)
+            self.assertIn("结论摘要", out.read_text(encoding="utf-8"))
+
+    def test_list_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy(SAMPLE, Path(tmp) / "one.jsonl")
+            shutil.copy(SAMPLE, Path(tmp) / "two.jsonl")
+            done = run_cli(tmp, "--list")
+            self.assertEqual(done.returncode, 0)
+            text = done.stdout.decode("utf-8")
+            self.assertIn("病灶分", text)
+            self.assertIn("共 2 个文件", text)
+
+    def test_redaction_is_on_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "secret.jsonl"
+            path.write_text(json.dumps({
+                "type": "session", "version": 4, "id": "s",
+                "createdAt": 1795500000000, "data": {},
+            }) + "\n" + json.dumps({
+                "type": "user/message", "seq": 2, "time": 1795500000001,
+                "data": {"content": [{"type": "text",
+                                      "text": "key sk-abcdefghijklmnop mail a.b@corp.com"}]},
+            }) + "\n", encoding="utf-8")
+            done = run_cli(path)
+            text = done.stdout.decode("utf-8")
+            self.assertNotIn("sk-abcdefghijklmnop", text)
+            self.assertNotIn("a.b@corp.com", text)
+
+
+class GenericTests(unittest.TestCase):
+    def _write(self, folder, rows):
+        path = Path(folder) / "generic.jsonl"
+        path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+                        encoding="utf-8")
+        return path
+
+    def test_structured_status_counts_as_failure(self):
+        rows = [{"role": "user", "content": "go"},
+                {"role": "tool", "name": "run", "status": "error", "content": "boom"},
+                {"role": "tool", "name": "run", "status": "error", "content": "boom"},
+                {"role": "tool", "name": "run", "status": "error", "content": "boom"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _evaluation, _meta = scan(self._write(tmp, rows))
         self.assertEqual(report["format"], "generic")
         self.assertEqual(report["counts"]["tool_errors"], 3)
-        self.assertEqual(report["loops"][0]["tool"], "read_file")
 
-    def test_benign_error_word_not_failure(self):
-        lines = [
-            {"type": "tool_result", "role": "tool", "tool": "read_file",
-             "content": "def handle_error(exc):\n    print('error handling')\n"},
-        ]
-        report = analyse_text("\n".join(json.dumps(x) for x in lines))
+    def test_error_words_in_code_body_are_not_failures(self):
+        """返回体里出现 handle_error 之类的字样，不能算失败。"""
+        rows = [{"role": "tool", "name": "read", "isError": False,
+                 "content": "def handle_error(exc):\n    return None\n"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _evaluation, _meta = scan(self._write(tmp, rows))
         self.assertEqual(report["counts"]["tool_errors"], 0)
 
-    def test_error_prefix_is_soft_only(self):
-        lines = [
-            {"type": "tool_result", "role": "tool", "tool": "read_file",
-             "content": "Error: file not found: a.txt"},
-        ]
-        report = analyse_text("\n".join(json.dumps(x) for x in lines))
+    def test_error_text_only_goes_to_soft_mentions(self):
+        rows = [{"role": "tool", "name": "bash", "content": "Error: file not found"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _evaluation, _meta = scan(self._write(tmp, rows))
         self.assertEqual(report["counts"]["tool_errors"], 0)
-        self.assertEqual(len(report["soft_mentions"]), 1)
+        self.assertTrue(any("file not found" in item.get("text", "")
+                            for item in report.get("soft_mentions", [])))
 
-    def test_text_mode(self):
-        report = analyse_text("line one\nline two\nline three")
-        self.assertEqual(report["format"], "generic")
-        self.assertEqual(report["counts"]["events"], 3)
-
-
-class AdequacyTest(unittest.TestCase):
-    def test_insufficient_sample(self):
-        lines = [{"type": "tool_call", "tool": "read_file", "arguments": {"path": "a"}}]
-        report = analyse_text(json.dumps(lines[0]))
+    def test_small_generic_file_is_insufficient(self):
+        rows = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hi"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, evaluation, _meta = scan(self._write(tmp, rows))
         self.assertEqual(report["adequacy"]["verdict"], "insufficient")
 
-    def test_example_is_ok(self):
-        report, _ = analyse_file(EXAMPLE)
-        self.assertEqual(report["adequacy"]["verdict"], "ok")
 
+class RedactTests(unittest.TestCase):
+    CASES = [
+        ("sk-" + "a" * 20, "sk-" + "a" * 20),
+        ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+        ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc", "eyJhbGciOiJIUzI1NiJ9"),
+        ("ghp_" + "a" * 36, "ghp_" + "a" * 36),
+        ("a.b@corp.com", "a.b@corp.com"),
+        ("13812345678", "13812345678"),
+        ("Authorization: Bearer abc", "Bearer abc"),
+        ("https://hooks.slack.com/services/T000/B000/XXXX", "hooks.slack.com"),
+    ]
 
-class RedactionTest(unittest.TestCase):
     def test_secrets_are_masked(self):
-        raw = (
-            "key sk-abcdef1234567890 and Bearer abcdefghijklmnop1234, "
-            "api_key=supersecretvalue, mail dev@example.com, phone 13800138000, "
-            "host 192.168.1.20, path C:\\Users\\alice\\secrets.txt"
-        )
-        out = scan.redact_str(raw)
-        for leak in ("sk-abcdef", "abcdefghijklmnop1234", "supersecretvalue",
-                     "dev@example.com", "13800138000", "192.168.1.20", "alice"):
-            self.assertNotIn(leak, out)
-        self.assertIn("[REDACTED]", out)
-        self.assertIn("[EMAIL]", out)
-        self.assertIn("C:\\Users\\[USER]\\secrets.txt", out)
+        for raw, needle in self.CASES:
+            with self.subTest(raw=raw):
+                masked = redact.redact_str(raw)
+                self.assertNotIn(needle, masked)
+                self.assertIn("[", masked)
 
-    def test_plain_text_untouched(self):
-        text = "第 42 行 read_file 返回 ENOENT"
-        self.assertEqual(scan.redact_str(text), text)
+    def test_paths_keep_structure(self):
+        text = redact.redact_str(r"open C:\Users\alice\secrets.txt and /home/bob/.ssh/id_rsa")
+        self.assertIn(r"C:\Users\[USER]\secrets.txt", text)
+        self.assertIn("/home/[USER]/.ssh/id_rsa", text)
 
-    def test_report_is_redacted(self):
-        report, _ = analyse_file(EXAMPLE)
-        report = dict(report, meta={"source": "x"}, mode="jsonl")
-        rendered = json.dumps(scan.redact(report), ensure_ascii=False)
-        self.assertNotIn("lenovo", rendered)
-
-
-class HelperTest(unittest.TestCase):
-    def test_norm_error_collapses_volatile_parts(self):
-        a = scan.norm_error("Error: ENOENT /tmp/a1b2/x.txt at 0xdeadbeef line 12345")
-        b = scan.norm_error("Error: ENOENT /home/zz/y.txt at 0xfeedface line 98765")
-        self.assertEqual(a, b)
-
-    def test_fingerprint_stable_across_whitespace(self):
-        a = scan.fingerprint("read", '{"path":  "a.txt"}')
-        b = scan.fingerprint("read", '{"path":"a.txt"}')
-        self.assertEqual(a, b)
-
-    def test_json_array_input(self):
-        events, mode = scan.load_events(json.dumps([{"type": "a"}, {"type": "b"}]))
-        self.assertEqual(mode, "json-array")
-        self.assertEqual(len(events), 2)
-
-    def test_jsonl_skips_broken_lines(self):
-        events, mode = scan.load_events('{"type":"a"}\n\nnot json\n{"type":"b"}')
-        self.assertEqual(len(events), 2)
+    def test_redact_walks_structures(self):
+        data = {"messages": [{"text": "mail a.b@corp.com"}], "count": 1}
+        cleaned = redact.redact(data)
+        self.assertNotIn("a.b@corp.com", json.dumps(cleaned))
+        self.assertEqual(cleaned["count"], 1)
 
     def test_clip(self):
-        self.assertEqual(len(scan.clip("x" * 300, 50)), 50)
+        clipped = redact.clip("x" * 500, 10)
+        self.assertEqual(len(clipped), 11)
+        self.assertTrue(clipped.endswith("…"))
+        self.assertEqual(redact.clip("short", 10), "short")
+
+
+class FixtureTests(unittest.TestCase):
+    def test_sample_is_valid_jsonl(self):
+        lines = SAMPLE.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 40)
+        for index, line in enumerate(lines, 1):
+            with self.subTest(line=index):
+                self.assertIsInstance(json.loads(line), dict)
+
+    def test_sample_has_no_real_secrets(self):
+        text = SAMPLE.read_text(encoding="utf-8")
+        for needle in ("C:\\Users\\lenovo", "sk-", "AKIA", "@gmail.com"):
+            self.assertNotIn(needle, text)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

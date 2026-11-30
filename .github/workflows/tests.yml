@@ -1,0 +1,49 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: py${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.9", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Show environment
+        run: |
+          python --version
+          node --version || echo "no node (zstd tests will skip)"
+
+      - name: Unit tests
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Smoke test on bundled sample (generic syntax, no zstd needed)
+        run: python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
+
+      - name: Smoke test markdown + json output
+        run: |
+          python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --format md --out sample.md
+          python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --format json --out sample.json
+          python -c "import json,sys; d=json.load(open('sample.json',encoding='utf-8')); assert d['schema']=='report/v3'; print('ok', d['report']['counts'])"
+
+      - name: Build wheel
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+          python -m pip install dist/*.whl
+          dsh-log-scan --version

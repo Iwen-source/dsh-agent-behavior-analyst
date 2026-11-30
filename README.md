@@ -12,7 +12,7 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 
 - 这个 Agent 为什么在第 7 步开始反复读同一个文件？
 - 三次工具失败之后它为什么不换策略，还在用同一个参数重试？
-- 上下文压到 30 万 token 时，它是不是把开头写的"铁律"忘了？
+- 上下文涨到 70 万 token、窗口只剩 30% 时，它是不是把开头写的"铁律"忘了？
 - 我给了它"禁止修改 data/"的约束，它为什么还是写了？
 - 子代理到底有没有干活，还是父代理把同样的活重做了一遍？
 - 这一次会话里，钱（token）主要花在哪，缓存命中率正常吗？
@@ -21,120 +21,160 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 
 ## 核心特性
 
-- **DSH v4 原生解析**：直接读 `session.v4.jsonl.zstd`（多帧 zstd 自动解码），按 `callId` 把 `tool/call` 与 `tool/result` 关联起来，用 `isError` 判定失败，而不是靠关键词猜。
-- **硬信号 / 软信号分离**：结构化字段（`isError`、`status`、`turn/end.reason`）算硬证据；文本里出现 "error" 字样只算软信号，单独列出，不污染失败率。旧做法会把"读到的源码里含 error 一词"误判成工具失败。
+- **DSH v4 原生解析**：直接读 `session.v4.jsonl.zstd`（多帧 zstd 自动解码），按 `callId` 把 `tool/call` 与 `tool/result` 关联，用 `isError` 判定失败，而不是靠关键词猜。
+- **token 口径正确**：`prompt = inputTokens + cacheReadTokens + cacheWriteTokens`，`total = totalTokens`，缓存命中率 = `cacheRead / prompt`。把 `inputTokens` 当上下文规模是这类工具最常见的错（在真实会话上会低估 5 倍）。
+- **规则引擎**：18 条可解释规则（R01–R18）把统计翻译成"结论 + 证据行 + 补丁"，每条都带严重度、置信等级（E1/E2/E3）与验证方式；数据不足时规则显式跳过，不硬造结论。
+- **结论先行**：报告第一节就是"最该修的三件事"，后面才是数据表；可疑信号按维度归到"漂移 / 工具 / 上下文 / 提示词 / 协作"。
+- **硬信号 / 软信号分离**：结构化字段（`isError`、`status`、`turn/end.reason`）算硬证据；文本里出现 "error" 字样只算软信号，单独列出，不污染失败率。
 - **PTC 扇出分析**：区分根调用与 `tool/ptc-dispatch` 子调用，统计每次 `run_code` 实际调度了几个子工具——扇出为 1 说明用 PTC 反而不划算。
-- **成本与上下文**：token 分类统计、缓存命中率、prompt 峰值、上下文窗口占用与余量、压缩（compaction）耗时与摘要长度。
-- **失败链路**：LLM 重试码分布、流式响应异常、轮次终止原因（completed / aborted）、后台任务失败。
-- **约束核对**：从系统提示与用户指令里抽出"禁止 / 必须 / 只能 / 一律 / 铁律"类句子并给出锚点，方便逐条核对后文是否违反。
-- **锚点齐全**：每条可疑信号都带行号与事件序号，报告里的每个判断都能回到原文。
-- **自动脱敏**：`sk-*`、Bearer、JWT、`api_key/token/secret`、AWS/GitHub/Slack/Google 密钥、邮箱、手机号、内网 IP、`C:\Users\<用户名>` 一律打码后再输出。
+- **成本、轮次与压缩**：token 分类、缓存命中、prompt 峰值与窗口余量、轮次终止原因（completed / aborted）、每轮最大跳变、compaction 耗时与摘要长度。
+- **失败链路**：LLM 重试码、流式响应异常、审批通过/拒绝、后台任务失败。
+- **完整性自检**：`--check` 报告坏行、seq 回退、call/result 不配对、参数非法（它们决定报告可信度）。
+- **锚点齐全 + 自动脱敏**：每条信号带行号与事件序号；`sk-*`、Bearer、JWT、AKIA、GitHub/Slack/Google 密钥、PEM 私钥、邮箱、手机号、内网 IP、`C:\Users\<用户名>` 一律打码后再输出。
 
 ## 快速开始
 
 ```bash
-git clone <this-repo> dsh-agent-behavior-analyst
-python dsh-agent-behavior-analyst/scripts/dsh_log_scan.py --help
+# 方式一：作为命令行工具（推荐）
+pip install -e ".[zstd]"      # zstd 可选，装了最省事
+dsh-log-scan --version
+
+# 方式二：不安装，直接跑
+python scripts/dsh_log_scan.py --help
 ```
 
-读取 zstd 日志需要下面任一种能力（脚本自动按顺序尝试，都没有才报错）：
-
-1. `pip install zstandard`（推荐，跨平台最稳）
-2. Node.js 18+（调用 `node:zlib` 解码多帧 zstd）
-3. `zstd` 命令行或 7-Zip
+读取 zstd 日志按顺序尝试，任一可用即可：`zstandard` 包 → Node.js 18+（`node:zlib`）→ `zstd` / 7-Zip 命令行。
 
 ### 命令行
 
 ```bash
-# 1) 先体检：哪个会话最值得复盘（按"病灶分"排序）
-python scripts/dsh_log_scan.py ~/.dsh/sessions --list
+# 1) 先体检：哪个会话最值得复盘（"病灶分" = 失败 + 重试×2 + 中止×3）
+dsh-log-scan ~/.dsh/sessions --list
 
-# 2) 直接扫一个会话（.jsonl.zstd / .jsonl / .json / .jsonl.gz 都行）
-python scripts/dsh_log_scan.py ~/.dsh/sessions/<workspace>/<sessionId>/session.v4.jsonl.zstd
+# 2) 扫一个会话（.jsonl.zstd / .jsonl / .json / .jsonl.gz / stdin 都行）
+dsh-log-scan ~/.dsh/sessions/<workspace>/<sessionId>/session.v4.jsonl.zstd
 
-# 3) 输出 JSON，交给别的脚本或自己的分析流水线
-python scripts/dsh_log_scan.py session.jsonl --format json --top 20 --out report.json
+# 3) 先看日志完整性，再决定信不信报告
+dsh-log-scan session.v4.jsonl.zstd --check
 
-# 4) 从管道读
-type conversation.txt | python scripts/dsh_log_scan.py -
+# 4) 输出 JSON 给流水线；调阈值做团队基线
+dsh-log-scan session.jsonl --format json --out report.json
+dsh-log-scan session.jsonl --config examples/thresholds.json
+
+# 5) 从管道读
+type conversation.txt | dsh-log-scan -
 ```
 
-Windows PowerShell 里用 `python scripts\dsh_log_scan.py`，路径加引号即可。
+Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`，路径加引号即可。
 
 ### 作为技能使用
 
-把整个目录放进你的技能目录（任何读取 `SKILL.md` 的 Agent 都能用）：
+把整个目录放进技能目录（任何读取 `SKILL.md` 的 Agent 都能用）：
 
 - DeepSeek Harness：`<DSH 数据目录>/skills/dsh-agent-behavior-analyst`
 - 其他兼容 Agent Skills 的客户端：放进它约定的 skills 目录
 
-之后对话里说"帮我分析这段 DSH 日志""这个代理为什么总是失败"，技能会被触发，先跑扫描脚本，再按五维诊断产出报告。
+之后说"帮我分析这段 DSH 日志""这个代理为什么总是失败"，技能会被触发：先跑扫描，再按五维诊断产出四块报告。
 
 ## 输出长什么样
 
-扫描报告是一份可以直接贴进复盘文档的 markdown（节选，来自 `examples/sample_session.v4.jsonl`）：
+报告是结论先行的 markdown，第一节直接给三件事（节选）：
 
 ```text
-## 1. 规模
-| 事件 | 轮次 | 步骤 | LLM 调用 | 工具调用 | 工具失败率 | PTC 子调用 | 用户消息 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 40 | 2 | 4 | 4 | 5 | 80.0% | 0 | 2 |
+## 1. 结论摘要（先看这三件事）
+1. [high] R01 工具失败率 80.0%，集中在 glob、pwsh —— 先修工具调用本身，再谈提示词。
+   证据：L14 glob / L29 pwsh
 
-## 12. 重复调用（疑似死循环）
-| 工具 | 指纹 | 次数 | 失败 | 首次行 | 末次行 | 参数 |
-| --- | --- | --- | --- | --- | --- | --- |
-| glob | 610c09fed0 | 3 | 3 | 14 | 18 | {"pattern":"data/*.csv"} |
+## 4. 快速体检
+| 事件 | 轮次 | 工具 | 失败 | 缓存命中 | prompt 峰值 | 占窗 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 40 | 2 | 5 | 4 | 73.0% | 34800 | 27.2% |
 
-## 16. 待复核信号（按维度）
-| 级别 | 维度 | 信号 | 行 | 说明 |
-| --- | --- | --- | --- | --- |
-| hard | 漂移 | 同参重复且失败 | 14 | glob 同参 3 次、其中失败 3 次 |
-| hard | 提示词 | 审批未通过 | 22 | pwsh 审批结果 rejected |
-| soft | 上下文 | 用户重复指令 | 36 | 与第 4 行相似度 0.87 |
+## 17. 逐条诊断（按严重度）
+### R02 · high · 同参重复调用且全部失败
+- 现象：glob 以相同参数重复 3 次，其中失败 3 次
+- 证据：L14 "{\"pattern\":\"data/*.csv\"}"
+- 建议：把"失败两次即换策略"写进提示词，或改用一次列目录 + 批量读取
+- 验证：改完重跑同一任务，重复组应归零
+- 置信：E2（硬信号缺失，但有行号佐证）
 ```
 
 技能在此基础上产出四块报告：`【行为诊断总览】`、`【逐条诊断与策略】`、`【立即行动清单】`、`【诊断边界与数据缺口】`。
+
+## 规则清单
+
+| ID | 触发条件（默认阈值） | 维度 |
+| --- | --- | --- |
+| R01 | 工具失败率 ≥ 8%（≥15% 升 high） | 工具 |
+| R02 | 同参调用重复 ≥ 2 次且全部失败 | 漂移 |
+| R03 | 同一文件被重复读取 ≥ 3 次 | 工具 |
+| R04 | 中止轮占比 ≥ 20% | 漂移 |
+| R05 | 审批被拒 ≥ 1 次 | 提示词 |
+| R06 | prompt 峰值占窗 ≥ 60%（≥85% 升 high） | 上下文 |
+| R07 | 压缩 ≥ 3 次，或摘要 < 200 字 | 上下文 |
+| R08 | 缓存命中率 < 50% | 上下文 |
+| R09 | LLM 重试 ≥ 3 次 | 漂移 |
+| R10 | 后台任务失败 ≥ 1 次 | 协作 |
+| R11 | 同一用户指令被重复交代 ≥ 2 次 | 提示词 |
+| R12 | 约束句 ≥ 12 条（含"系统提示过长"） | 提示词 |
+| R13 | 单调用步骤占比 ≥ 50% | 工具 |
+| R14 | 委派调用但无子代理记录 | 协作 |
+| R15 | 工具返回 p95 ≥ 20 KB | 工具 |
+| R16 | 相邻步骤重复且无变化（空转） | 漂移 |
+| R17 | 日志完整性异常（坏行/缺配对/seq 回退） | 数据 |
+| R18 | 样本不足（< 20 事件或 < 3 次工具调用） | 数据 |
+
+阈值都可以用 `--config` 覆盖（示例见 [`examples/thresholds.json`](examples/thresholds.json)）。
 
 ## 五个诊断维度
 
 | 维度 | 关注点 | 主要锚点 |
 | --- | --- | --- |
-| 一、目标漂移与循环死锁 | 偏离初始目标；无效重试；同参死循环 | `重复调用` / `用户消息` / `轮次概览` |
+| 一、目标漂移与循环死锁 | 偏离初始目标；无效重试；同参死循环 | `无效重试` / `用户消息` / `轮次概览` |
 | 二、工具调用效率与序列 | 本可并行却串行；冗余读取；参数错误 | `工具调用` / `连续单调用步骤` / `PTC 扇出` |
 | 三、上下文健康度与记忆衰退 | 上下文将满仍塞无关信息；遗忘早期约束 | `上下文与成本` / `约束候选` / `用户重复指令` |
 | 四、提示词与约束失效 | 忽略禁止项；约束太弱或被覆盖 | `约束候选` / `审批摩擦` / `错误聚类` |
 | 五、子代理协作与委派效率 | 委派指令不清；父代理空等或重做 | `子代理` / `后台任务` / `时间线长间隔` |
 
-详细阈值、常见误判和"证据不足怎么写"在 [`references/diagnosis-playbook.md`](references/diagnosis-playbook.md)。
+详细阈值、常见误判和"证据不足怎么写"在 [`references/diagnosis-playbook.md`](references/diagnosis-playbook.md)；事件字段速查在 [`references/dsh-log-format.md`](references/dsh-log-format.md)。
 
 ## 目录结构
 
 ```text
 dsh-agent-behavior-analyst/
 ├── SKILL.md                       # 技能入口：硬规则、四步流程、输出规范
-├── README.md
-├── CHANGELOG.md
-├── LICENSE
-├── .gitignore
+├── README.md / CHANGELOG.md / LICENSE / .gitignore
+├── pyproject.toml                 # pip 安装、dsh-log-scan 入口
+├── .github/workflows/tests.yml    # 三平台 × Python 3.9/3.12
 ├── examples/
-│   └── sample_session.v4.jsonl    # 合成样例（含死循环/审批拒绝/压缩/重试/中止轮）
+│   ├── sample_session.v4.jsonl    # 合成样例（死循环/审批拒绝/压缩/重试/中止轮）
+│   └── thresholds.json            # 阈值的可复制模板
 ├── references/
 │   ├── diagnosis-playbook.md      # 五维信号、阈值、误判排除
 │   ├── dsh-log-format.md          # DSH v4 事件与字段速查
 │   └── output-template.md         # 报告骨架、Prompt 补丁库、配置建议库
 ├── scripts/
-│   └── dsh_log_scan.py            # 扫描器（纯标准库）
+│   ├── dsh_log_scan.py            # 兼容入口（等价于 python -m scanlib）
+│   └── scanlib/
+│       ├── reader.py              # 多帧 zstd / gz / stdin / 编码回退
+│       ├── model.py               # 事件模型、指纹、错误归一、脱敏引用
+│       ├── dsh.py                 # DSH v4 流式分析器
+│       ├── generic.py             # 通用 JSONL/纯文本回退
+│       ├── rules.py               # R01–R18 规则引擎
+│       ├── render.py              # 结论先行的 markdown / JSON 渲染
+│       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 29 条回归测试
+    └── test_scan.py               # 52 条回归测试
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v     # 52 tests, 纯标准库
+python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 ```
 
-测试只依赖标准库，覆盖：DSH v4 解析与 callId 关联、关键词误判回归（返回体含 "error" 不算失败）、硬/软信号分级、样本充分性判定、错误聚类归一化、脱敏、动态章节编号。
+测试覆盖：多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、半截报告不崩、CJK 表格对齐、章节号连续、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离。
 
 ## 设计原则
 
@@ -146,10 +186,12 @@ python -m unittest discover -s tests -v
 
 ## 已知局限
 
+- 规则阈值是通用起点，不是绝对标准；不同任务类型（探索型 vs 交付型）应各自校准，`--config` 就是为此准备的。
+- "单调用步骤占比"在探索型会话里天然偏高，报告只给 medium 并提示人工判断。
 - 纯文本对话记录只能做时间线重建，统计置信度低，报告会明确标注。
-- 日志被截断时，`tool/result` 可能找不到对应的 `tool/call`，脚本会归为 `unknown` 工具而不是猜一个。
-- PTC 子调用与根调用是两套计数，报告里分表呈现，不做加总。
-- 多帧 zstd 依赖外部解码能力；没有 `zstandard` 也没有 Node/zstd CLI 时会给出安装指引而不是静默失败。
+- 日志被截断时 `tool/result` 可能找不到对应的 `tool/call`，归为未配对而不是猜一个。
+- PTC 子调用与根调用是两套计数，分表呈现，不做加总。
+- 多帧 zstd 依赖外部解码能力；没有 `zstandard` 也没有 Node/zstd CLI 时给出安装指引而不是静默失败。
 
 ## 隐私提醒
 

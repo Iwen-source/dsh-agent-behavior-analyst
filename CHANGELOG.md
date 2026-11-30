@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.3.0 — 2026-11-30
+
+把 1800 行单文件拆成包，并加上规则引擎与完整性自检：报告从"一堆表"变成"结论 + 证据 + 补丁"。
+
+### Added
+- `scripts/scanlib/` 包：`reader`（多帧 zstd / gz / stdin / 编码回退）、`model`（事件模型、指纹、错误归一）、`dsh`（DSH v4 流式分析器）、`generic`（通用回退）、`rules`（R01–R18）、`render`（markdown/JSON）、`cli`。
+- **规则引擎 R01–R18**：每条 finding 带 `severity / dimension / title / detail / evidence(行号+原文) / patch / verify / confidence`；无法评估时显式跳过并记入 `rule_errors`。
+- **结论先行报告**：第 1 节"最该修的三件事"，第 20 节"建议的下一步"按维度生成。
+- `--check`：坏行、seq 回退、缺事件、call/result 未配对、参数非法、样本判定六项完整性自检，异常时退出码 2。
+- `--config`：阈值 JSON 覆盖，样例 `examples/thresholds.json`。
+- `--version`；`pyproject.toml`（`dsh-log-scan` 入口、可选 `zstd` 依赖）；`.github/workflows/tests.yml`（三平台 × Python 3.9/3.12 + 构建 wheel）。
+- 流式分析：只驻留事件级对象，不拼整份文本；`MAX_INFLATE_BYTES` 兜底。
+
+### Changed
+- `scripts/dsh_log_scan.py` 变为 thin shim，实现全部进 `scanlib`。
+- 报告章节重排为 20 节，新增"信号总表""逐条诊断与策略""建议的下一步"。
+- `--list` 用会话目录名（`session-xxxxxxxx`）而不是统一的 `session.v4.jsonl.zstd` 区分行。
+- 用户消息表新增 `—` 占位与 200 字摘录，避免超长粘贴撑爆表格。
+- 单行 `{"events":[...]}` 包装体先拆一层再当事件流。
+
+### Fixed
+- **上下文规模低估约 5 倍**：prompt 应为 `inputTokens + cacheReadTokens + cacheWriteTokens`，此前只取 `inputTokens`。真实会话实测峰值 726560（69.3% 窗口），旧值 149181。
+- `rules.evaluate` 遇不完整报告直接 `KeyError`：新增 rep 归一化 + 逐规则容错。
+- `r06` 的 `%` 格式化把裸 `85%` 当占位符，真实会话扫描崩溃。
+- `generic` 模式因缺 `tool/function/command` 键把工具事件当普通事件，`tool_errors` 恒为 0。
+- 脱敏：JWT 短签名漏打码且正则括号不平衡会抛 `re.error`；补 Slack/Teams webhook、PEM 私钥；`sk-` 门槛降到 12 位。
+- CJK 表格分隔行宽度错乱；`_next_steps` 编号出现 `1,1,1,4,5`。
+
 ## v0.2.0 — 2026-11-30
 
 首个面向开源的版本：扫描器重写为 DSH v4 原生解析，补齐文档、样例与测试。

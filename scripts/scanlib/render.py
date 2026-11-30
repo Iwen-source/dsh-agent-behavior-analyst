@@ -1,0 +1,402 @@
+"""Markdown / JSON rendering.  Conclusion first, evidence second, appendix last."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from .redact import clip
+
+WIDE = re.compile(r"[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f"
+                  r"\uff00-\uff60\uffe0-\uffe6\U00020000-\U0003fffd]")
+
+
+def _width(text):
+    return sum(2 if WIDE.match(char) else 1 for char in str(text))
+
+
+def _pad(text, width, right=False):
+    text = str(text)
+    fill = " " * max(0, width - _width(text))
+    return fill + text if right else text + fill
+
+
+def table(headers, rows, aligns=None):
+    if not rows:
+        return "（无数据）"
+    aligns = aligns or ["l"] * len(headers)
+    widths = [max(4, _width(header)) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            if index < len(widths):
+                widths[index] = max(widths[index], _width(cell))
+    out = ["| " + " | ".join(_pad(header, widths[index]) for index, header in enumerate(headers)) + " |"]
+    separators = []
+    for index in range(len(headers)):
+        width = widths[index]
+        separators.append("-" * (width - 1) + ":" if aligns[index] == "r" else "-" * width)
+    out.append("| " + " | ".join(separators) + " |")
+    for row in rows:
+        cells = list(row) + [""] * (len(headers) - len(row))
+        out.append("| " + " | ".join(
+            _pad(cell, widths[index], right=aligns[index] == "r")
+            for index, cell in enumerate(cells[:len(headers)])) + " |")
+    return "\n".join(out)
+
+
+def human_bytes(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return "%.1f %s" % (size, unit) if unit != "B" else "%d B" % size
+        size /= 1024.0
+    return "%.1f GB" % size
+
+
+def _section(title, body):
+    return title, body.strip("\n")
+
+
+# --------------------------------------------------------------------- parts
+def _header(rep, meta):
+    session = rep.get("session") or {}
+    model = rep.get("model") or {}
+    lines = [
+        "# Agent 行为诊断报告",
+        "",
+        "| 项 | 值 |",
+        "|---|---|",
+        "| 日志 | `%s` |" % meta["path"],
+        "| 大小 / 事件 | %s / %d |" % (human_bytes(meta["bytes"]), rep["counts"]["events"]),
+        "| 格式识别 | %s（%s） |" % (rep["format"], meta.get("syntax") or "未知"),
+        "| 解码 | %s |" % meta.get("decoder", "-"),
+        "| 会话 | %s |" % (session.get("id") or "-"),
+        "| 模型 / 窗口 | %s / %s |" % (model.get("name") or "-",
+                                     ("%d" % model["context_window"]) if model.get("context_window") else "-"),
+        "| 生成时间 | %s |" % meta.get("generated_at", "-"),
+        "| 耗时 | %.2f s |" % meta.get("elapsed_s", 0.0),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _verdict(rep, evaluation):
+    findings = evaluation["findings"]
+    counts = rep["counts"]
+    severity = {key: 0 for key in ("high", "medium", "low")}
+    for finding in findings:
+        severity[finding["severity"]] = severity.get(finding["severity"], 0) + 1
+    bullets = []
+    bullets.append("- 事件 **%d** 条，工具调用 **%d** 次（失败 %d，%s%%），完整轮次 **%d**。"
+                   % (counts["events"], counts["tool_calls"], counts["tool_errors"],
+                      counts["error_pct"], counts["turns"]))
+    if rep["format"] == "dsh-v4":
+        usage = rep.get("usage") or {}
+        if usage.get("prompt_max"):
+            bullets.append("- 峰值上下文 **%d** token（窗口占比 %s%%），缓存命中 **%s%%**。"
+                           % (usage["prompt_max"], usage.get("peak_pct"), usage.get("hit_pct")))
+    if findings:
+        top = findings[0]
+        bullets.append("- 首条结论：**[%s][%s] %s**" % (top["id"], top["severity"], top["title"]))
+    else:
+        bullets.append("- 规则未命中任何高置信问题；仍需人工抽查“工具结果原文”（见数据缺口）。")
+    bullets.append("- 分级统计：高危 %d / 中危 %d / 低危 %d；未评估检查项 %d 条。"
+                   % (severity["high"], severity["medium"], severity["low"], len(evaluation["skipped"])))
+    return "\n".join(bullets)
+
+
+def _boundary(rep, evaluation):
+    adequacy = rep.get("adequacy") or {}
+    integrity = rep.get("integrity") or {}
+    rows = [
+        ["样本判定", adequacy.get("verdict", "?"), "；".join(adequacy.get("reasons") or []) or "满足门槛"],
+        ["缺失事件", "、".join(integrity.get("missing_expected") or []) or "无",
+         "缺事件时不要把它当成“没有发生”"],
+        ["事件类型数", integrity.get("event_types", 0), "越多说明导出越完整"],
+        ["seq 回退", integrity.get("seq_breaks", 0), ">0 说明日志可能拼接或截断"],
+        ["参数非法 JSON", integrity.get("bad_arguments", 0), "模型发出过无法解析的工具参数"],
+        ["调用无结果", integrity.get("calls_without_result", 0), "中断/重试导致，失败率按有结果的调用算"],
+        ["结果无调用", integrity.get("results_without_call", 0), "跨片段导出时常见"],
+    ]
+    body = table(["检查", "结果", "含义"], rows)
+    if evaluation["skipped"]:
+        body += "\n\n未评估的规则：\n" + "\n".join(
+            "- `%s` %s —— 跳过原因：%s" % (item["id"], item["dimension"], item["skipped"])
+            for item in evaluation["skipped"])
+    if evaluation.get("rule_errors"):
+        body += ("\n\n**规则内部错误（报告可能漏项，请附带这段反馈）**：\n"
+                 + "\n".join("- `%s`：%s" % (item["rule"], item["error"])
+                             for item in evaluation["rule_errors"]))
+    return body
+
+
+def _fleet(rep, top):
+    counts = rep["counts"]
+    rows = [
+        ["工具调用", counts["tool_calls"], "-"],
+        ["失败调用", counts["tool_errors"], "isError=真" if rep["format"] == "dsh-v4" else "显式状态字段"],
+        ["失败率", "%s%%" % counts["error_pct"], "样本 <20 次时仅作参考"],
+        ["轮次", counts["turns"], "turn/start 计数"],
+        ["步骤", counts["steps"], "step/start 计数"],
+        ["LLM 调用", counts["llm_calls"], "assistant/message 计数"],
+        ["PTC 子调用", rep["ptc"]["calls"], "根调用 %d 个" % rep["ptc"]["roots"]],
+        ["结果体积 p95", counts.get("result_bytes_p95", 0), "字符"],
+    ]
+    return table(["指标", "值", "说明"], rows)
+
+
+def _tools(rep, top):
+    rows = [[stat["name"], stat["calls"], stat["errors"], "%s%%" % stat["error_pct"],
+             stat["paired"]] for stat in rep["tools"][:top]]
+    body = table(["工具", "调用", "失败", "失败率", "有结果"], rows, ["l", "r", "r", "r", "r"])
+    if rep["ptc"]["calls"]:
+        body += "\n\nPTC 子调用（不占顶层 tool/call）：\n\n"
+        body += table(["子工具", "次数", "失败"],
+                      [[row["name"], row["calls"], row["errors"]] for row in rep["ptc"]["tools"]],
+                      ["l", "r", "r"])
+    return body
+
+
+def _loops(rep, top):
+    rows = [[loop["name"], loop["count"], loop["errors"],
+             "是" if loop["all_failed"] else "否",
+             "L%s–L%s" % (loop["first_line"], loop["last_line"]), loop["args"]]
+            for loop in rep["loops"][:top]]
+    return table(["工具", "相同参数次数", "其中失败", "全部失败", "行号", "参数摘录"], rows,
+                 ["l", "r", "r", "l", "l", "l"])
+
+
+def _context(rep):
+    usage = rep.get("usage") or {}
+    if not usage.get("samples"):
+        return "（该日志没有 usage 字段）"
+    rows = [
+        ["prompt 最小值", usage.get("prompt_min", 0)],
+        ["prompt 中位数", usage.get("prompt_median", 0)],
+        ["prompt p95", usage.get("prompt_p95", 0)],
+        ["prompt 峰值", usage.get("prompt_max", 0)],
+        ["prompt 末次", usage.get("prompt_last", 0)],
+        ["输出 token 合计", usage.get("output_total", 0)],
+        ["缓存命中率", "%s%%" % usage.get("hit_pct", 0)],
+        ["窗口", usage.get("context_window", 0)],
+        ["峰值占窗", "%s%%" % usage.get("peak_pct") if usage.get("peak_pct") is not None else "-"],
+    ]
+    body = table(["项", "值"], rows, ["l", "r"])
+    if rep.get("peak_jumps"):
+        body += "\n\n轮间 prompt 跳增：\n\n" + table(
+            ["从", "到", "倍数"],
+            [["第 %s 轮" % jump["from_turn"], "第 %s 轮" % jump["to_turn"], "%.2fx" % jump["ratio"]]
+             for jump in rep["peak_jumps"]], ["l", "l", "r"])
+    body += "\n\n口径：`prompt = inputTokens + cacheReadTokens + cacheWriteTokens`；" \
+            "`totalTokens` 已含这三项，不能把它当 prompt。"
+    return body
+
+
+def _turns(rep, top):
+    rows = [[row["turn"], row["steps"], row["calls"], row["peak_prompt"],
+             row["reason"] or "-", row["duration_s"] if row["duration_s"] is not None else "-"]
+            for row in rep["turns"][:top]]
+    body = table(["轮", "步骤", "工具", "峰值 prompt", "结束原因", "时长(s)"], rows,
+                 ["r", "r", "r", "r", "l", "r"])
+    if rep.get("turn_reasons"):
+        body += "\n\n结束原因分布：" + "、".join("%s×%d" % pair for pair in rep["turn_reasons"].items())
+    return body
+
+
+def _compaction(rep):
+    rows = []
+    for item in rep.get("compactions") or []:
+        rows.append(["#%s" % item["id"], item.get("start_line"), item.get("end_line"),
+                     item.get("summary_chars", 0), item.get("summary_line")])
+    body = table(["压缩", "开始行", "结束行", "摘要字数", "摘要行"], rows, ["l", "r", "r", "r", "r"])
+    if rep.get("prunes"):
+        body += "\n\n" + table(["裁剪行", "shadowed tokens"],
+                               [[item["line"], item["tokens"]] for item in rep["prunes"]], ["r", "r"])
+    return body
+
+
+def _approvals(rep):
+    if not rep.get("approvals"):
+        return "（无审批事件）"
+    rows = [[item["line"], item["tool"], item.get("outcome"),
+             item.get("reason") or "-"] for item in rep["approvals"]]
+    return table(["行", "工具", "结果", "理由"], rows, ["r", "l", "l", "l"])
+
+
+def _retries(rep):
+    body = "（无模型层重试）"
+    if rep.get("retries"):
+        body = table(["行", "错误码", "重试次", "说明"],
+                     [[item["line"], item["code"], "%s/%s" % (item.get("retry"), item.get("max")),
+                       item["message"]] for item in rep["retries"]],
+                     ["r", "l", "l", "l"])
+    if rep.get("attempt_errors"):
+        body += "\n\n流式生成中断：\n\n" + table(
+            ["行", "类型", "说明"],
+            [[item["line"], item["kind"], item["message"]] for item in rep["attempt_errors"]],
+            ["r", "l", "l"])
+    return body
+
+
+def _jobs(rep):
+    if not rep.get("jobs"):
+        return "（无后台任务）"
+    rows = [[item["line"], item.get("kind"), item.get("label"), item.get("status")]
+            for item in rep["jobs"]]
+    return table(["行", "类型", "标签", "状态"], rows, ["r", "l", "l", "l"])
+
+
+def _subagents(rep):
+    body = "（无子代理事件）"
+    if rep.get("subagents"):
+        body = table(["行", "模式", "标签", "模型"],
+                     [[item["line"], item.get("mode"), item.get("label"), item.get("model")]
+                      for item in rep["subagents"]], ["r", "l", "l", "l"])
+    if rep.get("delegation_calls"):
+        body += "\n\n委派调用：\n\n" + table(
+            ["行", "工具", "参数摘录"],
+            [[item["line"], item["name"], item["args"]] for item in rep["delegation_calls"]],
+            ["r", "l", "l"])
+    return body
+
+
+def _users(rep):
+    rows = [[item["line"], item["turn"] if item.get("turn") is not None else "—",
+             item["chars"], clip(item["text"], 200)]
+            for item in rep["users"]]
+    body = table(["行", "轮", "字数", "内容摘录"], rows, ["r", "r", "r", "l"])
+    if rep.get("user_repeats"):
+        body += "\n\n重复交代：\n\n" + table(
+            ["首见行", "再次行", "相似度"],
+            [["L%s" % item["from_line"], "L%s" % item["to_line"], "%.2f" % item["similarity"]]
+             for item in rep["user_repeats"]], ["l", "l", "r"])
+    return body
+
+
+def _constraints(rep):
+    if not rep.get("constraints"):
+        return "（未抽取到约束句）"
+    rows = [[item["line"], item["source"], item["text"]] for item in rep["constraints"]]
+    return table(["行", "来源", "约束原文"], rows, ["r", "l", "l"])
+
+
+def _serial(rep):
+    rows = [
+        ["单调用步骤", rep["serial"]["one_call_steps"], "步骤总数 %d" % rep["counts"]["steps"]],
+        ["连续同名调用", rep["serial"]["serial_runs"], "相邻两次工具名相同"],
+    ]
+    body = table(["项", "次数", "说明"], rows, ["l", "r", "l"])
+    if rep["serial"]["examples"]:
+        body += "\n\n样例：\n\n" + table(
+            ["行", "工具"], [[item["line"], item["name"]] for item in rep["serial"]["examples"]],
+            ["r", "l"])
+    return body
+
+
+def _clusters(rep, top):
+    rows = [[item["count"], item["error"]] for item in rep["error_clusters"][:top]]
+    return table(["次数", "归一化错误"], rows, ["r", "l"])
+
+
+def _signals(rep):
+    if not rep.get("signals"):
+        return "（无信号）"
+    rows = [[item["severity"], item["dimension"], item["label"],
+             "L%s" % item["line"] if item.get("line") else "-", item["note"]]
+            for item in rep["signals"]]
+    return table(["级别", "维度", "信号", "行", "说明"], rows, ["l", "l", "l", "l", "l"])
+
+
+def _findings(evaluation):
+    if not evaluation["findings"]:
+        return "（规则未产出结论）"
+    blocks = []
+    for finding in evaluation["findings"]:
+        lines = ["### [%s][%s] %s" % (finding["id"], finding["severity"], finding["title"]),
+                 ""]
+        if finding["detail"]:
+            lines += [finding["detail"], ""]
+        if finding["evidence"]:
+            lines.append("**证据**")
+            lines.append("")
+            for item in finding["evidence"]:
+                anchor = ("`%s` " % item["anchor"]) if item.get("anchor") else ""
+                lines.append("- %s%s" % (anchor, item["quote"]))
+            lines.append("")
+        patch = finding.get("patch") or {}
+        if patch:
+            lines.append("**建议动作（%s）**：%s" % (patch.get("kind"), patch.get("text")))
+            lines.append("")
+        if finding.get("verify"):
+            lines.append("**验收**：%s" % finding["verify"])
+            lines.append("")
+        blocks.append("\n".join(lines).rstrip())
+    return "\n\n".join(blocks)
+
+
+def _event_types(rep, limit=60):
+    if not rep.get("event_types"):
+        return "（无事件类型统计）"
+    rows = [[item["type"], item["count"]] for item in rep["event_types"][:limit]]
+    return table(["事件类型", "次数"], rows, ["l", "r"])
+
+
+def _next_steps(rep, evaluation):
+    steps = []
+    for finding in evaluation["findings"][:3]:
+        if finding.get("patch"):
+            steps.append("先改 **%s**：%s（验收：%s）"
+                         % (finding["dimension"], finding["patch"]["text"], finding["verify"]))
+    if not steps:
+        steps.append("规则未命中：优先人工读“工具结果原文”，确认失败是真实的还是仅在文本里出现。")
+    steps.append("改完后用同一份日志重跑本工具，对比高危条数与失败率变化。")
+    steps.append("只剩孤证时，补导出相邻会话或更长区间，不要用单条事件下结论。")
+    return "\n".join("%d. %s" % (index, text) for index, text in enumerate(steps, 1))
+
+
+# -------------------------------------------------------------------- render
+def render_markdown(rep, evaluation, meta):
+    sections = []
+    sections.append(("结论摘要", _verdict(rep, evaluation)))
+    sections.append(("诊断边界与数据缺口", _boundary(rep, evaluation)))
+    sections.append(("快速体检", _fleet(rep, meta.get("top", 12))))
+    sections.append(("工具使用与失败", _tools(rep, meta.get("top", 12))))
+    sections.append(("无效重试与重复调用", _loops(rep, meta.get("top", 12))))
+    sections.append(("上下文与缓存成本", _context(rep)))
+    sections.append(("轮次与步骤", _turns(rep, meta.get("top", 30))))
+    sections.append(("压缩与裁剪", _compaction(rep)))
+    sections.append(("审批与权限", _approvals(rep)))
+    sections.append(("模型重试与中断", _retries(rep)))
+    sections.append(("后台任务", _jobs(rep)))
+    sections.append(("子代理与委派", _subagents(rep)))
+    sections.append(("用户输入与目标", _users(rep)))
+    sections.append(("约束清单", _constraints(rep)))
+    sections.append(("并行与串行", _serial(rep)))
+    sections.append(("错误聚类", _clusters(rep, meta.get("top", 12))))
+    sections.append(("信号总表", _signals(rep)))
+    sections.append(("逐条诊断与策略", _findings(evaluation)))
+    sections.append(("原始事件类型", _event_types(rep)))
+    sections.append(("建议的下一步", _next_steps(rep, evaluation)))
+
+    out = [_header(rep, meta)]
+    for index, (title, body) in enumerate(sections, start=1):
+        out.append("## %d. %s" % (index, title))
+        out.append("")
+        if body:
+            out.append(body)
+        out.append("")
+    out.append("---")
+    out.append("")
+    out.append("> 证据等级：E1 日志硬字段；E2 跨事件推断；E3 启发式。"
+               "E3 结论只能作为复核线索，不能单独作为修改依据。")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def render_json(rep, evaluation, meta):
+    payload = {
+        "tool": "dsh-agent-behavior-analyst",
+        "schema": "report/v3",
+        "meta": meta,
+        "report": rep,
+        "evaluation": evaluation,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
