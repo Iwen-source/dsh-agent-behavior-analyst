@@ -58,11 +58,12 @@ python scripts/dsh_log_scan.py <sessions 目录> --list
 # b) 先验日志完整性，再决定信不信报告
 python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --check
 
-# c) 单会话完整报告
+# c) 单会话完整报告（传目录也行，会自动取其中的 session.v4.jsonl.zstd）
 python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --out report.md
 
 # d) 子代理是独立会话文件：要评第五维就先关联（father 会话 + 兄弟目录）
-# 关联优先读子会话首行 parentSession，其次 label/±5 分钟；children 表带 轮次/工具/失败/耗时
+# 关联优先读子会话首行 parentSession，其次 label/±5 分钟；children 表带 轮次/工具/失败/耗时/距父会话开始
+# 报告同时给"子代理合计耗时 ÷ 父会话墙钟"——占比低说明父代理不是空等，而是自己在跑长任务
 python scripts/dsh_log_scan.py <parent/session.v4.jsonl.zstd> --link-subagents
 
 # e) 管道 / 用户直接粘贴的文本
@@ -71,7 +72,7 @@ type log.txt | python scripts/dsh_log_scan.py -
 
 脚本参数：`--format md|json`、`--top N`（聚类/表格条数，默认 12）、`--out 文件`、`--config 阈值.json`、`--link-subagents`、`--no-timestamp`（两次运行做 diff 时用）、`--redact-paths`（对外分享前把绝对路径换成 `<path>`）、`--no-redact`（仅完全本地）、`--version`。装了 `pip install -e .` 之后可直接用 `dsh-log-scan`。
 
-`--check` 的六项（坏行、seq 回退、缺事件、call/result 未配对、参数非法、样本判定）决定报告可信度：任何一项异常，先在「诊断边界」里说明，不要装作没看见。
+`--check` 的六项（坏行、seq 回退、缺事件、call/result 未配对、参数非法、样本判定）决定报告可信度：任何一项异常，先在「诊断边界」里说明，不要装作没看见。`--format json` 的输出去掉了裸中文（中文转义成 `\uXXXX`），管道或重定向到文件后在任何编码下都能解析——要给人读仍用默认 markdown。
 
 ### 1.3 按格式选策略
 

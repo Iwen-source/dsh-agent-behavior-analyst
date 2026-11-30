@@ -451,6 +451,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0)
         self.assertIn(scanlib.__version__, done.stdout + done.stderr)
 
+    def test_top_must_be_positive(self):
+        done = run_cli(SAMPLE, "--top", "0")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("必须 ≥1", done.stderr)
+
+    def test_out_to_missing_directory_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = run_cli(SAMPLE, "--out", str(Path(tmp) / "no_such" / "r.md"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("出错", done.stderr)
+
     def test_missing_path(self):
         done = run_cli(ROOT / "definitely-missing.jsonl")
         self.assertEqual(done.returncode, 1)
@@ -950,3 +961,41 @@ class RegressionTests(unittest.TestCase):
         self.assertTrue(waiting["gaps"][0]["waiting"])
         waiting["adequacy"] = {"verdict": "ok"}
         self.assertIsNone(rules.r16(waiting, dict(rules.DEFAULTS)))
+
+
+class SourceAndEnvelopeTests(unittest.TestCase):
+    """目录入参、JSON 管道安全、第五维时间汇总、R17 锚点。"""
+
+    def test_directory_resolves_to_session_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "session.v4.jsonl"
+            target.write_text(SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+            report, _evaluation, _meta = cli.scan(tmp)
+        self.assertEqual(report["counts"]["events"], 40)
+
+    def test_directory_without_session_file_is_explained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(cli.ScanError) as ctx:
+                cli.scan(tmp)
+        self.assertIn("没有会话文件", str(ctx.exception))
+
+    def test_json_is_ascii_safe_for_pipes(self):
+        report, evaluation, meta = scan(SAMPLE)
+        blob = render.render_json(report, evaluation, meta)
+        self.assertIn("\\u", blob)                 # 中文转义成 \uXXXX
+        self.assertNotIn("结论摘要", blob)          # 没有裸中文，任何编码都能解析
+        json.loads(blob)
+
+    def test_session_span_uses_first_and_last_event(self):
+        analyser = dsh.DshAnalyser()
+        analyser.feed({"type": "session", "seq": 1, "time": 1000, "data": {"id": "s"}})
+        analyser.feed({"type": "turn/start", "seq": 2, "time": 61_000, "data": {"turn": 1}})
+        analyser.feed({"type": "turn/end", "seq": 3, "time": 121_000,
+                       "data": {"turn": 1, "reason": "completed"}})
+        self.assertEqual(analyser.report()["session"]["span_s"], 120.0)
+
+    def test_r17_anchors_first_unpaired_call(self):
+        rep = {"integrity": {"calls_without_result": 1,
+                             "first_unpaired": {"line": 42, "seq": 41, "tool": "read"}}}
+        found = rules.r17(rep, dict(rules.DEFAULTS))
+        self.assertTrue(found["evidence"][0]["anchor"].startswith("L42 event=41"))

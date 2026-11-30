@@ -194,6 +194,7 @@ class DshAnalyser:
         self._last_seq = None
         self._last_time = None
         self._last_time_line = None
+        self._first_time = None
         self._last_type = None
         self._last_line = None
         self._sys_prompt_chars = 0
@@ -223,6 +224,8 @@ class DshAnalyser:
                                       "after": self._last_type,
                                       "resume": delta >= RESUME_GAP_MS,
                                       "waiting": self._is_wait_after(self._last_type)})
+            if self._first_time is None:
+                self._first_time = ts
             self._last_time = ts
             self._last_time_line = line
         self._last_type = etype
@@ -587,10 +590,14 @@ class DshAnalyser:
         th = dict(DEFAULTS)
         th.update({k: v for k, v in (thresholds or {}).items() if k in th})
         self._fill_user_turns()
+        # 墙钟跨度：用于判断"父会话等子代理"是否占了大头（第五维）。
+        if self._first_time is not None and self._last_time is not None:
+            self.session["span_s"] = round((self._last_time - self._first_time) / 1000.0, 1)
 
         call_by_id = {c["call_id"]: c for c in self.calls if c["call_id"]}
         errors = 0
         unpaired = 0
+        first_unpaired = None
         paired = 0
         error_texts = []
         sizes = []
@@ -605,6 +612,9 @@ class DshAnalyser:
             result = self.results.get(call["call_id"]) if call["call_id"] else None
             if result is None:
                 unpaired += 1
+                if first_unpaired is None:
+                    first_unpaired = {"line": call["line"], "seq": call.get("seq"),
+                                      "tool": call["name"]}
                 continue
             paired += 1
             stat["paired"] += 1
@@ -628,6 +638,8 @@ class DshAnalyser:
             in_flight = sum(1 for c in self.calls
                             if c["call_id"] not in self.results and c["line"] == self._last_line)
             unpaired = max(0, unpaired - in_flight)
+            if first_unpaired and first_unpaired["line"] == self._last_line:
+                first_unpaired = None
 
         # 结果无对应调用：本地计数，不修改实例状态（report 必须可重复调用）
         results_without_call = sum(1 for cid in self.results if cid not in call_by_id)
@@ -833,6 +845,7 @@ class DshAnalyser:
             "duplicate_results": self.counts.get("duplicate_results", 0),
             "bad_arguments": sum(1 for c in self.calls if c["bad_args"]),
             "missing_expected": missing,
+            "first_unpaired": first_unpaired,
         }
 
         adequacy = {

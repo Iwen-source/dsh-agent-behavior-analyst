@@ -78,7 +78,11 @@ def analyse_generic(events, top=12):
     user_turns = []
     token_growth = []
     soft_mentions = []
+    types = Counter()
     events = list(events)
+    for event in events:
+        if isinstance(event, dict) and isinstance(event.get("type"), str):
+            types[event["type"]] += 1
 
     for index, event in enumerate(events, start=1):
         if not isinstance(event, dict):
@@ -214,7 +218,7 @@ def analyse_generic(events, top=12):
             "result_bytes_p95": sizes[int(round(0.95 * (len(sizes) - 1)))] if sizes else 0,
             "system_prompt_chars": 0,
         },
-        "event_types": [],
+        "event_types": [{"type": key, "count": count} for key, count in types.most_common()],
         "adequacy": {"events": len(events), "tool_calls": len(calls),
                      "turns": 0, "llm_calls": 0,
                      "verdict": verdict, "reasons": adequacy_reasons},

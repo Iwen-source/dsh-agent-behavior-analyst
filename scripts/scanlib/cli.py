@@ -33,8 +33,26 @@ class ScanError(RuntimeError):
     pass
 
 
+SESSION_NAMES = ("session.v4.jsonl.zstd", "session.v4.jsonl", "session.jsonl.zstd",
+                 "session.jsonl", "session.v4.json", "session.json")
+
+
+def resolve_dir_source(path):
+    """目录 → 目录里的会话文件。DSH 的会话目录名是 session-xxxx，直接传目录很自然。"""
+    for name in SESSION_NAMES:
+        candidate = Path(path) / name
+        if candidate.is_file():
+            return str(candidate)
+    found = sorted(Path(path).glob("*.jsonl*")) + sorted(Path(path).glob("*.json"))
+    if found:
+        return str(found[0])
+    raise ScanError("目录里没有会话文件：%s（用 --list 看目录，或指定到 session.v4.jsonl.zstd）" % path)
+
+
 def scan(src, top=12, thresholds=None, children=None, link=False):
     """Analyse one source. Returns (report, evaluation, meta)."""
+    if src != "-" and Path(src).is_dir():
+        src = resolve_dir_source(src)
     # 阈值只有一个来源：rules.DEFAULTS。这里补全，信号表与规则表才不会各用一套默认值。
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in (thresholds or {}).items() if k in merged})
@@ -70,6 +88,11 @@ def scan(src, top=12, thresholds=None, children=None, link=False):
             children = link_children(src, report)
             report["children"] = children
             report["delegation"]["children_linked"] = len(children)
+            total = round(sum(float(row.get("duration_s") or 0) for row in children), 1)
+            span = (report.get("session") or {}).get("span_s")
+            report["delegation"]["child_time_s"] = total
+            report["delegation"]["parent_span_s"] = span
+            report["delegation"]["child_time_pct"] = round(100.0 * total / span, 1) if span else None
         except OSError:
             pass
     report["format_detail"] = {
@@ -331,8 +354,12 @@ def link_children(path, report):
             continue
         label = str(head["descriptor"].get("label") or "")
         matched, delta = None, None
+        parent_created = (report.get("session") or {}).get("created_at")
         if parent_id and head.get("parent") == parent_id:
             matched = "parentSession"
+            # 时间差统一口径：子会话创建 − 父会话创建（秒）。父会话没有 createdAt 时留空。
+            if head.get("created_at") and parent_created:
+                delta = max(0, head["created_at"] - parent_created)
         if matched is None:
             for call in spawns:
                 if label and len(label) >= 4 and label in (call.get("args") or ""):
@@ -390,7 +417,8 @@ def build_parser():
     parser.add_argument("source", help="日志文件、目录，或 - 表示 stdin")
     parser.add_argument("--format", choices=("md", "json"), default="md")
     parser.add_argument("--out", help="写入文件而不是 stdout")
-    parser.add_argument("--top", type=int, default=12, help="每节最多显示多少行（默认 12）")
+    parser.add_argument("--top", type=_positive_int, default=12,
+                        help="每节最多显示多少行（默认 12，必须 ≥1）")
     parser.add_argument("--list", action="store_true", help="目录模式下先做多会话体检")
     parser.add_argument("--check", action="store_true", help="只做完整性自检")
     parser.add_argument("--link-subagents", action="store_true",
@@ -405,15 +433,27 @@ def build_parser():
     return parser
 
 
+def _positive_int(text):
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("需要一个整数：%r" % (text,))
+    if value < 1:
+        raise argparse.ArgumentTypeError("必须 ≥1（0 会让所有表格变空）")
+    return value
+
+
 def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    # 必须在 parse_args 之前统一编码：argparse 的 --help / 报错也走这两个流，
+    # Windows 上是 cp936，重定向到管道时父进程按 UTF-8 解码会得到乱码。
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (ValueError, OSError):
                 pass
+    parser = build_parser()
+    args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
         top = int(config.get("top", args.top))

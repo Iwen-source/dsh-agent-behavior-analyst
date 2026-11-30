@@ -296,7 +296,7 @@ def _subagents(rep):
     children = rep.get("children") or []
     if children:
         parts.append("关联到的子代理会话：\n\n" + table(
-            ["会话", "标签", "模式", "关联依据", "轮次", "工具", "失败", "耗时", "时间差"],
+            ["会话", "标签", "模式", "关联依据", "轮次", "工具", "失败", "耗时", "距父会话开始"],
             [[item["session"][:16], clip(item.get("label") or "—", 22),
               item.get("mode") or "—",
               {"parentSession": "parentSession", "label": "提示词里出现标签",
@@ -307,6 +307,15 @@ def _subagents(rep):
               "—" if item.get("delta_s") is None else "%.0f 秒" % item["delta_s"]]
              for item in children],
             ["l", "l", "l", "l", "r", "r", "r", "r", "r"]))
+        delegation = rep.get("delegation") or {}
+        if delegation.get("child_time_s") is not None:
+            pct = delegation.get("child_time_pct")
+            parts.append("> 子代理合计耗时 %s 秒；父会话墙钟 %s 秒%s。"
+                         "这个比值回答的是“父代理是不是在等子代理”——"
+                         "占比低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等。"
+                         % (delegation.get("child_time_s"),
+                            "—" if delegation.get("parent_span_s") is None else delegation.get("parent_span_s"),
+                            "" if pct is None else "（占 %s%%）" % pct))
         parts.append("> 关联优先级：**子会话首行 `parentSession`** > 提示词里出现标签 > 首事件与发起时间相邻（±5 分钟）。"
                      "子代理会话是**独立日志文件**，父会话里只有发起调用、没有子会话事件；"
                      "用 `parentSession` 关联的不会串号（同 workspace 并发父会话也安全）。"
@@ -327,7 +336,7 @@ def _users(rep):
     kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息",
              "attachment": "附件", "notice": "通知"}
     rows = [[item["line"], item["turn"] if item.get("turn") is not None else "—",
-             kinds.get(item.get("kind"), "?"),
+             kinds.get(item.get("kind") or "user", "?"),
              item["chars"], clip(item["text"], 160)]
             for item in rep["users"]]
     body = table(["行", "轮", "类型", "字数", "内容摘录"], rows, ["r", "r", "l", "r", "l"])
@@ -487,4 +496,6 @@ def render_json(rep, evaluation, meta):
         "report": rep,
         "evaluation": evaluation,
     }
-    return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    # ensure_ascii=True：JSON 会被管道/程序读取，转义后任何编码都能原样解析。
+    # （Windows 上 stdout 重定向到管道时是 cp936，UTF-8 中文会变成乱码/坏 JSON。）
+    return json.dumps(payload, ensure_ascii=True, indent=2, default=str)

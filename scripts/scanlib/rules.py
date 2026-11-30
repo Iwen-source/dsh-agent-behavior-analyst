@@ -114,9 +114,12 @@ def _pct(value):
 def r01(rep, th):
     counts = rep["counts"]
     total = counts["tool_calls"]
-    if not total or rep["format"] != "dsh-v4":
+    if rep["format"] != "dsh-v4":
         return _f("R01", "medium", "工具效率", "工具失败率", "", [], {}, "",
                   skipped="非 DSH 格式，缺少 isError 字段")
+    if not total:
+        return _f("R01", "medium", "工具效率", "工具失败率", "", [], {}, "",
+                  skipped="日志里没有工具调用")
     rate = counts["tool_errors"] / total
     if rate < th["error_rate_medium"]:
         return None
@@ -522,9 +525,13 @@ def r17(rep, th):
         problems.append("缺少事件：%s" % "、".join(integrity["missing_expected"]))
     if not problems:
         return None
+    first = integrity.get("first_unpaired") or {}
+    anchor_ev = (_ev(first.get("line"), "%s：%s" % (first.get("tool") or "调用", problems[0]),
+                     first.get("seq"))
+                 if first.get("line") else _ev(None, problems[0]))
     return _f("R17", "low", "数据质量", "日志完整性告警",
               "；".join(problems) + "。这些不影响已有结论，但会让“未发生”与“未记录”难以区分。",
-              [_ev(None, problems[0])],
+              [anchor_ev],
               {"kind": "config", "text": "确认导出的日志包含完整事件流；缺事件的区间不要当作“没有发生”。"},
               "重跑后 R17 不再触发",
               confidence="E1")
@@ -535,7 +542,7 @@ def r18(rep, th):
     adequacy = rep.get("adequacy") or {}
     if adequacy.get("verdict") != "insufficient":
         return None
-    return _f("R18", "high", "数据质量", "样本不足，无法给出行为结论",
+    return _f("R18", "low", "数据质量", "样本不足，无法给出行为结论",
               "事件 %d、工具调用 %d、完整轮次 %d；%s。低于门槛时任何“策略建议”都是猜测，"
               "只能说这段记录里看到了什么。" % (
                   adequacy.get("events", 0), adequacy.get("tool_calls", 0),

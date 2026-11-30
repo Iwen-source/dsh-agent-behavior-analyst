@@ -22,9 +22,25 @@
 - 畸形输入：`callId`/`turn`/`step`/token 字段是 list/dict/str 时不再崩（新增 `_as_int`/
   `_key`/`_pair_sort_key`，800 份随机 fuzz 0 失败）。
 - stdin 在非 tty 环境无 `buffer` 时不再 `AttributeError`。
+- **目录入参报 Errno 13**：传会话目录时直接 `open()` 目录，Windows 上只得到
+  `Permission denied`。现在自动解析目录里的 `session.v4.jsonl.zstd`/`session.jsonl`，
+  找不到时给出"用 --list 看目录"的说明。
+- **JSON 走管道变坏**：`--format json` 直接输出裸中文，Windows 下 stdout 重定向到管道是
+  cp936，父进程按 UTF-8 解码会得到乱码甚至坏 JSON。JSON 现在 `ensure_ascii=True`
+  （中文转义成 `\uXXXX`），任何编码下都能解析；markdown 仍是 UTF-8。
+- **`--help` / 参数报错乱码**：`sys.stdout/stderr` 的 UTF-8 重配原来在 `parse_args` 之后，
+  argparse 的 usage 与错误先按 cp936 写出。现在 `main()` 第一步就统一编码。
+- `--top 0`/负数会让所有表格静默变空：改为 `argparse` 类型校验（必须 ≥1，退出码 2）。
+- 表格单元格里的 `None` 统一渲染成 `—`，不再把 Python 字面量当成日志值。
+- **R17 证据无锚点**：`integrity` 新增 `first_unpaired`，证据锚到那条未配对调用的行/seq。
+- **R18 抢首条结论**：样本不足从 `high` 改为 `low`（它是读数警告，不是可执行问题）。
+- R01 的 skipped 原因分开：非 DSH 格式 vs 日志里没有工具调用。
 
 ### Added
-- 回归测试 82 → 92：来源字段分类、通知类、小样本不缺事件、R16 等待判据。
+- 回归测试 82 → 99：目录入参、JSON ASCII 安全、会话墙钟跨度、R17 锚点、R01 skipped 原因。
+- `--link-subagents` 的 children 表新增 `距父会话开始`（子会话创建 − 父会话创建），并汇总
+  "子代理合计耗时 / 父会话墙钟 / 占比"，把第五维的"父代理空等"变成可算的数。
+- generic 格式补 `event_types`（此前是空表）与用户消息默认类型，`--format md` 不再出现 `?`。
 - `examples/thresholds.json` 补齐 21 个阈值键；SKILL 增 19 条规则速查表。
 
 ## v0.3.3 — 2026-11-30

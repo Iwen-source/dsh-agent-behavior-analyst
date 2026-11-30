@@ -54,11 +54,13 @@ dsh-log-scan ~/.dsh/sessions --list
 
 # 2) 扫一个会话（.jsonl.zstd / .jsonl / .json / .jsonl.gz / stdin 都行）
 dsh-log-scan ~/.dsh/sessions/<workspace>/<sessionId>/session.v4.jsonl.zstd
+dsh-log-scan ~/.dsh/sessions/<workspace>/<sessionId>        # 直接给会话目录也行
 
 # 3) 先看日志完整性，再决定信不信报告
 dsh-log-scan session.v4.jsonl.zstd --check
 
 # 4) 输出 JSON 给流水线；调阈值做团队基线
+#    JSON 里的中文一律转义成 \uXXXX，管道/重定向在任何编码下都能解析
 dsh-log-scan session.jsonl --format json --out report.json
 dsh-log-scan session.jsonl --config examples/thresholds.json
 
@@ -163,6 +165,8 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | 四、提示词与约束失效 | 忽略禁止项；约束太弱或被覆盖 | `约束候选` / `审批摩擦` / `错误聚类` |
 | 五、子代理协作与委派效率 | 委派指令不清；父代理空等或重做 | `子代理` / `后台任务` / `时间线长间隔` |
 
+加 `--link-subagents` 时，子会话按首行 `parentSession` 关联（不会串号），并汇总"子代理合计耗时 ÷ 父会话墙钟"——占比很低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等。
+
 详细阈值、常见误判和"证据不足怎么写"在 [`references/diagnosis-playbook.md`](references/diagnosis-playbook.md)；事件字段速查在 [`references/dsh-log-format.md`](references/dsh-log-format.md)。
 
 ## 目录结构
@@ -191,7 +195,7 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 92 条回归测试
+    └── test_scan.py               # 99 条回归测试
 ```
 
 ## 开发与测试
