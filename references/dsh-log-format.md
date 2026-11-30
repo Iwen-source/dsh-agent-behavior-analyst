@@ -195,7 +195,9 @@ total   = prompt + outputTokens
 
 ### 6.1 子代理为什么在父会话里看不到
 
-- 子代理（`subagent` / `subagent_fork`）会**另开一个独立会话文件**，父会话只记录"发起调用的 `tool/call`"与"结果回流"（`agent/inbox/spliced`）。
+- 子代理（`subagent` / `subagent_fork`）在**多数部署里另开一个独立会话文件**，父会话只记录"发起调用的 `tool/call`"与"结果回流"（`agent/inbox/spliced`）；
+  但这不是唯一记法：有的部署只在父会话里写 `subagent/descriptor` 与 `job/settled`（`producerReported` 指向子代理），
+  此时子代理**没有**独立文件。先看父会话里有没有 `subagent/descriptor`，再决定要不要找子会话文件。
 - 子会话里才有 `subagent/descriptor`（`mode,label,provider,agentModel`），
   且首行 `session` 事件带 **`parentSession`（父会话 id）**、`origin:"subagent"`、`delegationDepth:1`。
 - 因此父会话扫出 `subagents=[]` 是正常的；要评估第五维，用 `--link-subagents`：

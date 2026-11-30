@@ -11,7 +11,7 @@ import json
 import re
 from collections import Counter, defaultdict
 
-from .model import canonical, fingerprint, leaves, norm_error, text_of_content
+from .model import canonical, fingerprint, leaves, norm_error
 from .redact import clip
 
 TOOL_KEYS = ("tool", "tool_name", "toolname", "function", "function_name", "action", "command", "cmd")

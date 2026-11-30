@@ -93,8 +93,15 @@ def scan(src, top=12, thresholds=None, children=None, link=False):
             report["delegation"]["child_time_s"] = total
             report["delegation"]["parent_span_s"] = span
             report["delegation"]["child_time_pct"] = round(100.0 * total / span, 1) if span else None
-        except OSError:
-            pass
+            child_turns = sum(int(row.get("turns") or 0) for row in children)
+            report["delegation"]["turns"] = max(0, report["counts"]["turns"] - child_turns)
+            if not children:
+                report["delegation"]["link_note"] = (
+                    "同目录下没有找到子会话文件（没有首行 parentSession 指向本会话的会话）。"
+                    "本部署可能把子代理记在日志内（subagent/descriptor、job/settled），"
+                    "第五维按日志内事件评估，不要据此判“没用子代理”。")
+        except OSError as exc:
+            report["delegation"]["link_note"] = "关联子会话失败：%s" % exc
     report["format_detail"] = {
         "mode": meta.get("mode"), "decoder": meta.get("decoder"),
         "syntax": meta.get("syntax"), "bad_lines": meta.get("bad_lines", 0),
@@ -414,7 +421,7 @@ def build_parser():
         prog="dsh-log-scan",
         description="分析 AI Agent 会话日志，产出带日志锚点的行为诊断。",
     )
-    parser.add_argument("source", help="日志文件、目录，或 - 表示 stdin")
+    parser.add_argument("source", nargs="?", help="日志文件、目录，或 - 表示 stdin")
     parser.add_argument("--format", choices=("md", "json"), default="md")
     parser.add_argument("--out", help="写入文件而不是 stdout")
     parser.add_argument("--top", type=_positive_int, default=12,
@@ -454,6 +461,8 @@ def main(argv=None):
                 pass
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not args.source:
+        parser.error("需要指定日志文件、目录或 -（--list 也必须给一个目录）")
     try:
         config = load_config(args.config)
         top = int(config.get("top", args.top))

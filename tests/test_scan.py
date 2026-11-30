@@ -48,6 +48,13 @@ class ReaderTests(unittest.TestCase):
     def test_decode_bom(self):
         self.assertEqual(reader.decode_bytes(b"\xef\xbb\xbfhello")[0], "hello")
 
+    def test_mostly_utf8_keeps_utf8(self):
+        raw = "中文日志 正常".encode("utf-8") + b"\xff"
+        text, enc = reader.decode_bytes(raw)
+        self.assertEqual(enc, "utf-8/replace")
+        self.assertIn("中文日志", text)
+        self.assertNotIn("\ufffd\ufffd", text[:8])
+
     def test_gzip(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "a.jsonl.gz"
@@ -508,6 +515,31 @@ class CliTests(unittest.TestCase):
             r01 = [f for f in evaluation if f["id"] == "R01"]
             self.assertTrue(r01)
             self.assertNotEqual(r01[0]["severity"], "high")
+
+    def test_linked_report_explains_missing_parent_turns(self):
+        from scanlib.cli import scan
+        rep, ev, _meta = scan(str(SAMPLE), link=True)
+        md = render.render_markdown(rep, ev, {"generated_at": "2026-11-30 12:00:00",
+                                       "generator": "t", "source": "s",
+                                       "mode": "jsonl", "decoder": "utf-8"}, True)
+        if rep.get("children"):
+            self.assertIn("含子会话共", md)
+        else:
+            self.assertIn("没有找到子会话文件", md)
+
+    def test_dsh_report_survives_dir_and_check(self):
+        from scanlib.cli import check, resolve_dir_source
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        try:
+            self.assertRaises(cli.ScanError, resolve_dir_source, tmp)
+        finally:
+            shutil.rmtree(tmp, True)
+
+    def test_missing_source_is_a_usage_error(self):
+        proc = subprocess.run([sys.executable, str(SCRIPTS / "dsh_log_scan.py")], capture_output=True, timeout=60)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("需要指定日志文件", proc.stderr.decode("utf-8", errors="replace"))
 
     def test_text_mode_counts_json_like_bad_line(self):
         with tempfile.TemporaryDirectory() as tmp:

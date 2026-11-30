@@ -200,7 +200,7 @@ type log.txt | python scripts/dsh_log_scan.py -
 | 子代理描述（`subagent/descriptor`）与任务不匹配 | `子代理与委派` | 委派指令不清（E2） | 多面手代理 |
 | 发起型委派参数里缺目标/输出/验收（四槽位分别判定） | `子代理与委派` | 委派指令太粗（E2，规则 R14） | 输入槽可继承上下文；`wait_agent`/`send_message` 属控制面不评 |
 | 无子代理但任务明显可拆（≥5 个独立读取） | `并行与串行` | 未委派（E2） | 拆了反而更贵 |
-| 父会话扫不出子代理（`subagents=[]`） | `子代理与委派` | **不构成问题**：子代理是独立会话文件 | 要评估需 `--link-subagents`；关联不上只写"未关联" |
+| 父会话扫不出子代理（`subagents=[]` 且 `delegation_calls=[]`） | `子代理与委派` | **不构成问题**：可能没开子代理，也可能子代理写在独立会话文件里 | 先看有没有 `subagent/descriptor`；要评估文件型子代理就加 `--link-subagents`，关联不上只写“未关联” |
 
 > 详细阈值推导与"证据不足时怎么写"见 `references/diagnosis-playbook.md`。
 

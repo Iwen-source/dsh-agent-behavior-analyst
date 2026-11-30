@@ -78,13 +78,14 @@ def _fmt_ms(value):
 def _header(rep, meta, no_timestamp=False):
     session = rep.get("session") or {}
     model = rep.get("model") or {}
+    source = meta.get("path") or meta.get("source") or "-"
     lines = [
         "# Agent 行为诊断报告",
         "",
         "| 项 | 值 |",
         "|---|---|",
-        "| 日志 | `%s` |" % meta["path"],
-        "| 大小 / 事件 | %s / %d |" % (human_bytes(meta["bytes"]), rep["counts"]["events"]),
+        "| 日志 | `%s` |" % source,
+        "| 大小 / 事件 | %s / %d |" % (human_bytes(meta.get("bytes", 0)), rep["counts"]["events"]),
         "| 格式识别 | %s（%s） |" % (rep["format"], meta.get("syntax") or "未知"),
         "| 解码 | %s |" % meta.get("decoder", "-"),
         "| 会话 | %s |" % (session.get("id") or "-"),
@@ -100,21 +101,35 @@ def _header(rep, meta, no_timestamp=False):
     return "\n".join(lines)
 
 
+def _turns_label(rep):
+    """--link-subagents 时 counts 是父子合计，报告首屏必须说清是哪个数。"""
+    delegation = rep.get("delegation") or {}
+    if rep.get("children"):
+        parent_turns = delegation.get("turns")
+        if not parent_turns:
+            return "—", "（父会话自身未记 turn/start；含子会话共 %d）" % rep["counts"]["turns"]
+        return str(parent_turns), "（父会话；含子会话共 %d）" % rep["counts"]["turns"]
+    return str(rep["counts"]["turns"]), ""
+
+
 def _verdict(rep, evaluation):
     findings = evaluation["findings"]
     counts = rep["counts"]
     severity = {key: 0 for key in ("high", "medium", "low")}
     for finding in findings:
         severity[finding["severity"]] = severity.get(finding["severity"], 0) + 1
+    turns_text, turns_note = _turns_label(rep)
     bullets = []
-    bullets.append("- 事件 **%d** 条，工具调用 **%d** 次（失败 %d，%s%%），完整轮次 **%d**。"
+    bullets.append("- 事件 **%d** 条，工具调用 **%d** 次（失败 %d，%s%%），轮次 **%s**%s。"
                    % (counts["events"], counts["tool_calls"], counts["tool_errors"],
-                      counts["error_pct"], counts["turns"]))
+                      counts["error_pct"], turns_text, turns_note))
     if rep["format"] == "dsh-v4":
         usage = rep.get("usage") or {}
         if usage.get("prompt_max"):
-            bullets.append("- 峰值上下文 **%d** token（窗口占比 %s%%），缓存命中 **%s%%**。"
-                           % (usage["prompt_max"], usage.get("peak_pct"), usage.get("hit_pct")))
+            pct = usage.get("peak_pct")
+            bullets.append("- 峰值上下文 **%d** token（窗口占比 %s），缓存命中 **%s%%**。"
+                           % (usage["prompt_max"], "%s%%" % pct if pct is not None else "窗口未知",
+                              usage.get("hit_pct")))
     if findings:
         top = findings[0]
         bullets.append("- 首条结论：**[%s][%s] %s**" % (top["id"], top["severity"], top["title"]))
@@ -153,11 +168,12 @@ def _boundary(rep, evaluation):
 
 def _fleet(rep, top):
     counts = rep["counts"]
+    turns_text, turns_note = _turns_label(rep)
     rows = [
         ["工具调用", counts["tool_calls"], "-"],
         ["失败调用", counts["tool_errors"], "isError=真" if rep["format"] == "dsh-v4" else "显式状态字段"],
         ["失败率", "%s%%" % counts["error_pct"], "样本 <20 次时仅作参考"],
-        ["轮次", counts["turns"], "turn/start 计数"],
+        ["轮次", turns_text, "turn/start 计数" + turns_note],
         ["步骤", counts["steps"], "step/start 计数"],
         ["LLM 调用", counts["llm_calls"], "assistant/message 计数"],
         ["PTC 子调用", rep["ptc"]["calls"], "根调用 %d 个" % rep["ptc"]["roots"]],
@@ -317,12 +333,16 @@ def _subagents(rep):
                             "—" if delegation.get("parent_span_s") is None else delegation.get("parent_span_s"),
                             "" if pct is None else "（占 %s%%）" % pct))
         parts.append("> 关联优先级：**子会话首行 `parentSession`** > 提示词里出现标签 > 首事件与发起时间相邻（±5 分钟）。"
-                     "子代理会话是**独立日志文件**，父会话里只有发起调用、没有子会话事件；"
-                     "用 `parentSession` 关联的不会串号（同 workspace 并发父会话也安全）。"
-                     "关联不上时不要据此判断\"委派没落地\"。")
+                     "不同部署记法不同：有的把子代理写成**独立日志文件**（首行 `parentSession` 指向父会话），"
+                     "有的只在父会话里记 `subagent/descriptor` 与 `job/settled`。"
+                     "用 `parentSession` 关联的不会串号（同 workspace 并发父会话也安全）；"
+                     "关联不上时按“本文件内事件”评估，不要据此判断“委派没落地”。")
     elif rep.get("delegation_calls"):
-        parts.append("（本文件内无子代理事件；子代理若已运行，会写在独立日志文件里，"
+        parts.append("（本文件内无子代理事件；若部署把子代理写成独立日志文件，"
                      "可用 --link-subagents 关联）")
+    delegation = rep.get("delegation") or {}
+    if not children and delegation.get("link_note"):
+        parts.append("> " + delegation["link_note"])
     if rep.get("delegation_calls"):
         parts.append("委派调用：\n\n" + table(
             ["行", "工具", "类型", "参数摘录"],

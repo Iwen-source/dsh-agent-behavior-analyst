@@ -195,7 +195,7 @@ dsh-agent-behavior-analyst/
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 99 条回归测试
+    └── test_scan.py               # 100 条回归测试
 ```
 
 ## 开发与测试

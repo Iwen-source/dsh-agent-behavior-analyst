@@ -67,12 +67,20 @@ def decode_bytes(raw: bytes):
         return raw.decode("utf-8-sig", errors="replace"), "utf-8-sig"
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
         return raw.decode("utf-16", errors="replace"), "utf-16"
-    for enc in ("utf-8", "gb18030"):
-        try:
-            return raw.decode(enc), enc
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace"), "utf-8/replace"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    # 几乎全是合法 UTF-8、只有个别坏字节：保持 UTF-8 并替换坏字节。
+    # 直接退到 gb18030 会把整篇中文解成乱码（gb18030 几乎不报错，静默出错最危险）。
+    replaced = raw.decode("utf-8", errors="replace")
+    bad = replaced.count("\ufffd")
+    if bad and bad / max(1, len(replaced)) < 0.005:
+        return replaced, "utf-8/replace"
+    try:
+        return raw.decode("gb18030"), "gb18030"
+    except UnicodeDecodeError:
+        return replaced, "utf-8/replace"
 
 
 def _zstd_via_zstandard(raw: bytes):
@@ -168,6 +176,10 @@ def decompress_zstd(raw: bytes):
                      ("zstd-cli", _zstd_via_cli)):
         out = fn(raw)
         if out:
+            # node/CLI 只能整体缓冲：解压结果同样要卡上限，否则压缩炸弹会撑爆内存。
+            if len(out) > MAX_INFLATE_BYTES:
+                raise RuntimeError("解压后超过 %d MB，请先手工解压再扫描"
+                                   % (MAX_INFLATE_BYTES // (1 << 20)))
             return out, name
     raise RuntimeError(ZSTD_HELP)
 
