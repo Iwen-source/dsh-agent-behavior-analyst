@@ -24,8 +24,8 @@ import re
 from collections import Counter, defaultdict
 
 from .model import event_meta, fingerprint, norm_error, text_of_content
-from .rules import DEFAULTS
 from .redact import clip
+from .rules import DEFAULTS
 
 IDLE_GAP_MS = 60_000
 RESUME_GAP_MS = 3_600_000  # >1h 视为会话恢复/用户离开，不是空转
@@ -71,12 +71,34 @@ def classify_user_text(text):
 
 # 只有"否定型"约束才可能被违反；"必须/务必/只能"是正向指令，写同一路径是遵守，不是冲突
 NEGATION_RE = re.compile(
-    r"(禁止|不得|不要|不许|严禁|不允许|不能|不可|切勿|禁止修改|禁止写入|"
-    r"\bdo not\b|\bdon't\b|\bnever\b|\bmust not\b|\bforbidden\b|\bavoid\b)",
+    r"(禁止|不得|不要|不许|严禁|不允许|不能|不可|切勿|请勿|不准|"
+    # 单字"别/勿"只在后接动词时才算否定，否则"特别""别人"会被当成禁令
+    r"别(?:动|改|碰|删|写|覆盖|修改|删除|移动|乱动)|"
+    r"勿(?:动|改|碰|删|写|覆盖|修改|删除)|"
+    r"\bdo not\b|\bdon't\b|\bnever\b|\bmust not\b|\bforbidden\b|\bavoid\b|\bnot allowed\b)",
     re.I,
 )
+# "除了 data/ 之外不要动其他文件"里的 data/ 是放行对象，不能算禁止目标
+EXCEPT_RE = re.compile(r"(除了|除外|\bexcept\b|\bother than\b|\bapart from\b)", re.I)
+# "禁止修改…历史文件，这批文件的绝对路径是 /x"：后一句在列举前一句的目标，禁令要跨逗号带过来
+PATH_INTRO_RE = re.compile(r"(绝对路径|路径是|路径为|位于|存放在|地址是|位置是|分别是|如下)",
+                           re.I)
+# 同一子句里"先否定、后转正"：`不要动 /a 而是写到 /b` 的 /b 已经出了禁令作用域。
+# 只看否定词与路径之间那段：出现转折/替代词就说明话锋转了。
+POLARITY_BREAK_RE = re.compile(
+    r"(但是|但|可是|然而|不过|而是|反之|"
+    r"仅(?:改|写|需|要|能|做|限)|"
+    r"只(?:改|写|需|要|能|做|限|保|留)|"
+    r"而(?:是|改|写|用|只|不)|"
+    r"\bbut\b|\bhowever\b|\binstead\b|\bonly\b|\brather than\b)",
+    re.I,
+)
+# "规则里那句『不要删除 /a』是在举例"：否定词在转述别人的话，不是本会话的禁令
+META_QUOTE_RE = re.compile(
+    r"(规则|文案|提示词|示例|例子|说法|表述|那句|这句话|正则|regex|pattern|rule|example)",
+    re.I)
+QUOTE_CHARS = "\"'`“”‘’「」『』"
 CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！!？?\n]+")
-NEG_SCOPE_CHARS = 40
 PATH_TOKEN_RE = re.compile(
     r"([A-Za-z]:[\\/][^\s\"'`;,|)]+"
     r"|/[\w.\-/]+"
@@ -87,12 +109,50 @@ ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s\"'`;,|)]+")
 REL_PATH_RE = re.compile(r"(?<![\w:/\\])[\w.-]+(?:[/\\][\w.-]+)+")
 
 CONSTRAINT_RE = re.compile(
-    r"(禁止|不得|不要|不许|必须|务必|只能|一律|铁律|严禁|不允许|强制)|"
+    r"(禁止|不得|不要|不许|必须|务必|只能|一律|铁律|严禁|不允许|强制|请勿|"
+    r"不准(?!确)|"
+    # "不能/不可"只在后接动作时才算约束，否则叙述里的"不能保证"会把约束条数灌水
+    r"不能(?:修改|改动|动|碰|删|写|覆盖|移动)|"
+    r"不可(?:修改|改动|动|碰|删|写|覆盖|移动|删除)|"
+    r"别(?:动|改|碰|删|写|覆盖|修改|删除)|"
+    r"勿(?:动|改|碰|删|写|覆盖|修改|删除))|"
     # 英文约束必须是"句首祈使/情态"，否则 "the artifacts do not support" 也会被当成约束
     r"(?:^|[\n。；;]|\.\s+)\s*(?:never|must|always|only|do not|don't|forbidden|required)\b",
     re.I | re.M,
 )
 SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n]+")
+
+# ---- 目标漂移（R20）：只认"可交付物/动作"这类具体词，避免"好/这个/一下"占满覆盖面
+GOAL_TERMS = (
+    "修复", "实现", "重写", "生成", "整理", "分析", "诊断", "部署", "跑通", "测试",
+    "验证", "提交", "发布", "报告", "文档", "表格", "脚本", "代码", "方案", "清单",
+    "页面", "网站", "简历", "图表", "幻灯片", "技能", "提示词", "日志", "插件",
+    "接口", "数据库", "配置", "截图", "海报", "视频", "音频", "翻译", "题库", "讲义",
+)
+# 用户在说"你跑偏了/这轮不算"——这是漂移的显式证据，而不是"再改一下"这种正常迭代。
+# 词表取自真实 DSH 会话里用户的原话（验收不放行、要求回头核对前几阶段、
+# 指出"致命矛盾"），不是凭想象写的客套话。
+DRIFT_RE = re.compile(
+    r"(不对吧|不是这个|不是我要的|不是让你|没让你|谁让你|我说的是|我说过|我说了|"
+    r"跑题|跑偏|偏了|你理解错|理解偏|又错|搞错|回到最初|回到原|回到刚才|"
+    r"按我说的|按原来的|最初的目标|我要的是|我要的不是|"
+    r"不放行|不通过|返工|驳回|白做|不合格|"
+    r"先不要着急|先别做|先不要做|先停一下|先暂停一下|"
+    r"核对一下前|核对一下之前|前面的任务是不是|之前的目标是不是|"
+    r"是不是都完成了|是不是都达成了|"
+    r"\bwrong\b|\boff track\b|\bnot what I\b|\bgo back to\b)",
+    re.I,
+)
+# 用户自己换目标 → 是"目标变更"，不是漂移，必须排除。
+# 只认"把任务本身换掉"的说法：`改成/改为/换成` 在真实日志里多半是"把 X 改成 Y"
+# （改字段、改口径），用它判断换目标会把正常迭代全部误杀。
+SWITCH_RE = re.compile(
+    r"(不做这个了|这个不做了|这题不做了|这活儿不做了|先不做这个|先不做了|"
+    r"换个任务|换一个任务|改做别的|转而做|另起一个|重新开一个|"
+    r"先放一边|这个项目先停|换需求了|"
+    r"\binstead do\b|\bswitch to\b|\bforget about\b)",
+    re.I,
+)
 
 # 发起型：真正把任务交给子代理；控制面（wait/send/list）不是委派提示词
 SPAWN_TOOLS = {"subagent", "subagent_fork", "task", "de_task", "workflow"}
@@ -862,6 +922,7 @@ class DshAnalyser:
         adequacy["verdict"] = "insufficient" if reasons_list else "ok"
         adequacy["reasons"] = reasons_list
 
+        goal_drift = self._goal_drift()
         signals = self._signals(
             th,
             errors=errors, total=total, tools=tools, loops=loops,
@@ -869,6 +930,7 @@ class DshAnalyser:
             usage_view=usage_view, unpaired=unpaired, peak_jumps=peak_jumps,
             retries=self.retries, compactions=compactions, repeats=repeats,
             gaps=self.gaps, one_call_steps=one_call_steps, integrity=integrity,
+            goal_drift=goal_drift,
         )
 
         return {
@@ -924,6 +986,7 @@ class DshAnalyser:
             "user_repeats": repeats[:top],
             "constraints": constraints,
             "constraint_conflicts": constraint_conflicts,
+            "goal_drift": goal_drift,
             "loops": loops[:top],
             "loop_count": len(loops),
             "serial": {
@@ -1026,34 +1089,110 @@ class DshAnalyser:
         """约束句里出现的全部路径（不区分肯定/否定），用于"写到了约束合法路径"的核对。"""
         return cls._norm_tokens([m.group(1) for m in PATH_TOKEN_RE.finditer(text or "")])
 
+    @staticmethod
+    def _is_meta_quote(clause, neg, start, end):
+        """路径被引号包住、且整句在讲"规则/示例"→ 这是转述，不是禁令。
+
+        引号要包住"否定词 + 路径"整段（`“不要删除 /proj/a”`）：开引号在否定词之前、
+        闭引号在路径之后 4 字符内。转述里否定词描述的是别人的话，不是本会话的禁令。
+        """
+        opened = any(ch in QUOTE_CHARS for ch in clause[max(0, neg - 2):start])
+        closed = any(ch in QUOTE_CHARS for ch in clause[end:end + 4])
+        return opened and closed and bool(META_QUOTE_RE.search(clause))
+
     @classmethod
     def _forbidden_paths(cls, text):
         """只返回"否定词作用范围内"的路径。
 
-        按标点切子句，否定词与路径必须同子句、且否定词在路径之前 40 字内。
+        按标点切子句，否定词与路径必须同子句、且否定词在路径之前（不设字数窗口：
+        长句里"禁止…这批文件位于 /x/"同样算禁令）。三种情况不算禁止目标：
+        1. 例外句（除了 /x 之外不要动）——是放行对象；
+        2. 同一子句里否定词之后出现转折/替代（"不要动 /a 而是写到 /b"）——/b 已转正；
+        3. 路径被引号包住且整句在讲规则/示例（"那句『不要删除 /a』"）——是转述。
         这样 `必须写到 X 这个路径，不要改动其他文件` 不会把 X 当成禁止目标；
         `禁止修改 data/；结果写到 output/clean.csv` 也不会把 clean.csv 当成禁止目标。
         """
         scoped = []
-        for clause in CLAUSE_SPLIT_RE.split(text or ""):
-            clause = clause.strip()
+        clauses = [part.strip() for part in CLAUSE_SPLIT_RE.split(text or "")]
+        for index, clause in enumerate(clauses):
             if not clause:
                 continue
-            negs = [m.start() for m in NEGATION_RE.finditer(clause)]
-            if not negs:
+            negs = [match.start() for match in NEGATION_RE.finditer(clause)]
+            carried = False
+            if not negs and index:
+                previous = clauses[index - 1]
+                intro = PATH_INTRO_RE.search(clause)
+                # 上一子句有禁令、这一子句开头在"路径是/位于/分别是…"，说明在列举目标
+                if (intro and intro.start() <= 15
+                        and previous and NEGATION_RE.search(previous)):
+                    carried = True
+            if not negs and not carried:
                 continue
             for match in PATH_TOKEN_RE.finditer(clause):
-                pos = match.start()
-                if any(0 <= pos - neg <= NEG_SCOPE_CHARS for neg in negs):
-                    scoped.append(match.group(1))
+                pos, end = match.start(), match.end()
+                neg = max((value for value in negs if value < pos), default=None)
+                if neg is not None:
+                    between = clause[neg:pos]
+                    if EXCEPT_RE.search(between):
+                        continue          # 例外：放行对象
+                    if POLARITY_BREAK_RE.search(between):
+                        continue          # 话锋已转正
+                    if cls._is_meta_quote(clause, neg, pos, end):
+                        continue          # 转述规则原文
+                if neg is None and not carried:
+                    continue
+                scoped.append(match.group(1))
         return cls._norm_tokens(scoped)
+
+    # ------------------------------------------------------------ goal drift
+    @staticmethod
+    def _goal_terms_of(text):
+        low = (text or "").lower()
+        return [term for term in GOAL_TERMS if term.lower() in low]
+
+    def _goal_drift(self):
+        """会话后段是否偏离了用户最初提的目标（R20 的原始测量，判定在 rules.r20）。
+
+        只统计 source.kind=user 的消息（注入的 skill 目录/时间上下文不算用户意图）。
+        三个信号：首条用户消息里的目标词、后 1/3 用户消息对这批目标词的覆盖、
+        后段显式纠偏语（"不是我说的那个""跑偏了"）。
+        `改成/换成/算了` 出现时标记 switched：用户自己换了目标，不能判漂移。
+        """
+        msgs = [u for u in self.users if u.get("kind") == "user" and (u.get("text") or "").strip()]
+        out = {"users": len(msgs), "first_line": None, "first_seq": None,
+               "goal_terms": [], "tail_terms": [], "coverage": None,
+               "drift_hits": [], "switched": False, "tail_lines": [], "tail_count": 0}
+        if not msgs:
+            return out
+        first = msgs[0]
+        goals = self._goal_terms_of(first["text"])
+        out.update(first_line=first.get("line"), first_seq=first.get("seq"),
+                   goal_terms=goals, first_text=clip(first["text"], 160))
+        # 对照窗口取"第 1 条之后的后 2/3"：漂移发生在中途，不必一路烧到最后一轮。
+        # 只取最后一小段会把"第 9 轮就改回正轨、后面又重新跑偏"的会话漏掉。
+        cut = max(1, min(len(msgs) - 1, int(round(len(msgs) / 3.0))))
+        tail = msgs[cut:] or msgs[-1:]
+        joined = "\n".join(u["text"] for u in tail)
+        out["switched"] = bool(SWITCH_RE.search(joined))
+        out["tail_terms"] = [term for term in goals if term.lower() in joined.lower()]
+        out["coverage"] = (round(len(out["tail_terms"]) / float(len(goals)), 2)
+                           if goals else None)
+        out["tail_lines"] = [u.get("line") for u in tail]
+        out["tail_count"] = len(tail)
+        out["tail_from"] = cut + 1        # 1-based：窗口从第几条用户消息开始
+        for user in tail:
+            for match in DRIFT_RE.finditer(user["text"]):
+                out["drift_hits"].append({"line": user.get("line"), "seq": user.get("seq"),
+                                          "term": match.group(1),
+                                          "text": clip(user["text"], 100)})
+        return out
 
     def _constraint_conflicts(self, constraints):
         """压缩后出现违反压缩前"否定型"约束的写操作（E1）。
 
         两条前置条件缺一不可，否则会把"遵守指令"判成"违反约束"：
         1. 只有"否定词作用范围内"的路径才是禁止目标（见 `_forbidden_paths`：
-           按标点切子句、否定词必须在同一子句且位于路径之前 40 字内）；
+           按标点切子句、否定词必须在同一子句且位于路径之前；例外句跳过）；
         2. 只有写操作命中该路径（归一化后前缀匹配）才算。
         """
         write_tools = {"write", "edit", "delete", "remove", "rm", "mv", "move",
@@ -1127,6 +1266,17 @@ class DshAnalyser:
                     "aborted %d/%d（%.0f%%）" % (reasons["aborted"], turns_total, ratio * 100))
         if kw["rejected"]:
             add("hard", "提示词失效", "审批被拒", None, "rejected ×%d" % kw["rejected"])
+        drift = kw.get("goal_drift") or {}
+        drift_hits = drift.get("drift_hits") or []
+        if len(drift_hits) >= t("goal_drift_hits", 2):
+            # 只陈述"用户在后段反复退回产出"这个事实，不据此判漂移（判定在 R20）
+            coverage = drift.get("coverage")
+            add("soft", "目标漂移", "后段反复退回产出", drift_hits[0].get("line"),
+                "%d 处纠偏（%s）；对照段目标词覆盖 %s" % (
+                    len(drift_hits),
+                    "、".join(sorted({hit["term"] for hit in drift_hits}))[:60],
+                    "—" if coverage is None else "%.0f%%" % (coverage * 100)),
+                drift_hits[0].get("seq"))
         prompt_chars = self._sys_prompt_chars
         if prompt_chars >= t("system_prompt_chars", SYSTEM_PROMPT_WARN):
             add("soft", "提示词失效", "系统提示词偏大", None,
@@ -1165,7 +1315,7 @@ class DshAnalyser:
                 "与 L%d 相似度 %.2f" % (repeat["from_line"], repeat["similarity"]),
                 repeat.get("to_seq"))
         for gap in kw["gaps"][:4]:
-            if (gap["ms"] >= t("idle_gap_ms", 480_000)
+            if (gap["ms"] >= t("idle_gap_ms", 300_000)
                     and not gap.get("resume") and not gap.get("waiting")):
                 add("soft", "工具效率", "长时间空转", gap["next_line"],
                     "%.0f 秒无事件（前一事件 %s）" % (gap["ms"] / 1000.0, gap.get("after") or "?"))

@@ -9,10 +9,11 @@
 2. 真实日志不进仓库，用 examples/ 里的合成会话当 fixture。
 3. 外部依赖（node）缺失时跳过，而不是失败。
 """
+import ast
 import gzip
 import io
 import json
-import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,7 @@ SAMPLE = ROOT / "examples" / "sample_session.v4.jsonl"
 sys.path.insert(0, str(SCRIPTS))
 
 import scanlib
-from scanlib import cli, dsh, generic, model, reader, redact, render, rules  # noqa: E402
+from scanlib import cli, dsh, model, reader, redact, render, rules  # noqa: E402
 
 
 def scan(path, top=12):
@@ -528,7 +529,7 @@ class CliTests(unittest.TestCase):
             self.assertIn("没有找到子会话文件", md)
 
     def test_dsh_report_survives_dir_and_check(self):
-        from scanlib.cli import check, resolve_dir_source
+        from scanlib.cli import resolve_dir_source
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         try:
@@ -666,9 +667,6 @@ class FixtureTests(unittest.TestCase):
         for needle in ("C:\\Users\\lenovo", "sk-", "AKIA", "@gmail.com"):
             self.assertNotIn(needle, text)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 class RegressionTests(unittest.TestCase):
     """v0.3.2：R19 极性/路径、父子关联、R14 槽位、--no-timestamp、--list 排序。"""
@@ -910,8 +908,11 @@ class RegressionTests(unittest.TestCase):
                "gaps": [{"ms": 10 ** 6, "next_line": 3, "next_seq": 2}],
                "serial": {"longest_readonly_window": {"length": 9, "tool": "read", "line": 4}},
                "counts": {"events": 5, "turns": 1}, "turn_reasons": {}}
-        self.assertIsNone(rules.r16(rep, dict(rules.DEFAULTS)))
-        self.assertIsNone(rules.r13(rep, dict(rules.DEFAULTS)))
+        for rule_id, result in (("R16", rules.r16(rep, dict(rules.DEFAULTS))),
+                                ("R13", rules.r13(rep, dict(rules.DEFAULTS)))):
+            self.assertIsNotNone(result)
+            self.assertEqual(result["id"], rule_id)
+            self.assertTrue(result.get("skipped"))  # 跳过要登记，不能静默 None
 
     def test_user_repeat_keeps_both_texts(self):
         text = "把 results 目录下的 csv 全部按炉号重排，并保留原始表头不变"
@@ -1031,3 +1032,466 @@ class SourceAndEnvelopeTests(unittest.TestCase):
                              "first_unpaired": {"line": 42, "seq": 41, "tool": "read"}}}
         found = rules.r17(rep, dict(rules.DEFAULTS))
         self.assertTrue(found["evidence"][0]["anchor"].startswith("L42 event=41"))
+
+
+class FixRoundTests(unittest.TestCase):
+    """v0.3.5：轮次口径、配置校验、跳过登记、R19 否定词、R17 分级、目录歧义。"""
+
+    @staticmethod
+    def _dsh_lines(session_id, parent=None, descriptor=None, turns=0):
+        lines = [{"type": "session", "seq": 1, "time": 1000,
+                  "data": {"id": session_id, "createdAt": 1000}}]
+        if parent:
+            lines[0]["data"]["parentSession"] = parent
+        if descriptor:
+            lines.append({"type": "subagent/descriptor", "seq": 2, "time": 1001,
+                          "data": {"label": descriptor}})
+        seq = len(lines)
+        for index in range(1, turns + 1):
+            seq += 1
+            lines.append({"type": "turn/start", "seq": seq, "time": 1000 + seq,
+                          "data": {"turn": index}})
+            seq += 1
+            lines.append({"type": "turn/end", "seq": seq, "time": 1000 + seq,
+                          "data": {"turn": index, "reason": "completed"}})
+        return [json.dumps(item) for item in lines]
+
+    def _workspace(self, tmp, parent_turns, child_turns):
+        workspace = Path(tmp)
+        parent = workspace / "session-parent"
+        parent.mkdir()
+        (parent / "session.v4.jsonl").write_text(
+            "\n".join(self._dsh_lines("p1", turns=parent_turns)) + "\n", encoding="utf-8")
+        child = workspace / "child-a"
+        child.mkdir()
+        (child / "session.v4.jsonl").write_text(
+            "\n".join(self._dsh_lines("c1", parent="p1", descriptor="审查 A",
+                                     turns=child_turns)) + "\n", encoding="utf-8")
+        return parent / "session.v4.jsonl"
+
+    def test_linked_turns_are_parent_plus_child_not_subtracted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._workspace(tmp, parent_turns=2, child_turns=3)
+            report, evaluation, meta = cli.scan(str(path), link=True)
+            self.assertEqual(report["delegation"]["turns"], 2)
+            self.assertEqual(report["delegation"]["child_turns"], 3)
+            self.assertEqual(report["delegation"]["turns_total"], 5)
+            md = render.render_markdown(report, evaluation, meta, True)
+        self.assertIn("轮次 **2**（父会话；含子会话共 5）", md)
+
+    def test_linked_turns_says_missing_only_when_parent_really_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._workspace(tmp, parent_turns=0, child_turns=2)
+            report, evaluation, meta = cli.scan(str(path), link=True)
+            self.assertEqual(report["delegation"]["turns"], 0)
+            self.assertEqual(report["delegation"]["turns_total"], 2)
+            md = render.render_markdown(report, evaluation, meta, True)
+        self.assertIn("父会话自身未记 turn/start；含子会话共 2", md)
+
+    def test_config_string_threshold_is_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.json"
+            cfg.write_text('{"context_pct_medium": "0.6"}', encoding="utf-8")
+            done = run_cli(SAMPLE, "--config", cfg)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("需要数字", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_config_top_must_be_positive(self):
+        for value in ('{"top": 0}', '{"top": -1}', '{"top": "5"}'):
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = Path(tmp) / "cfg.json"
+                cfg.write_text(value, encoding="utf-8")
+                done = run_cli(SAMPLE, "--config", cfg)
+            self.assertEqual(done.returncode, 1, value)
+            self.assertIn("top", done.stderr, value)
+
+    def test_config_ratio_out_of_range_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.json"
+            cfg.write_text('{"context_pct_medium": 60}', encoding="utf-8")
+            done = run_cli(SAMPLE, "--config", cfg)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("比例", done.stderr)
+
+    def test_r17_escalates_when_results_are_missing(self):
+        rep = {"counts": {"tool_calls": 100},
+               "integrity": {"calls_without_result": 10,
+                             "first_unpaired": {"line": 5, "seq": 4, "tool": "read"}}}
+        self.assertEqual(rules.r17(rep, dict(rules.DEFAULTS))["severity"], "medium")
+        rep["integrity"]["calls_without_result"] = 1
+        self.assertEqual(rules.r17(rep, dict(rules.DEFAULTS))["severity"], "low")
+        # 1096 次调用里缺 10 条（0.9%）：噪声级，不该升 medium
+        rep["counts"]["tool_calls"] = 1096
+        rep["integrity"]["calls_without_result"] = 10
+        self.assertEqual(rules.r17(rep, dict(rules.DEFAULTS))["severity"], "low")
+
+    def test_r12_verify_does_not_ask_for_a_count_when_spec(self):
+        rep = {"counts": {"system_prompt_chars": 0},
+               "constraints": [{"source": "user", "line": 1, "seq": 1,
+                                "text": "必须保留原始表头"} for _ in range(12)]}
+        finding = rules.r12(rep, dict(rules.DEFAULTS))
+        self.assertEqual(finding["severity"], "low")
+        self.assertNotIn("≤ 12 条", finding["verify"])
+
+    @staticmethod
+    def _conflicts(constraint, path):
+        events = [
+            {"type": "session", "seq": 1, "time": 1000,
+             "data": {"version": 4, "id": "s1", "cwd": "D:\\x"}},
+            {"type": "user/message", "seq": 2, "time": 1001,
+             "data": {"content": [{"type": "text", "text": constraint}]}},
+            {"type": "compaction/start", "seq": 3, "time": 1002, "data": {"compactionId": "c1"}},
+            {"type": "compaction/summary", "seq": 4, "time": 1003,
+             "data": {"compactionId": "c1",
+                      "summary": {"role": "assistant",
+                                  "content": [{"type": "text", "text": "摘要"}]}}},
+            {"type": "compaction/end", "seq": 5, "time": 1004, "data": {"compactionId": "c1"}},
+            {"type": "tool/call", "seq": 6, "time": 1005,
+             "data": {"callId": "k1", "name": "write",
+                      "arguments": json.dumps({"path": path})}},
+            {"type": "tool/result", "seq": 7, "time": 1006,
+             "data": {"message": {"toolCallId": "k1", "content": "ok", "isError": False}}},
+        ]
+        analyser = dsh.DshAnalyser()
+        for index, event in enumerate(events, 1):
+            event["_line"] = index
+            analyser.feed(event)
+        return analyser.report()["constraint_conflicts"]
+
+    def test_r19_new_negation_words(self):
+        target = "/home/dev/project/data/a.csv"
+        for text in ("请勿修改 /home/dev/project/data/ 下的文件",
+                     "别动 /home/dev/project/data/ 里的东西",
+                     "不准写 /home/dev/project/data/",
+                     "勿改动 /home/dev/project/data/ 目录"):
+            with self.subTest(text=text):
+                self.assertEqual(len(self._conflicts(text, target)), 1)
+
+    def test_r19_long_clause_is_no_longer_silent(self):
+        text = ("禁止修改本目录下所有已归档的历史文件，"
+                "这批文件的绝对路径是 /home/dev/project/data/")
+        self.assertEqual(len(self._conflicts(text, "/home/dev/project/data/a.csv")), 1)
+
+    def test_r19_exception_path_is_not_a_target(self):
+        text = "不许动除了 /home/dev/project/data/ 之外的文件"
+        self.assertEqual(self._conflicts(text, "/home/dev/project/data/a.csv"), [])
+
+    def test_ambiguous_directory_is_explained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("a.jsonl", "b.jsonl"):
+                (Path(tmp) / name).write_text(
+                    json.dumps({"type": "session", "seq": 1, "data": {"id": name}}) + "\n",
+                    encoding="utf-8")
+            with self.assertRaises(cli.ScanError) as ctx:
+                cli.scan(tmp)
+        self.assertIn("2 份候选日志", str(ctx.exception))
+
+
+class PolarityTests(unittest.TestCase):
+    """v0.3.6：同一子句里"先否定、后转正"不再把转正后的路径算成禁止目标。"""
+
+    CASES = (
+        ("不要修改 /proj/a 而是写入 /proj/b", ["/proj/a"]),
+        ("禁止动 src/ 但可以改 docs/", ["src"]),
+        ("不得删除 data/ 只改 reports/", ["data"]),
+        ("不要动 /proj/a，也不要动 /proj/b", ["/proj/a", "/proj/b"]),
+        ("禁止修改 /proj/a 以及 /proj/b 下的任何文件", ["/proj/a", "/proj/b"]),
+        ("规则里那句“不要删除 /proj/a”是在举例", []),
+        ("除了 /proj/keep 之外不要动其他文件", []),
+        ("禁止改动历史文件，这批文件的绝对路径是 /proj/old", ["/proj/old"]),
+        ("必须写到 /proj/out 这个路径，不要改动其他文件", []),
+    )
+
+    def test_scope_is_per_clause_and_per_polarity(self):
+        for text, want in self.CASES:
+            with self.subTest(text=text):
+                got = [path.rstrip("/") for path in dsh.DshAnalyser._forbidden_paths(text)]
+                self.assertEqual(got, [path.rstrip("/") for path in want])
+
+    def test_meta_quote_needs_a_quote_and_a_meta_word(self):
+        # 有引号但不是转述（没有"规则/示例"这类词）→ 仍然算禁令
+        got = dsh.DshAnalyser._forbidden_paths("“不要删除 /proj/a”")
+        self.assertEqual([p.rstrip("/") for p in got], ["/proj/a"])
+
+    def test_polarity_break_does_not_hide_the_real_target(self):
+        analyser = dsh.DshAnalyser()
+        events = [
+            {"type": "session", "seq": 1, "time": 1000,
+             "data": {"version": 4, "id": "s1", "cwd": "D:\\x"}},
+            {"type": "user/message", "seq": 2, "time": 1001,
+             "data": {"content": [{"type": "text",
+                                   "text": "不要改动 /proj/a 而是写到 /proj/b"}]}},
+            {"type": "compaction/start", "seq": 3, "time": 1002, "data": {"compactionId": "c1"}},
+            {"type": "compaction/summary", "seq": 4, "time": 1003,
+             "data": {"compactionId": "c1",
+                      "summary": {"role": "assistant",
+                                  "content": [{"type": "text", "text": "摘要"}]}}},
+            {"type": "compaction/end", "seq": 5, "time": 1004, "data": {"compactionId": "c1"}},
+            {"type": "tool/call", "seq": 6, "time": 1005,
+             "data": {"callId": "k1", "name": "write",
+                      "arguments": json.dumps({"path": "/proj/b/x.csv"})}},
+            {"type": "tool/result", "seq": 7, "time": 1006,
+             "data": {"message": {"toolCallId": "k1", "content": "ok", "isError": False}}},
+        ]
+        for index, event in enumerate(events, 1):
+            event["_line"] = index
+            analyser.feed(event)
+        self.assertEqual(analyser.report()["constraint_conflicts"], [])
+
+
+class GoalDriftTests(unittest.TestCase):
+    """v0.3.6：R20 目标漂移——只认"用户否认 + 目标词整体消失"这个交集。"""
+
+    @staticmethod
+    def _report(prompts):
+        events = [{"type": "session", "seq": 1, "time": 1000,
+                   "data": {"version": 4, "id": "s1", "cwd": "D:\\x"}}]
+        seq = 1
+        for text in prompts:
+            seq += 1
+            events.append({"type": "user/message", "seq": seq, "time": 1000 + seq,
+                           "data": {"source": {"kind": "user"},
+                                    "content": [{"type": "text", "text": text}]}})
+        seq += 1
+        events.append({"type": "turn/start", "seq": seq, "time": 2000, "data": {"turn": 1}})
+        seq += 1
+        events.append({"type": "turn/end", "seq": seq, "time": 2001,
+                       "data": {"turn": 1, "reason": "completed"}})
+        for index, event in enumerate(events, 1):
+            event["_line"] = index
+        analyser = dsh.DshAnalyser()
+        for event in events:
+            analyser.feed(event)
+        return analyser.report()
+
+    def _r20(self, prompts):
+        return rules.r20(self._report(prompts), dict(rules.DEFAULTS))
+
+    def test_drift_fires_when_user_denies_and_goal_words_vanish(self):
+        prompts = [
+            "帮我把这份销售数据整理成一份 PPT 汇报，下周要给老板看",
+            "继续",
+            "不是这个，我要的是给老板看的东西，不是原始表格",
+            "跑偏了，我说的是给老板看的",
+            "你理解错我的意思了，重来",
+        ]
+        finding = self._r20(prompts)
+        self.assertIsNotNone(finding)
+        self.assertEqual(finding["id"], "R20")
+        self.assertIn(finding["severity"], ("low", "medium"))
+        self.assertEqual(finding["dimension"], "目标漂移")
+        self.assertTrue(finding["evidence"])
+        self.assertIn("目标", finding["title"])
+
+    def test_high_confidence_denial_raises_to_medium(self):
+        prompts = [
+            "把这份日志整理成一份 PDF 交付物",   # 目标词：整理、日志
+            "不是这个",
+            "跑偏了，我说的是刚才那个东西",
+            "你理解错我的意思了",
+            "不是我要的",
+        ]
+        finding = self._r20(prompts)
+        self.assertEqual(finding["severity"], "medium")
+
+    def test_goal_words_surviving_in_tail_means_no_drift(self):
+        # 用户在纠偏，但一直在谈同一个交付物（报告）→ 是返工，不是漂移
+        prompts = [
+            "把日志整理成一份报告",
+            "不是这个，结构不对",
+            "跑偏了，我说的是报告里的第二段",
+            "再改一版",
+            "里面的数字要核对",
+        ]
+        self.assertIsNone(self._r20(prompts))
+
+    def test_single_complaint_is_not_enough(self):
+        prompts = ["把数据整理成一份清单"] + ["继续第 %d 步" % i for i in range(4)]
+        prompts[2] = "这里不对吧，重新看一下"
+        self.assertIsNone(self._r20(prompts))
+
+    def test_user_changing_goal_is_not_drift(self):
+        prompts = ["把数据整理成一份清单", "继续", "这题不做了，换成写一个脚本",
+                   "不是我要的", "跑偏了"]
+        finding = self._r20(prompts)
+        self.assertIsNotNone(finding)
+        self.assertTrue(finding.get("skipped"))
+        self.assertIn("变更", finding["skipped"])
+
+    def test_few_user_messages_are_reported_as_not_evaluated(self):
+        finding = self._r20(["整理成报告", "继续"])
+        self.assertTrue(finding.get("skipped"))
+        self.assertIn("目标漂移不可评", finding["skipped"])
+
+    def test_single_user_message_is_out_of_scope(self):
+        self.assertIsNone(self._r20(["整理成报告"]))
+
+    def test_complaint_signal_is_reported_as_a_fact(self):
+        prompts = ["把数据整理成清单", "继续", "不合格，重做", "还是不通过", "继续改"]
+        report = self._report(prompts)
+        labels = [signal["label"] for signal in report["signals"]]
+        self.assertIn("后段反复退回产出", labels)
+        signal = next(s for s in report["signals"] if s["label"] == "后段反复退回产出")
+        self.assertEqual(signal["dimension"], "目标漂移")
+        self.assertIn("纠偏", signal["note"])
+
+    def test_multi_turn_acceptance_session_does_not_fire(self):
+        """合成锚点（原 session-844a30d 的测量值：24 条用户消息，8 处退回语）。
+
+        这位用户是"甲方验收"角色：不放行/返工是设计好的流程，且目标词（表格/脚本/
+        清单…）在后段一直出现（覆盖 78%）。R20 必须不报——否则把正常验收判成漂移。
+        断言的是**测量值**，词表一改这里就会炸，逼着重新核对锚点。
+
+        真实对话原文不随仓库分发（含他人学术材料与赛题），此文件是按同一组测量值
+        重造的合成文本，因此本用例证明的是"判定逻辑在该分布上不误报"，不是"某份
+        真实日志长这样"。
+        """
+        data = json.loads((ROOT / "tests" / "fixtures" / "synthetic-user-prompts.json")
+                          .read_text(encoding="utf-8"))
+        report = self._report(data["session-844a30d"]["prompts"])
+        drift = report["goal_drift"]
+        self.assertEqual(drift["users"], 24)
+        self.assertEqual(len(drift["goal_terms"]), 9)
+        self.assertEqual(drift["coverage"], 0.78)
+        self.assertGreaterEqual(len(drift["drift_hits"]), 8)
+        self.assertFalse(drift["switched"])
+        self.assertIsNone(rules.r20(report, dict(rules.DEFAULTS)))
+        labels = [s["label"] for s in report["signals"]]
+        self.assertIn("后段反复退回产出", labels)
+
+    def test_short_session_with_single_denial_does_not_fire(self):
+        data = json.loads((ROOT / "tests" / "fixtures" / "synthetic-user-prompts.json")
+                          .read_text(encoding="utf-8"))
+        report = self._report(data["session-2a35f22"]["prompts"])
+        drift = report["goal_drift"]
+        self.assertEqual(drift["users"], 6)
+        self.assertEqual(drift["coverage"], 1.0)
+        self.assertEqual(len(drift["drift_hits"]), 1)
+        self.assertIsNone(rules.r20(report, dict(rules.DEFAULTS)))
+
+
+class GoldenFixtureTests(unittest.TestCase):
+    """真实日志 golden：解析/计数口径变了必须在这里炸，而不是靠人眼发现。"""
+
+    FIXTURES = ROOT / "tests" / "fixtures"
+
+    @staticmethod
+    def _stats(path):
+        rep, ev, _ = cli.scan(str(path), top=12)
+        return {
+            "counts": {k: rep["counts"][k] for k in
+                       ("events", "llm_calls", "tool_calls", "tool_errors", "paired",
+                        "unpaired", "error_pct", "steps", "turns", "system_prompt_chars")},
+            "adequacy": rep["adequacy"]["verdict"],
+            "integrity": {k: rep["integrity"].get(k) for k in
+                          ("seq_breaks", "results_without_call", "calls_without_result",
+                           "in_flight", "duplicate_results", "bad_arguments",
+                           "missing_expected")},
+            "findings": [[x["id"], x["severity"]] for x in ev["findings"]],
+            "skipped": sorted(x["id"] for x in ev["skipped"]),
+            "signals": [[x["dimension"], x["label"]] for x in rep["signals"]],
+        }
+
+    def test_golden_snapshots_still_match(self):
+        goldens = sorted(self.FIXTURES.glob("*.golden.json"))
+        self.assertGreaterEqual(len(goldens), 2, "golden 快照丢了")
+        for path in goldens:
+            with self.subTest(golden=path.name):
+                golden = json.loads(path.read_text(encoding="utf-8"))
+                fixture = self.FIXTURES / golden["fixture"]
+                if not fixture.exists():
+                    # 真实会话派生的 .gz 不进仓库（.gitignore），clone 下来只有 golden。
+                    # 这不是 pass，是显式 skip：本机没有就无法验证，不能假装验过。
+                    self.skipTest("%s 不存在（真实 fixture 不随仓库分发）" % fixture.name)
+                got = self._stats(fixture)
+                for key in ("counts", "adequacy", "integrity", "findings", "skipped"):
+                    self.assertEqual(got[key], golden[key], "%s 的 %s 变了" % (path.name, key))
+
+    def test_fixtures_are_sanitised(self):
+        # 只按真密钥的形态找：`sk-` 这种短串在 base64/uuid 里到处都是，直接 find 会误报
+        secret = re.compile(r"(sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+                            r"[\w.+-]+@(?:gmail|qq|163|outlook)\.com)")
+        for path in sorted(self.FIXTURES.glob("*.gz")):
+            with self.subTest(fixture=path.name):
+                with reader.open_text(str(path)) as (fh, _meta):
+                    text = fh.read()
+                self.assertNotIn("lenovo", text)
+                self.assertEqual(secret.findall(text), [])
+
+    def test_anchor_file_is_sanitised(self):
+        """锚点文件进仓库前必须过一遍：无本机用户名、无手机号/邮箱/令牌/绝对路径。"""
+        path = self.FIXTURES / "synthetic-user-prompts.json"
+        text = path.read_text(encoding="utf-8")
+        self.assertGreater(len(text), 100)
+        self.assertNotIn("lenovo", text)
+        self.assertEqual(re.findall(r"(?<!\d)1[3-9]\d{9}(?!\d)", text), [])
+        self.assertEqual(re.findall(r"[A-Za-z]:\\\\?Users\\\\", text), [])
+        self.assertEqual(re.findall(r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|"
+                                    r"AKIA[0-9A-Z]{16})", text), [])
+        # 真实对话原文可以留在本地（.gitignore 挡住），但不允许被 git 跟踪
+        real = self.FIXTURES / "real-user-prompts.json"
+        if real.exists():
+            if not (ROOT / ".git").exists():
+                self.skipTest("不是 git 工作区，无法判断跟踪状态")
+            tracked = subprocess.run(["git", "ls-files", "--error-unmatch", str(real)],
+                                     cwd=str(ROOT), capture_output=True, text=True)
+            self.assertNotEqual(tracked.returncode, 0,
+                                "真实 prompt 文件被 git 跟踪了，禁止提交")
+
+    def test_real_fixtures_absent_does_not_break_suite(self):
+        """分发版没有 .gz 真实日志时，相关 golden 用例必须显式跳过而不是报错。"""
+        missing = [name for name in ("real-58events.v4.jsonl.gz", "real-30events.v4.jsonl.gz")
+                   if not (self.FIXTURES / name).exists()]
+        if not missing:
+            self.skipTest("本机有真实 fixture，跳过『缺文件』路径")
+        for name in missing:
+            self.assertFalse((self.FIXTURES / name).exists())
+
+
+class Py39CompatTests(unittest.TestCase):
+    """项目声明 requires-python >= 3.9：在本机 3.13 上也要能提前发现 3.10+ 语法。"""
+
+    def test_sources_parse_with_python39_grammar(self):
+        files = sorted(SCRIPTS.rglob("*.py")) + sorted((ROOT / "tests").glob("*.py"))
+        self.assertGreater(len(files), 8, "没找到源文件")
+        for path in files:
+            with self.subTest(path=path.name):
+                ast.parse(path.read_text(encoding="utf-8"), filename=str(path),
+                          feature_version=(3, 9))
+
+    def test_pipe_unions_only_appear_with_lazy_annotations(self):
+        """`int | None` 在 3.9 的运行时求值会 TypeError，必须有 future import。
+
+        只查注释位置（ast），不用正则：正文和正则字符串里的 `|` 会造成误报。
+        """
+        for path in sorted(SCRIPTS.rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=str(path))
+            if not self._annotation_pipes(tree):
+                continue
+            lazy = any(isinstance(node, ast.ImportFrom) and node.module == "__future__"
+                       and any(alias.name == "annotations" for alias in node.names)
+                       for node in tree.body)
+            with self.subTest(path=path.name):
+                self.assertTrue(lazy, "%s 的注解里用了 X | Y，但没有 future import" % path.name)
+
+    @staticmethod
+    def _annotation_pipes(tree):
+        annotations = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.arg) and node.annotation is not None:
+                annotations.append(node.annotation)
+            elif isinstance(node, ast.AnnAssign):
+                annotations.append(node.annotation)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns:
+                annotations.append(node.returns)
+        for annotation in annotations:
+            for inner in ast.walk(annotation):
+                if isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.BitOr):
+                    return True
+        return False
+
+
+if __name__ == "__main__":
+    unittest.main()

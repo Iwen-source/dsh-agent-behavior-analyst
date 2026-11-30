@@ -1,0 +1,31 @@
+{
+  "fixture": "real-58events.v4.jsonl.gz",
+  "source": "某真实 DSH 会话（会话 id 与原文不随仓库分发；此处只留计数口径）",
+  "derivation": "只截断自由文本（text/summary/…→200 字符），不动 arguments 等 JSON 负载；用户名替换为 user；system/message 整条保留。除『注入成本』这类按字符计的信号外，counts/integrity/findings 与原始会话逐项一致（已验证）。",
+  "note": "counts/integrity/findings 是硬断言；signals 只作参考（随文案调整）",
+  "counts": {
+    "events": 58,
+    "llm_calls": 5,
+    "tool_calls": 4,
+    "tool_errors": 0,
+    "paired": 4,
+    "unpaired": 0,
+    "error_pct": 0.0,
+    "steps": 5,
+    "turns": 1,
+    "system_prompt_chars": 6314
+  },
+  "adequacy": "ok",
+  "integrity": {
+    "seq_breaks": 0,
+    "results_without_call": 0,
+    "calls_without_result": 0,
+    "in_flight": 0,
+    "duplicate_results": 0,
+    "bad_arguments": 0,
+    "missing_expected": []
+  },
+  "findings": [],
+  "skipped": [],
+  "signals": []
+}

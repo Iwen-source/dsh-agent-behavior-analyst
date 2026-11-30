@@ -184,7 +184,7 @@ total   = prompt + outputTokens
 | 模型重试与中断 | `llm/retry`、`assistant/attempt.stream[].chunk.reason` | error 尝试也要计 |
 | 后台任务 | `job/settled.status` | 只看 failed |
 | 子代理与委派 | `delegation_calls`（spawn/control 分开）+ `--link-subagents` 的 `children` | 子代理是独立文件，见 §6.1 |
-| 用户输入与目标 | `user/message` 的 kind 分类（用户/系统注入/代理消息/附件/压缩摘要） | 只有"用户"类才算意图 |
+| 用户输入与目标 | `user/message` 的 kind 分类（用户/系统注入/代理消息/附件/压缩摘要） | 只有"用户"类才算意图；含目标漂移测量（R20：首条目标词 vs 后段覆盖 + 纠偏语） |
 | 约束清单 | user/developer/system 正文里的约束句 | 表格行、标题、问句已排除 |
 | 并行与串行 | `step` 分组 + 只读工具集 | 只看"连续 ≥4 步各调一次只读" |
 | 错误聚类 | 错误正文归一化 | 不用参数聚类 |

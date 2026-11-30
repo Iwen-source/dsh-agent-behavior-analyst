@@ -23,7 +23,7 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 
 - **DSH v4 原生解析**：直接读 `session.v4.jsonl.zstd`（多帧 zstd 自动解码），按 `callId` 把 `tool/call` 与 `tool/result` 关联，用 `isError` 判定失败，而不是靠关键词猜。
 - **token 口径正确**：`prompt = inputTokens + cacheReadTokens + cacheWriteTokens`，`total = totalTokens`，缓存命中率 = `cacheRead / prompt`。把 `inputTokens` 当上下文规模是这类工具最常见的错（在真实会话上会低估 5 倍）。
-- **规则引擎**：19 条可解释规则（R01–R19）把统计翻译成"结论 + 证据行 + 补丁"，每条都带严重度、置信等级（E1/E2/E3）与验证方式；数据不足时规则显式跳过，不硬造结论。
+- **规则引擎**：20 条可解释规则（R01–R20）把统计翻译成"结论 + 证据行 + 补丁"，每条都带严重度、置信等级（E1/E2/E3）与验证方式；数据不足时规则显式跳过，不硬造结论。
 - **结论先行**：报告第一节就是"最该修的三件事"，后面才是数据表；可疑信号按维度归到"漂移 / 工具 / 上下文 / 提示词 / 协作"。
 - **硬信号 / 软信号分离**：结构化字段（`isError`、`status`、`turn/end.reason`）算硬证据；文本里出现 "error" 字样只算软信号，单独列出，不污染失败率。
 - **PTC 扇出分析**：区分根调用与 `tool/ptc-dispatch` 子调用，统计每次 `run_code` 实际调度了几个子工具——扇出为 1 说明用 PTC 反而不划算。
@@ -94,7 +94,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 ```text
 ## 1. 结论摘要
 
-- 事件 **40** 条，工具调用 **5** 次（失败 4，80.0%），完整轮次 **2**。
+- 事件 **40** 条，工具调用 **5** 次（失败 4，80.0%），轮次 **2**。
 - 峰值上下文 **34800** token（窗口占比 27.2%），缓存命中 **73.0%**。
 - 首条结论：**[R02][high] 同一调用失败后原样重试**
 - 分级统计：高危 1 / 中危 5 / 低危 0；未评估检查项 0 条。
@@ -151,7 +151,8 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | R16 | 两次交互之间静默 ≥ 5 分钟（轮次结束/审批后等待不算） | 漂移 |
 | R17 | 日志完整性异常（坏行/缺配对/seq 回退） | 数据 |
 | R18 | 样本不足（< 20 事件或 < 3 次工具调用） | 数据 |
-| R19 | 压缩后出现违反压缩前**否定型**用户约束的写操作（E1：否定词必须与路径同子句且在前 40 字内，路径前缀命中；Windows/Unix 路径都归一化）；"3 次以上压缩且保留率全为 0"只是辅助信号（E3） | 上下文健康 |
+| R19 | 压缩后出现违反压缩前**否定型**用户约束的写操作（E1：否定词与路径同子句且在路径之前，路径前缀命中；例外句"除了 X 之外"不算；"禁止…，绝对路径是 X"会把禁令带到下一子句；同子句"不要动 /a 而是写到 /b"只报 /a；引号里的规则原文算转述；Windows/Unix 路径都归一化）；"3 次以上压缩且保留率全为 0"只是辅助信号（E3） | 上下文健康 |
+| R20 | 后段用户消息里首条目标词**一条不剩**（覆盖 0%），且 ≥2 处显式纠偏（"不是我要的/跑偏了/不放行"）；用户说"这题不做了/换成别的"算目标变更，跳过。只报交集：后段还提过任一目标词就是返工，不报漂移 | 目标漂移 |
 
 阈值都可以用 `--config` 覆盖（示例见 [`examples/thresholds.json`](examples/thresholds.json)）。
 
@@ -165,7 +166,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | 四、提示词与约束失效 | 忽略禁止项；约束太弱或被覆盖 | `约束候选` / `审批摩擦` / `错误聚类` |
 | 五、子代理协作与委派效率 | 委派指令不清；父代理空等或重做 | `子代理` / `后台任务` / `时间线长间隔` |
 
-加 `--link-subagents` 时，子会话按首行 `parentSession` 关联（不会串号），并汇总"子代理合计耗时 ÷ 父会话墙钟"——占比很低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等。
+加 `--link-subagents` 时，子会话按首行 `parentSession` 关联（不会串号），并汇总"子代理合计耗时 ÷ 父会话墙钟"——占比很低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等；多个子代理并行时耗时区间会重叠，合计可能超过墙钟。首屏的轮次是**父会话自身**的 `turn/start`，括号里才是"含子会话合计"。
 
 详细阈值、常见误判和"证据不足怎么写"在 [`references/diagnosis-playbook.md`](references/diagnosis-playbook.md)；事件字段速查在 [`references/dsh-log-format.md`](references/dsh-log-format.md)。
 
@@ -191,21 +192,32 @@ dsh-agent-behavior-analyst/
 │       ├── model.py               # 事件模型、指纹、错误归一、脱敏引用
 │       ├── dsh.py                 # DSH v4 流式分析器
 │       ├── generic.py             # 通用 JSONL/纯文本回退
-│       ├── rules.py               # R01–R19 规则引擎
+│       ├── rules.py               # R01–R20 规则引擎
 │       ├── render.py              # 结论先行的 markdown / JSON 渲染
 │       └── cli.py                 # 参数、体检清单、自检
 └── tests/
-    └── test_scan.py               # 103 条回归测试
+    ├── fixtures/
+    │   ├── real-58events.v4.jsonl.gz   # 真实会话派生（脱敏+截断，含工具调用）
+    │   ├── real-30events.v4.jsonl.gz   # 真实会话派生（样本不足路径）
+    │   ├── *.golden.json               # 上面两份的计数/结论快照
+    │   ├── synthetic-user-prompts.json # R20 锚点（按真实测量值重造，不含真实原文）
+│   ├── real-*.golden.json         # 计数/结论快照（只有数字）
+    └── test_scan.py               # 132 条回归测试
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v     # 66 tests, 纯标准库
+python -m unittest discover -s tests -v     # 132 tests, 纯标准库
 python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
+python -m ruff check .                      # 需要先 pip install ruff，配置在 pyproject.toml
+
+# 在真实的 3.9 上验一遍（本机默认 3.13，用 uv 拉一个 3.9）
+uv python install 3.9
+uv run --python 3.9 python -B -m unittest discover -s tests
 ```
 
-测试覆盖：约束冲突（正向/否定/Windows 路径/C 盘与 Unix 都覆盖）、父子会话关联（parentSession 优先、不串号）、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、R14 四槽位、半截报告不崩、CJK 表格对齐、章节号连续、--no-timestamp、--list 排序、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离、用户消息来源分类（system-reminder / tool-jobs 通知 / 代理消息都不算用户）、在途调用不算日志损坏、小样本不报缺事件、R16 等待判据。
+测试覆盖：约束冲突（正向/否定/Windows 路径/C 盘与 Unix 都覆盖）、同一子句转正与引号转述、父子会话关联（parentSession 优先、不串号）、多帧 zstd 解码、坏行容错、callId 关联、token 口径、规则阈值与阈值覆盖、R14 四槽位、R20 目标漂移（命中/返工不命中/目标变更/真实验收会话不命中）、真实日志 golden 快照、3.9 语法兼容（ast 按 feature_version 解析 + 联合类型注解必须懒求值；另在 CPython 3.9.25 上实跑全量）、半截报告不崩、CJK 表格对齐、章节号连续、--no-timestamp、--list 排序、CLI 退出码、脱敏不泄露、通用模式硬/软失败分离、用户消息来源分类（system-reminder / tool-jobs 通知 / 代理消息都不算用户）、在途调用不算日志损坏、小样本不报缺事件、R16 等待判据。
 
 扫描自己正在跑的会话时，最后一条 `tool/call` 还没有结果属于"在途"，报告会在"诊断边界"表里单列，不计入日志损坏。
 
@@ -225,6 +237,8 @@ python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
 - 日志被截断时 `tool/result` 可能找不到对应的 `tool/call`，归为未配对而不是猜一个。
 - PTC 子调用与根调用是两套计数，分表呈现，不做加总。
 - 多帧 zstd 依赖外部解码能力；没有 `zstandard` 也没有 Node/zstd CLI 时给出安装指引而不是静默失败。
+- **R20 是低召回规则**：只认"用户口头否认 + 首条目标词整体消失"的交集。25 份真实会话里 0 命中（对照检验：A/B 与 v0.3.5 逐文件结论完全一致），因为那批会话里用户要么全程只发 1–3 条消息，要么一边退回一边仍在谈同一份交付物。这类会话说的是"返工"，不是"漂移"，别硬套 R20。
+- 截断/脱敏过的 fixture 不能用来验证"体积类"规则（R06/R15）：字符数被缩短后阈值天然不触发，这些规则由合成用例覆盖。
 
 ## 隐私提醒
 

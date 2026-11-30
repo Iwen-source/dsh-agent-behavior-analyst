@@ -19,6 +19,9 @@ report*.json
 *.jsonl.zstd
 *.jsonl.gz
 *.zst
+# 真实用户 prompt 原文（含他人学术材料/赛题），只在本地留档；
+# 仓库里分发的是按同组测量值重造的 synthetic-user-prompts.json
+tests/fixtures/real-user-prompts.json
 
 # 编辑器 / 系统
 .DS_Store

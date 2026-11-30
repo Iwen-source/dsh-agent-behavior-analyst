@@ -1,0 +1,49 @@
+{
+  "fixture": "real-30events.v4.jsonl.gz",
+  "source": "某真实 DSH 会话（会话 id 与原文不随仓库分发；此处只留计数口径）",
+  "derivation": "同上；这份专门锁『样本不足』路径（R18 + R01/R13/R16 跳过）。",
+  "note": "counts/integrity/findings 是硬断言；signals 只作参考（随文案调整）",
+  "counts": {
+    "events": 30,
+    "llm_calls": 0,
+    "tool_calls": 0,
+    "tool_errors": 0,
+    "paired": 0,
+    "unpaired": 0,
+    "error_pct": 0.0,
+    "steps": 1,
+    "turns": 1,
+    "system_prompt_chars": 6327
+  },
+  "adequacy": "insufficient",
+  "integrity": {
+    "seq_breaks": 0,
+    "results_without_call": 0,
+    "calls_without_result": 0,
+    "in_flight": 0,
+    "duplicate_results": 0,
+    "bad_arguments": 0,
+    "missing_expected": []
+  },
+  "findings": [
+    [
+      "R18",
+      "low"
+    ]
+  ],
+  "skipped": [
+    "R01",
+    "R13",
+    "R16"
+  ],
+  "signals": [
+    [
+      "工具效率",
+      "模型层重试"
+    ],
+    [
+      "工具效率",
+      "模型层重试"
+    ]
+  ]
+}

@@ -34,6 +34,8 @@ DEFAULTS = {
     "compaction_many": 3,
     "compaction_summary_min": 200,
     "spawn_prompt_min_hits": 2,
+    "goal_drift_min_users": 4,   # 用户消息太少时"后段"没有意义
+    "goal_drift_hits": 2,        # 显式纠偏语出现几次才认
 }
 
 # 每条规则的"根因假设"与"影响"：根因一律是假设（E3，除非规则本身能证明），
@@ -58,6 +60,8 @@ ROOT_CAUSE = {
     "R17": ("日志完整性异常多来自写入中断/版本差异，应先排除再解读任何比例。", "E1"),
     "R18": ("样本不足：事件/调用/轮次低于门槛，任何比例都不可靠。", "E1"),
     "R19": ("压缩摘要没覆盖关键约束，或摘要之后没有把约束重新注入。", "E2"),
+    "R20": ("目标在轮次间被稀释：计划没有落盘、每轮都从对话里重新理解目标，"
+            "或子任务/注入内容把注意力带离交付物。", "E3"),
 }
 IMPACT = {
     "R01": "失败调用直接消耗 token 与时间，失败率高时任务产出明显变慢。",
@@ -79,6 +83,7 @@ IMPACT = {
     "R17": "完整性缺口会让所有比例失真，结论可能整体偏移。",
     "R18": "样本不足时给'策略建议'等于猜，报告可信度受损。",
     "R19": "压缩后丢掉约束，后续轮次可能直接违反最初的要求且无人察觉。",
+    "R20": "漂移不产生报错，只在末尾表现为'做了很多、不是用户要的'，返工成本最高。",
 }
 
 
@@ -380,9 +385,13 @@ def r12(rep, th):
         title = "约束集中在同一份说明书（%d 条）" % spec_group
         detail += "（其中 %d 条来自同一条消息，更像一份任务说明书；这是规格，不是冗余约束）" % spec_group
     patch_text = "按“必须/优先/禁止”三档重写约束，合并同类项，总数控制在 8 条以内。"
+    verify_text = "重跑后用户侧约束 ≤ %d 条" % th["constraint_overload"]
     if spec_group >= 8:
         patch_text = ("把这份较长的任务说明书存成文件（如 REQUIREMENTS.md）并在会话里引用，"
                       "只把当轮必须遵守的 3–5 条放进提示词；不要为了“条数达标”删掉真实需求。")
+        # 说明书本来就不该按条数验收：改了存放方式，不是删需求
+        verify_text = ("重跑后同一份说明书不再逐条注入：已存成文件并只引用当轮 3–5 条"
+                       "（不再按条数验收）")
     return _f("R12", severity, "提示词失效", title,
               detail + "。约束越多，模型越容易选择性遵守；真正的风险是后半程漏掉其中几条，"
               "而不是这些要求本身互相矛盾。"
@@ -390,7 +399,7 @@ def r12(rep, th):
               [_ev(item["line"], "%s（%s）" % (item["text"], item["source"]), item.get("seq"))
                for item in users[:3]],
               {"kind": "prompt", "text": patch_text},
-              "重跑后用户侧约束 ≤ %d 条" % th["constraint_overload"],
+              verify_text,
               confidence="E2")
 
 
@@ -403,7 +412,8 @@ def r13(rep, th):
     """
     serial = rep["serial"]
     if (rep.get("adequacy") or {}).get("verdict") == "insufficient":
-        return None
+        return _f("R13", "medium", "工具效率", "", "", [], {}, "",
+                  skipped="样本不足（工具调用或轮次低于门槛），串行窗口不可评")
     longest = serial.get("longest_readonly_window") or {}
     length = longest.get("length") or 0
     if length < 4:
@@ -493,7 +503,8 @@ def r15(rep, th):
 # ----------------------------------------------------------------- R16 idle
 def r16(rep, th):
     if (rep.get("adequacy") or {}).get("verdict") == "insufficient":
-        return None
+        return _f("R16", "medium", "工具效率", "", "", [], {}, "",
+                  skipped="样本不足（事件数低于门槛），静默间隔不可评")
     gaps = rep.get("gaps") or []
     big = [gap for gap in gaps
            if gap["ms"] >= th["idle_gap_ms"] and not gap.get("resume")
@@ -525,12 +536,21 @@ def r17(rep, th):
         problems.append("缺少事件：%s" % "、".join(integrity["missing_expected"]))
     if not problems:
         return None
+    calls = int((rep.get("counts") or {}).get("tool_calls") or 0)
+    unpaired = int(integrity.get("calls_without_result") or 0)
+    ratio = (unpaired / calls) if calls else 0.0
+    # 1 条缺结果只是噪声；成片缺失（≥2% 或 ≥20 条）会让失败率/重试率整体失真，不能永远排 low
+    severity = "medium" if (ratio >= 0.02 or unpaired >= 20) else "low"
+    detail = "；".join(problems) + "。这些会让“未发生”与“未记录”难以区分"
+    if unpaired:
+        detail += "；未配对占调用 %.0f%%，报告里的比例可能整体偏移" % (ratio * 100)
+    detail += "。"
     first = integrity.get("first_unpaired") or {}
     anchor_ev = (_ev(first.get("line"), "%s：%s" % (first.get("tool") or "调用", problems[0]),
                      first.get("seq"))
                  if first.get("line") else _ev(None, problems[0]))
-    return _f("R17", "low", "数据质量", "日志完整性告警",
-              "；".join(problems) + "。这些不影响已有结论，但会让“未发生”与“未记录”难以区分。",
+    return _f("R17", severity, "数据质量", "日志完整性告警",
+              detail,
               [anchor_ev],
               {"kind": "config", "text": "确认导出的日志包含完整事件流；缺事件的区间不要当作“没有发生”。"},
               "重跑后 R17 不再触发",
@@ -588,8 +608,75 @@ def r19(rep, th):
               confidence="E3")
 
 
+def r20(rep, th):
+    """目标漂移：后段是否还在做用户最初要的东西。
+
+    证据是两条必须同时成立的（都要求用户在**后段自己表达了不满**）：
+      1. 首条用户消息的目标词（修复/报告/脚本…）在后段用户消息里**整体消失**（覆盖 0%）；
+      2. 后段出现显式纠偏语（"不是我要的""跑偏了""不放行"）达到门槛次数。
+    只凭"目标词变少"不报——用户主动换话题（"顺便问个别的"）与模型漂移在词频上
+    长得一样，必须由用户的口头抱怨来区分；只要后段还提过任何一个目标词，就说明
+    用户还在谈同一件事，那是返工（R11/R12 的范围），不是漂移。
+    用户明说 `这题不做了/换成别的` 时是**目标变更**，记为跳过而不是漂移。
+    """
+    drift = rep.get("goal_drift") or {}
+    users = drift.get("users") or 0
+    if users < 2:
+        # 只有 0–1 条用户消息：不存在"前后对照"，规则不适用（不算未评估）
+        return None
+    if users < th["goal_drift_min_users"]:
+        return _f("R20", "low", "目标漂移", "用户消息太少，目标漂移不可评",
+                  "只有 %d 条用户消息（门槛 %d）。前段目标与后段的对照需要至少几条用户消息，"
+                  "否则任何'覆盖/消失'都是噪声。"
+                  % (users, th["goal_drift_min_users"]),
+                  [],
+                  {"kind": "config",
+                   "text": "要么换更长的会话复盘，要么按 R11 看'用户重复交代'这条独立信号。"},
+                  "换更长的会话后重跑",
+                  confidence="E1",
+                  skipped="用户消息 < %d 条，目标漂移不可评" % th["goal_drift_min_users"])
+    goals = drift.get("goal_terms") or []
+    if not goals:
+        # 用户全程没提交付物（纯提问/闲聊）：规则不适用，不算"未评估"
+        return None
+    if drift.get("switched"):
+        return _f("R20", "low", "目标漂移", "用户中途变更了目标（不算漂移）",
+                  "首条目标词：%s；但后段出现了“改成/换成/算了”这类换目标的说法，"
+                  "属于需求变更，不判漂移。" % "、".join(goals),
+                  [],
+                  {"kind": "prompt",
+                   "text": "目标变更时把旧目标从计划里划掉并写一行新目标，避免两套目标并行。"},
+                  "重跑后计划文件里只剩一套当前目标",
+                  confidence="E1",
+                  skipped="用户在后段主动变更了目标（这题不做了/换成别的），不判漂移")
+    hits = drift.get("drift_hits") or []
+    coverage = drift.get("coverage")
+    # coverage 必须是 0：只掉一部分不算"目标消失"。三分之一、三分之二这种中间值
+    # 在真实会话里几乎全是"用户还在谈同一个交付物，只是换了说法"，报出来就是假阳性。
+    if coverage is None or coverage > 0 or len(hits) < th["goal_drift_hits"]:
+        return None
+    severity = "medium" if len(hits) >= th["goal_drift_hits"] + 1 else "low"
+    evidence = [_ev(drift.get("first_line"),
+                    "最初目标（含 %s）：%s" % ("、".join(goals), drift.get("first_text") or ""),
+                    drift.get("first_seq"))]
+    evidence += [_ev(hit.get("line"), "后段纠偏「%s」：%s" % (hit["term"], hit["text"]),
+                     hit.get("seq")) for hit in hits[:3]]
+    return _f("R20", severity, "目标漂移", "后段偏离最初目标（用户已在后段纠偏）",
+              "最初目标词 %s 在后段 %d 条用户消息里**一条都没再出现**（覆盖 0%%），"
+              "同时后段出现 %d 处显式纠偏。这是'用户被迫把话拉回来'的可证伪痕迹，"
+              "不是'任务本来就分几步'——分步执行时目标词仍会出现在用户的验收话里。"
+              % ("、".join(goals), drift.get("tail_count") or 0, len(hits)),
+              evidence,
+              {"kind": "prompt",
+               "text": "开工前把目标写成一行'交付物 + 验收判据'并落盘（如 PLAN.md），"
+                       "每轮开头复述这一行；用户改口时先确认'是否替换原目标'，再动手。"},
+              "重跑后末段用户消息不再出现“不是我要的/跑偏了”这类纠偏，"
+              "且计划文件里的目标行与实际产出对得上",
+              confidence="E2")
+
+
 RULES = (r01, r02, r03, r04, r05, r06, r07, r08, r09, r10,
-         r11, r12, r13, r14, r15, r16, r17, r18, r19)
+         r11, r12, r13, r14, r15, r16, r17, r18, r19, r20)
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 
@@ -608,6 +695,7 @@ _REP_KEYS = {
     "signals": [], "serial": {}, "usage": {}, "ptc": {}, "integrity": {},
     "adequacy": {}, "turn_reasons": {}, "signals_detail": [],
     "compaction_risks": [], "constraint_conflicts": [],
+    "goal_drift": {},
 }
 
 

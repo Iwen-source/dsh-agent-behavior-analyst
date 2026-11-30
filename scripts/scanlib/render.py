@@ -103,14 +103,18 @@ def _header(rep, meta, no_timestamp=False):
 
 
 def _turns_label(rep):
-    """--link-subagents 时 counts 是父子合计，报告首屏必须说清是哪个数。"""
+    """--link-subagents 时首屏要说清：主数字是父会话自身，括号里才含子会话。"""
     delegation = rep.get("delegation") or {}
+    counts_turns = rep["counts"]["turns"]
     if rep.get("children"):
         parent_turns = delegation.get("turns")
+        total = delegation.get("turns_total")
+        if total is None:  # 兼容旧 JSON：父轮次 + 子轮次，而不是相减
+            total = int(parent_turns or 0) + int(delegation.get("child_turns") or 0)
         if not parent_turns:
-            return "—", "（父会话自身未记 turn/start；含子会话共 %d）" % rep["counts"]["turns"]
-        return str(parent_turns), "（父会话；含子会话共 %d）" % rep["counts"]["turns"]
-    return str(rep["counts"]["turns"]), ""
+            return "—", "（父会话自身未记 turn/start；含子会话共 %d）" % total
+        return str(parent_turns), "（父会话；含子会话共 %d）" % total
+    return str(counts_turns), ""
 
 
 def _verdict(rep, evaluation):
@@ -329,7 +333,8 @@ def _subagents(rep):
             pct = delegation.get("child_time_pct")
             parts.append("> 子代理合计耗时 %s 秒；父会话墙钟 %s 秒%s。"
                          "这个比值回答的是“父代理是不是在等子代理”——"
-                         "占比低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等。"
+                         "占比低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等；"
+                         "多个子代理并行时耗时区间会重叠，合计可能超过墙钟。"
                          % (delegation.get("child_time_s"),
                             "—" if delegation.get("parent_span_s") is None else delegation.get("parent_span_s"),
                             "" if pct is None else "（占 %s%%）" % pct))
@@ -371,6 +376,27 @@ def _users(rep):
             ["首见行", "再次行", "相似度"],
             [["L%s" % item["from_line"], "L%s" % item["to_line"], "%.2f" % item["similarity"]]
              for item in rep["user_repeats"]], ["l", "l", "r"])
+    drift = rep.get("goal_drift") or {}
+    if drift.get("goal_terms"):
+        coverage = drift.get("coverage")
+        hits = drift.get("drift_hits") or []
+        terms = list(dict.fromkeys(hit["term"] for hit in hits))
+        rows = [
+            ["最初目标词（L%s）" % (drift.get("first_line") or "—"),
+             "、".join(drift["goal_terms"])],
+            ["对照窗口", "第 %s–%s 条用户消息（共 %s 条；取第 1 条之后的后 2/3，"
+                        "不按整段平均）" % (
+                            drift.get("tail_from") or "—", drift.get("users") or "—",
+                            drift.get("tail_count") or 0)],
+            ["对照段覆盖", "—" if coverage is None else "%.0f%%" % (coverage * 100)],
+            ["后段纠偏语", "%d 处%s" % (len(hits),
+                                        "（%s）" % "、".join(terms[:4]) if terms else "")],
+            ["目标是否被用户改掉", "是（说了不做/换成别的，不判漂移）"
+             if drift.get("switched") else "否"],
+        ]
+        body += ("\n\n**目标漂移测量（R20）**：目标词只是线索，"
+                 "\"覆盖下降\"必须叠加用户自己的纠偏话才算漂移。\n\n"
+                 + table(["项", "值"], rows, ["l", "l"]))
     return body
 
 

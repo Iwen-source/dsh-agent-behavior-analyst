@@ -44,6 +44,11 @@ def resolve_dir_source(path):
         if candidate.is_file():
             return str(candidate)
     found = sorted(Path(path).glob("*.jsonl*")) + sorted(Path(path).glob("*.json"))
+    if len(found) > 1:
+        names = "、".join(item.name for item in found[:8])
+        raise ScanError("目录里有 %d 份候选日志，无法确定扫哪一份：%s。"
+                        "请指定其中一个文件，或先用 --list 看各会话概况"
+                        % (len(found), names))
     if found:
         return str(found[0])
     raise ScanError("目录里没有会话文件：%s（用 --list 看目录，或指定到 session.v4.jsonl.zstd）" % path)
@@ -94,7 +99,12 @@ def scan(src, top=12, thresholds=None, children=None, link=False):
             report["delegation"]["parent_span_s"] = span
             report["delegation"]["child_time_pct"] = round(100.0 * total / span, 1) if span else None
             child_turns = sum(int(row.get("turns") or 0) for row in children)
-            report["delegation"]["turns"] = max(0, report["counts"]["turns"] - child_turns)
+            # 父会话的 counts 只统计本文件里的事件，子代理是独立文件，不能从里面减。
+            # 减法会把“父 1 轮 + 子 6 轮”报成“父会话没记 turn/start”。
+            parent_turns = int(report["counts"]["turns"])
+            report["delegation"]["turns"] = parent_turns
+            report["delegation"]["child_turns"] = child_turns
+            report["delegation"]["turns_total"] = parent_turns + child_turns
             if not children:
                 report["delegation"]["link_note"] = (
                     "同目录下没有找到子会话文件（没有首行 parentSession 指向本会话的会话）。"
@@ -152,7 +162,7 @@ def check(src, mask=False):
     integrity = report.get("integrity") or {}
     rows = [
         ["文件", mask_path(meta["path"]) if mask else meta["path"]],
-        ["大小", human_bytes(meta["bytes"])],
+        ["大小", "—" if str(src) == "-" else human_bytes(meta["bytes"])],
         ["解码", meta.get("decoder")],
         ["语法", meta.get("syntax")],
         ["格式", report["format"]],
@@ -394,6 +404,24 @@ def link_children(path, report):
     return children
 
 
+def _need_number(key, value):
+    """校验一个阈值：数字类型 + 合理范围（比例 0–1、计数/毫秒正整数）。"""
+    default = DEFAULTS[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ScanError("配置项 %s 需要数字，收到 %s（%s）"
+                        % (key, json.dumps(value, ensure_ascii=False)[:40], type(value).__name__))
+    if isinstance(default, float):
+        number = float(value)
+        if not 0 <= number <= 1:
+            raise ScanError("配置项 %s 是比例，取值应在 [0, 1] 之间（60%% 写成 0.6），收到 %r"
+                            % (key, value))
+        return number
+    number = int(value)
+    if number != value or number <= 0:
+        raise ScanError("配置项 %s 需要正整数，收到 %r" % (key, value))
+    return number
+
+
 def load_config(path):
     if not path:
         return {}
@@ -413,6 +441,22 @@ def load_config(path):
         raise ScanError(
             "配置文件里有未知阈值：%s\n可用键：%s"
             % (", ".join(sorted(unknown)), ", ".join(sorted(DEFAULTS))))
+    for key in [item for item in data if item in DEFAULTS]:
+        data[key] = _need_number(key, data[key])
+    if "top" in data:
+        top = data["top"]
+        if isinstance(top, bool) or not isinstance(top, int) or top < 1:
+            raise ScanError("配置项 top 需要 ≥1 的整数，收到 %r" % (top,))
+    thresholds = data.get("thresholds")
+    if thresholds is not None:
+        if not isinstance(thresholds, dict):
+            raise ScanError("thresholds 需要 JSON 对象，例如 {\"context_pct_medium\": 0.5}")
+        unknown = [key for key in thresholds if key not in DEFAULTS and not key.startswith("_")]
+        if unknown:
+            raise ScanError("thresholds 里有未知阈值：%s" % ", ".join(sorted(unknown)))
+        for key in list(thresholds):
+            if key in DEFAULTS:
+                thresholds[key] = _need_number(key, thresholds[key])
     return data
 
 
@@ -503,6 +547,9 @@ def main(argv=None):
             if not text.endswith("\n"):
                 sys.stdout.write("\n")
         return code
+    except TypeError as exc:
+        sys.stderr.write("出错：数据类型不对（%s）。请检查 --config 里的阈值是否为数字\n" % exc)
+        return 1
     except (OSError, RuntimeError, ValueError) as exc:
         sys.stderr.write("出错：%s\n" % exc)
         return 1

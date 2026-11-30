@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dsh-agent-behavior-analyst"
-version = "0.3.4"
+version = "0.3.6"
 description = "Diagnose AI agent session logs (DeepSeek Harness v4, or generic JSONL) for goal drift, wasted retries, tool inefficiency, context decay and constraint loss — with evidence-anchored fixes."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -51,3 +51,16 @@ packages = ["scanlib"]
 
 [tool.setuptools.package-data]
 scanlib = ["py.typed"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+# E501 关掉：正文是中文，按语义断行比硬折到 120 列好读；行长在 review 时看 diff 把关。
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# tests 里先 sys.path.insert 再 import scanlib，这是刻意的加载顺序。
+"tests/*" = ["E402"]
