@@ -15,7 +15,6 @@ from __future__ import annotations
 import gzip
 import io
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -109,8 +108,25 @@ def _zstd_via_zstandard(raw: bytes):
             return None
 
 
+def _decompressor_paths(program: str):
+    """Resolve decompressor binaries from absolute PATH entries outside the working directory."""
+    names = (program + ".exe",) if os.name == "nt" else (program, program + ".exe")
+    current_directory = Path(os.path.realpath(os.curdir))
+    directories = []
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if directory.is_absolute() and Path(os.path.realpath(directory)) != current_directory:
+            directories.append(directory)
+    for name in names:
+        for directory in directories:
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                yield str(candidate)
+                break
+
+
 def _zstd_via_node(raw: bytes):
-    node = shutil.which("node") or shutil.which("node.exe")
+    node = next(_decompressor_paths("node"), None)
     if not node:
         return None
     try:
@@ -126,18 +142,15 @@ def _zstd_via_node(raw: bytes):
 
 
 def _zstd_via_cli(raw: bytes):
-    for argv in (["zstd", "-d", "-c"], ["zstd.exe", "-d", "-c"]):
-        exe = shutil.which(argv[0])
-        if not exe:
-            continue
+    for exe in _decompressor_paths("zstd"):
         try:
             proc = subprocess.run([exe, "-d", "-c"], input=raw,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-        except Exception:
-            continue
-        if proc.returncode == 0 and proc.stdout:
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0 and proc.stdout:
             return proc.stdout
-    seven = shutil.which("7z") or shutil.which("7z.exe")
+    seven = next(_decompressor_paths("7z"), None)
     if seven:
         tmp = None
         try:
