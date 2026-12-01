@@ -20,7 +20,7 @@ from .dsh import DshAnalyser
 from .generic import analyse_generic
 from .model import event_meta, iter_events, looks_like_dsh
 from .reader import open_text
-from .redact import redact_str
+from .redact import redact, redact_str
 from .render import human_bytes, render_json, render_markdown, table
 from .rules import DEFAULTS, evaluate
 
@@ -54,7 +54,7 @@ def resolve_dir_source(path):
     raise ScanError("目录里没有会话文件：%s（用 --list 看目录，或指定到 session.v4.jsonl.zstd）" % path)
 
 
-def scan(src, top=12, thresholds=None, children=None, link=False):
+def scan(src, top=12, thresholds=None, children=None, link=False, *, mask_credentials=False):
     """Analyse one source. Returns (report, evaluation, meta)."""
     if src != "-" and Path(src).is_dir():
         src = resolve_dir_source(src)
@@ -80,14 +80,15 @@ def scan(src, top=12, thresholds=None, children=None, link=False):
             if len(head) >= DETECT_SAMPLE:
                 break
         if looks_like_dsh(head):
-            analyser = DshAnalyser()
+            analyser = DshAnalyser(mask_credentials=mask_credentials)
             for event in head:
                 analyser.feed(event)
             for event in iterator:
                 analyser.feed(event)
             report = analyser.report(top=top, thresholds=thresholds, children=children)
         else:
-            report = analyse_generic(chain(head, iterator), top=top)
+            report = analyse_generic(chain(head, iterator), top=top,
+                                     mask_credentials=mask_credentials)
     if link:
         try:
             children = link_children(src, report)
@@ -507,6 +508,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.source:
         parser.error("需要指定日志文件、目录或 -（--list 也必须给一个目录）")
+
+    def clean_text(text):
+        text = redact_str(text)
+        return mask_paths(text) if args.redact_paths else text
+
+    json_report = args.format == "json" and not (args.list or args.check)
     try:
         config = load_config(args.config)
         top = int(config.get("top", args.top))
@@ -528,17 +535,19 @@ def main(argv=None):
         else:
             report, evaluation, meta = scan(args.source, top=top,
                                             thresholds=thresholds,
-                                            link=args.link_subagents)
-            if args.format == "json":
+                                            link=args.link_subagents,
+                                            mask_credentials=not args.no_redact)
+            if not args.no_redact:
+                redactor = clean_text if json_report else redact_str
+                report, evaluation, meta = redact((report, evaluation, meta), clean_text=redactor)
+            if json_report:
                 text = render_json(report, evaluation, meta)
             else:
                 text = render_markdown(report, evaluation, meta,
                                        no_timestamp=args.no_timestamp)
             code = 0
-        if not args.no_redact:
-            text = redact_str(text) if isinstance(text, str) else text
-            if args.redact_paths and isinstance(text, str):
-                text = mask_paths(text)
+        if not args.no_redact and not json_report:
+            text = clean_text(text)
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
             sys.stderr.write("已写入 %s（%d 字符）\n" % (args.out, len(text)))

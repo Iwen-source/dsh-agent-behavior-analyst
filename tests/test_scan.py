@@ -577,6 +577,41 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("sk-abcdefghijklmnop", text)
             self.assertNotIn("a.b@corp.com", text)
 
+    def test_report_masks_credential_arguments(self):
+        secret = "fixture-only-private-value"
+        fake_pat = "github_pat_" + "a" * 22 + "_" + "b" * 59
+        arguments = {
+            "auth": {"clientSecret": secret, "label": "visible-label"},
+            "description": fake_pat,
+        }
+        rows = [
+            {"type": "session", "version": 4, "id": "redaction-test", "data": {}},
+            {"type": "tool/call", "seq": 1, "data": {
+                "name": "subagent", "callId": "a", "arguments": arguments,
+            }},
+            {"type": "tool/call", "seq": 2, "data": {
+                "name": "subagent", "callId": "b", "arguments": json.dumps(arguments),
+            }},
+        ]
+        stdin = "\n".join(json.dumps(row) for row in rows) + "\n"
+        for render_format in ("md", "json"):
+            with self.subTest(render_format=render_format):
+                done = run_cli("-", "--format", render_format, stdin=stdin)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("visible-label", done.stdout)
+                self.assertIn("[REDACTED]", done.stdout)
+                self.assertNotIn(secret, done.stdout)
+                self.assertNotIn("github_pat_", done.stdout)
+                if render_format == "json":
+                    report = json.loads(done.stdout)["report"]
+                    self.assertEqual(report["counts"]["tool_calls"], 2)
+                    self.assertEqual(len(report["delegation_calls"]), 2)
+
+                raw = run_cli("-", "--format", render_format, "--no-redact", stdin=stdin)
+                self.assertEqual(raw.returncode, 0, raw.stderr)
+                self.assertIn(secret, raw.stdout)
+                self.assertIn(fake_pat, raw.stdout)
+
 
 class GenericTests(unittest.TestCase):
     def _write(self, folder, rows):
@@ -647,6 +682,14 @@ class RedactTests(unittest.TestCase):
         cleaned = redact.redact(data)
         self.assertNotIn("a.b@corp.com", json.dumps(cleaned))
         self.assertEqual(cleaned["count"], 1)
+
+    def test_redact_masks_nested_and_quoted_credentials(self):
+        data = {"outer": [{"access_token": {"value": "fixture"}, "prompt_tokens": 42}]}
+        expected = {"outer": [{"access_token": "[REDACTED]", "prompt_tokens": 42}]}
+        self.assertEqual(redact.redact(data), expected)
+        self.assertEqual(json.loads(redact.redact(json.dumps(data))), expected)
+        self.assertEqual(redact.redact_str('note "password": "fixture"'),
+                         'note "password": "[REDACTED]"')
 
     def test_clip(self):
         clipped = redact.clip("x" * 500, 10)

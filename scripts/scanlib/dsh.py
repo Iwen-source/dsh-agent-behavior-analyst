@@ -24,7 +24,7 @@ import re
 from collections import Counter, defaultdict
 
 from .model import event_meta, fingerprint, norm_error, text_of_content
-from .redact import clip
+from .redact import clip, redact, redact_credentials
 from .rules import DEFAULTS
 
 IDLE_GAP_MS = 60_000
@@ -221,7 +221,8 @@ def _pair_sort_key(pair):
 
 
 class DshAnalyser:
-    def __init__(self):
+    def __init__(self, *, mask_credentials=False):
+        self.mask_credentials = mask_credentials
         self.counts = Counter()
         self.event_types = Counter()
         self.session = {}
@@ -334,14 +335,17 @@ class DshAnalyser:
     def _h_tool_call(self, data, line, seq, ts, turn):
         name = str(_key(data.get("name"), "?"))
         args = data.get("arguments")
-        if isinstance(args, str):
-            args_text = args
+        fp = fingerprint(name, args)
+        displayed_args = args
+        if self.mask_credentials:
+            displayed_args = redact(args, clean_text=redact_credentials)
+        if isinstance(displayed_args, str):
+            args_text = displayed_args
         else:
             try:
-                args_text = json.dumps(args, ensure_ascii=False)
+                args_text = json.dumps(displayed_args, ensure_ascii=False)
             except (TypeError, ValueError):
-                args_text = str(args)
-        fp = fingerprint(name, args)
+                args_text = str(displayed_args)
         bad_args = False
         if isinstance(args, str) and args.strip().startswith(("{", "[")):
             try:
