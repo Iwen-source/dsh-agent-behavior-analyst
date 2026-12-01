@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from itertools import chain
 
 TYPE_KEYS = {"type", "event_type", "eventtype", "event", "kind", "phase", "event_name"}
 TOOL_KEYS = {"tool", "tool_name", "toolname", "function_name", "functionname", "recipient_name"}
@@ -23,6 +24,12 @@ LLM_TYPES = ("llm", "assistant", "model", "response", "message", "completion")
 TOOL_ROLES = ("tool", "function", "tool_result", "toolresult")
 
 TEXT_EVENT = "text"
+MAX_EVENT_LINE_CHARS = 32 * 1024 * 1024
+MAX_JSON_DOCUMENT_CHARS = 64 * 1024 * 1024
+
+
+class EventInputLimitError(ValueError):
+    """The event parser reached its line or whole-document read limit."""
 
 
 def sift(obj, depth=0):
@@ -64,7 +71,9 @@ def event_meta(ev):
     data = ev.get("data")
     if not isinstance(data, dict):
         data = ev
-    seq = ev.get("seq") if isinstance(ev.get("seq"), int) else None
+    seq = ev.get("seq")
+    if type(seq) is not int:
+        seq = None
     ts = ev.get("time") or ev.get("timestamp") or ev.get("ts")
     if isinstance(ts, float):
         ts = int(ts * 1000) if ts < 1e11 else int(ts)
@@ -81,116 +90,117 @@ def _psv(value):
 
 
 def _unwrap_object(obj):
-    """If ``obj`` is a wrapper like {"events": [...]}, return the list."""
+    """If ``obj`` is a wrapper like {"events": [...]}, return its key and list."""
     if not isinstance(obj, dict) or "type" in obj:
         return None
-    for key in ("events", "messages", "items", "trace", "log", "records"):
+    if any(key.lower() in TYPE_KEYS or key.lower() in ROLE_KEYS for key in obj):
+        return None
+    for key in ("events", "messages", "items", "trace", "log", "records", "data"):
         value = obj.get(key)
-        if isinstance(value, list) and value and isinstance(value[0], dict):
-            return value
+        if isinstance(value, list):
+            return key, value
     return None
 
 
-def iter_events(fh, meta=None):
-    """Yield events (dicts with ``_line``) from a text stream.
+def _numbered_lines(fh):
+    for line_no, line in enumerate(iter(lambda: fh.readline(MAX_EVENT_LINE_CHARS + 1), ""), 1):
+        if len(line) > MAX_EVENT_LINE_CHARS:
+            raise EventInputLimitError("日志单行超过长度限制")
+        if line.strip():
+            yield line_no, line
 
-    Supports JSON arrays, JSONL, a single JSON object wrapping a list, and
-    plain transcripts (each line becomes a text event).
+
+def _read_document(fh):
+    fh.seek(0)
+    body = fh.read(MAX_JSON_DOCUMENT_CHARS + 1)
+    if len(body) > MAX_JSON_DOCUMENT_CHARS:
+        raise EventInputLimitError("JSON 日志文档超过长度限制")
+    return _psv(body)
+
+
+def _container_events(items, line=None):
+    for ordinal, item in enumerate(items, 1):
+        if isinstance(item, dict):
+            item["_line"] = ordinal if line is None else line
+            item["_ordinal"] = ordinal
+            yield item
+
+
+def _jsonl_events(records, meta):
+    meta["syntax"] = "jsonl"
+    meta["bad_lines"] = 0
+    for line_no, obj in records:
+        wrapper = _unwrap_object(obj)
+        if wrapper is not None:
+            yield from _container_events(wrapper[1], line_no)
+        elif isinstance(obj, list):
+            yield from _container_events(obj, line_no)
+        elif isinstance(obj, dict):
+            obj["_line"] = line_no
+            obj.pop("_ordinal", None)
+            yield obj
+        elif obj is None:
+            meta["bad_lines"] += 1
+
+
+def iter_events(fh, meta=None):
+    """Yield events with parser-owned `_line` and optional `_ordinal` anchors.
+
+    JSONL and transcripts use physical lines. For a whole JSON container,
+    `_line` uses the 1-based array ordinal. A batch on one JSONL line carries
+    both its physical line and the element's 1-based `_ordinal`.
     """
     meta = meta if meta is not None else {}
-    head = fh.read(1)
-    while head and head.isspace():
-        head = fh.read(1)
-    if not head:
+    fh.seek(0)
+    lines = _numbered_lines(fh)
+    first = next(lines, None)
+    if first is None:
         meta["syntax"] = "empty"
         return
-    fh.seek(0)
 
-    if head == "[":
-        try:
-            data = json.loads(fh.read())
-        except Exception:
-            meta["syntax"] = "text"
-            meta["json_error"] = "array parse failed"
-            fh.seek(0)
-            yield from _text_events(fh, meta)
+    first_no, first_line = first
+    head = first_line.lstrip()[0]
+    obj = _psv(first_line) if head in "[{" else None
+    wrapper = _unwrap_object(obj)
+    if isinstance(obj, (dict, list)):
+        if wrapper is not None or isinstance(obj, list):
+            next_line = next(lines, None)
+            if next_line is None:
+                if len(first_line) > MAX_JSON_DOCUMENT_CHARS:
+                    raise EventInputLimitError("JSON 日志文档超过长度限制")
+                meta["syntax"] = "json-object" if wrapper is not None else "json-array"
+                yield from _container_events(wrapper[1] if wrapper is not None else obj)
+                return
+            lines = chain((next_line,), lines)
+        records = ((line_no, _psv(line)) for line_no, line in lines)
+        yield from _jsonl_events(chain(((first_no, obj),), records), meta)
+        return
+
+    if head in "[{":
+        obj = _read_document(fh)
+        wrapper = _unwrap_object(obj)
+        if wrapper is not None:
+            key, items = wrapper
+            meta["syntax"] = "json-object:%s" % key
+            yield from _container_events(items)
             return
-        meta["syntax"] = "json-array"
-        for i, item in enumerate(data, 1):
-            if isinstance(item, dict):
-                item = dict(item)
-                item.setdefault("_line", i)
-                yield item
+        if isinstance(obj, list):
+            meta["syntax"] = "json-array"
+            yield from _container_events(obj)
+            return
+        if head == "[":
+            meta["json_error"] = "array parse failed"
 
-    else:
-        first_line = fh.readline()
-        first = _psv(first_line.strip()) if first_line.strip().startswith("{") else None
-        if isinstance(first, dict):
-            meta["syntax"] = "jsonl"
-            meta["bad_lines"] = 0
-            line_no = 1
-            obj = first
-            # 单行 JSON 对象也可能是 {"events": [...]} 这种包装体，先拆一层。
-            unwrapped = _unwrap_object(obj)
-            if unwrapped is not None:
-                meta["syntax"] = "json-object"
-                for i, item in enumerate(unwrapped, 1):
-                    if isinstance(item, dict):
-                        item = dict(item)
-                        item.setdefault("_line", i)
-                        yield item
-                obj = None
-            while True:
-                if obj is not None:
-                    if isinstance(obj, dict):
-                        obj.setdefault("_line", line_no)
-                        yield obj
-                    elif isinstance(obj, list):
-                        for item in obj:
-                            if isinstance(item, dict):
-                                item = dict(item)
-                                item.setdefault("_line", line_no)
-                                yield item
-                line_no += 1
-                line = fh.readline()
-                while line and not line.strip():
-                    line_no += 1
-                    line = fh.readline()
-                if not line:
-                    break
-                obj = _psv(line.strip())
-                if obj is None:
-                    meta["bad_lines"] = meta.get("bad_lines", 0) + 1
-        else:
-            rest = fh.read()
-            whole = first_line + rest
-            parsed = None
-            try:
-                parsed = json.loads(whole)
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                for key in ("events", "messages", "data", "items", "trace", "log", "records"):
-                    if isinstance(parsed.get(key), list):
-                        meta["syntax"] = "json-object:%s" % key
-                        for i, item in enumerate(parsed[key], 1):
-                            if isinstance(item, dict):
-                                item = dict(item)
-                                item.setdefault("_line", i)
-                                yield item
-                        return
-            meta["syntax"] = "text"
-            fh.seek(0)
-            yield from _text_events(fh, meta)
+    meta["syntax"] = "text"
+    fh.seek(0)
+    yield from _text_events(fh, meta)
 
 
 def _text_events(fh, meta):
     meta.setdefault("text_lines", 0)
     meta.setdefault("bad_lines", 0)
-    for line_no, line in enumerate(fh, 1):
+    for line_no, line in _numbered_lines(fh):
         text = line.rstrip("\r\n")
-        if not text.strip():
-            continue
         stripped = text.strip()
         if stripped[:1] in "{[":
             # 看着像 JSON 却解析失败：这是格式问题，不是正文，必须计数而不是静默吞掉。

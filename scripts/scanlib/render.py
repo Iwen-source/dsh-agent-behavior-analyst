@@ -12,6 +12,15 @@ WIDE = re.compile(r"[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-
                   r"\uff00-\uff60\uffe0-\uffe6\U00020000-\U0003fffd]")
 
 
+# Escape report values without changing the Markdown used by the renderer itself.
+_MARKDOWN_CONTROL = re.compile(r"[<>&`*~|]|(?<!\w)_|_(?!\w)|(?<=\])[\[(]")
+
+
+def _markdown_text(value):
+    line = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", " ".join(str(value).splitlines()))
+    return _MARKDOWN_CONTROL.sub(lambda match: "&#%d;" % ord(match[0]), line)
+
+
 def _width(text):
     return sum(2 if WIDE.match(char) else 1 for char in str(text))
 
@@ -26,7 +35,7 @@ def table(headers, rows, aligns=None):
     if not rows:
         return "（无数据）"
     # 单元格写 None 会变成字面量 "None"，读者会以为是日志里的值；统一成 "—"。
-    rows = [["—" if cell is None else cell for cell in row] for row in rows]
+    rows = [["—" if cell is None else _markdown_text(cell) for cell in row] for row in rows]
     aligns = aligns or ["l"] * len(headers)
     widths = [max(4, _width(header)) for header in headers]
     for row in rows:
@@ -78,21 +87,21 @@ def _fmt_ms(value):
 def _header(rep, meta, no_timestamp=False):
     session = rep.get("session") or {}
     model = rep.get("model") or {}
-    source = meta.get("path") or meta.get("source") or "-"
+    source = _markdown_text(meta.get("path") or meta.get("source") or "-")
     lines = [
         "# Agent 行为诊断报告",
         "",
         "| 项 | 值 |",
         "|---|---|",
-        "| 日志 | `%s` |" % source,
+        "| 日志 | %s |" % source,
         "| 大小 / 事件 | %s / %d |" % (human_bytes(meta["bytes"]) if meta.get("bytes") else "—",
                                        rep["counts"]["events"]),
-        "| 格式识别 | %s（%s） |" % (rep["format"], meta.get("syntax") or "未知"),
-        "| 解码 | %s |" % meta.get("decoder", "-"),
-        "| 会话 | %s |" % (session.get("id") or "-"),
-        "| 模型 / 窗口 | %s / %s |" % (model.get("name") or "-",
+        "| 格式识别 | %s（%s） |" % (_markdown_text(rep["format"]), _markdown_text(meta.get("syntax") or "未知")),
+        "| 解码 | %s |" % _markdown_text(meta.get("decoder", "-")),
+        "| 会话 | %s |" % _markdown_text(session.get("id") or "-"),
+        "| 模型 / 窗口 | %s / %s |" % (_markdown_text(model.get("name") or "-"),
                                      ("%d" % model["context_window"]) if model.get("context_window") else "-"),
-        "| 生成时间 | %s |" % _fmt_ms(session.get("created_at")),
+        "| 生成时间 | %s |" % _markdown_text(_fmt_ms(session.get("created_at"))),
         *([] if no_timestamp else [
             "| 扫描时间 | %s |" % (meta.get("generated_at") or "-"),
             "| 耗时 | %.2f s |" % meta.get("elapsed_s", 0.0),
@@ -137,7 +146,8 @@ def _verdict(rep, evaluation):
                               usage.get("hit_pct")))
     if findings:
         top = findings[0]
-        bullets.append("- 首条结论：**[%s][%s] %s**" % (top["id"], top["severity"], top["title"]))
+        bullets.append("- 首条结论：**[%s][%s] %s**"
+                       % (top["id"], top["severity"], _markdown_text(top["title"])))
     else:
         bullets.append("- 规则未命中任何高置信问题；仍需人工抽查“工具结果原文”（见数据缺口）。")
     bullets.append("- 分级统计：高危 %d / 中危 %d / 低危 %d；未评估检查项 %d 条。"
@@ -166,7 +176,7 @@ def _boundary(rep, evaluation):
             for item in evaluation["skipped"])
     if evaluation.get("rule_errors"):
         body += ("\n\n**规则内部错误（报告可能漏项，请附带这段反馈）**：\n"
-                 + "\n".join("- `%s`：%s" % (item["rule"], item["error"])
+                 + "\n".join("- `%s`：%s" % (item["rule"], _markdown_text(item["error"]))
                              for item in evaluation["rule_errors"]))
     return body
 
@@ -248,7 +258,9 @@ def _turns(rep, top):
     body = table(["轮", "步骤", "工具", "峰值 prompt", "结束原因", "时长(s)"], rows,
                  ["r", "r", "r", "r", "l", "r"])
     if rep.get("turn_reasons"):
-        body += "\n\n结束原因分布：" + "、".join("%s×%d" % pair for pair in rep["turn_reasons"].items())
+        body += "\n\n结束原因分布：" + "、".join(
+            "%s×%d" % (_markdown_text(reason), count) for reason, count in rep["turn_reasons"].items()
+        )
     waiting = rep["counts"].get("waiting_gaps") or 0
     if waiting:
         body += ("\n\n> 另有 %d 段静默出现在轮次结束/审批之后，属于等待下一轮或等待人工，"
@@ -320,8 +332,8 @@ def _subagents(rep):
             ["会话", "标签", "模式", "关联依据", "轮次", "工具", "失败", "耗时", "距父会话开始"],
             [[item["session"][:16], clip(item.get("label") or "—", 22),
               item.get("mode") or "—",
-              {"parentSession": "parentSession", "label": "提示词里出现标签",
-               "time": "首事件与发起时间相邻"}.get(item["matched"], item["matched"]),
+              {"parentSession": "parentSession", "label": "推断：提示词里出现标签",
+               "time": "推断：首事件与发起时间相邻"}.get(item["matched"], item["matched"]),
               item.get("turns", "—"), item.get("tool_calls", "—"),
               item.get("tool_errors", "—"),
               "—" if item.get("duration_s") is None else "%.0f 秒" % item["duration_s"],
@@ -338,17 +350,15 @@ def _subagents(rep):
                          % (delegation.get("child_time_s"),
                             "—" if delegation.get("parent_span_s") is None else delegation.get("parent_span_s"),
                             "" if pct is None else "（占 %s%%）" % pct))
-        parts.append("> 关联优先级：**子会话首行 `parentSession`** > 提示词里出现标签 > 首事件与发起时间相邻（±5 分钟）。"
-                     "不同部署记法不同：有的把子代理写成**独立日志文件**（首行 `parentSession` 指向父会话），"
-                     "有的只在父会话里记 `subagent/descriptor` 与 `job/settled`。"
-                     "用 `parentSession` 关联的不会串号（同 workspace 并发父会话也安全）；"
-                     "关联不上时按“本文件内事件”评估，不要据此判断“委派没落地”。")
+        parts.append("> 子会话记录了 `parentSession` 时，仅接受与当前父会话匹配的记录。"
+                     "其他关联根据标签或时间推断（±5 分钟），需要复核。"
+                     "关联不上时，按本文件内的 `subagent/descriptor` 与 `job/settled` 等事件评估。")
     elif rep.get("delegation_calls"):
         parts.append("（本文件内无子代理事件；若部署把子代理写成独立日志文件，"
                      "可用 --link-subagents 关联）")
     delegation = rep.get("delegation") or {}
     if not children and delegation.get("link_note"):
-        parts.append("> " + delegation["link_note"])
+        parts.append("> " + _markdown_text(delegation["link_note"]))
     if rep.get("delegation_calls"):
         parts.append("委派调用：\n\n" + table(
             ["行", "工具", "类型", "参数摘录"],
@@ -417,10 +427,11 @@ def _serial(rep):
     ]
     body = table(["项", "次数", "说明"], rows, ["l", "r", "l"])
     if longest:
-        body += ("\n\n最长窗口：`%s` 从 L%s 起连续 %d 步（turn %s step %s → turn %s step %s）。"
-                 % (longest.get("tool", "?"), longest.get("line"), longest.get("length", 0),
-                    longest.get("from_turn"), longest.get("from_step"),
-                    longest.get("to_turn"), longest.get("to_step")))
+        body += ("\n\n最长窗口：%s 从 L%s 起连续 %d 步（turn %s step %s → turn %s step %s）。"
+                 % (_markdown_text(longest.get("tool", "?")), _markdown_text(longest.get("line")),
+                    longest.get("length", 0), _markdown_text(longest.get("from_turn")),
+                    _markdown_text(longest.get("from_step")), _markdown_text(longest.get("to_turn")),
+                    _markdown_text(longest.get("to_step"))))
     if rep["serial"]["examples"]:
         body += "\n\n相邻同名样例：\n\n" + table(
             ["行", "工具"], [[item["line"], item["name"]] for item in rep["serial"]["examples"]],
@@ -447,31 +458,31 @@ def _findings(evaluation):
         return "（规则未产出结论）"
     blocks = []
     for finding in evaluation["findings"]:
-        lines = ["### [%s][%s] %s" % (finding["id"], finding["severity"], finding["title"]),
+        lines = ["### [%s][%s] %s" % (finding["id"], finding["severity"], _markdown_text(finding["title"])),
                  ""]
         if finding["detail"]:
-            lines += [finding["detail"], ""]
+            lines += [_markdown_text(finding["detail"]), ""]
         cause = finding.get("root_cause") or {}
         if cause.get("text"):
             raw = str(cause.get("confidence") or "?")
             tag = raw if raw[:1].upper() == "E" else "E" + raw
             extra = "（待验证的假设）" if cause.get("hypothesis") else ""
-            lines += ["**根因**：%s（%s）%s" % (cause["text"], tag, extra), ""]
+            lines += ["**根因**：%s（%s）%s" % (_markdown_text(cause["text"]), tag, extra), ""]
         if finding.get("impact"):
-            lines += ["**影响**：%s" % finding["impact"], ""]
+            lines += ["**影响**：%s" % _markdown_text(finding["impact"]), ""]
         if finding["evidence"]:
             lines.append("**证据**")
             lines.append("")
             for item in finding["evidence"]:
-                anchor = ("`%s` " % item["anchor"]) if item.get("anchor") else ""
-                lines.append("- %s%s" % (anchor, item["quote"]))
+                anchor = ("`%s` " % _markdown_text(item["anchor"])) if item.get("anchor") else ""
+                lines.append("- %s%s" % (anchor, _markdown_text(item["quote"])))
             lines.append("")
         patch = finding.get("patch") or {}
         if patch:
-            lines.append("**建议动作（%s）**：%s" % (patch.get("kind"), patch.get("text")))
+            lines.append("**建议动作（%s）**：%s" % (patch.get("kind"), _markdown_text(patch.get("text"))))
             lines.append("")
         if finding.get("verify"):
-            lines.append("**验收**：%s" % finding["verify"])
+            lines.append("**验收**：%s" % _markdown_text(finding["verify"]))
             lines.append("")
         blocks.append("\n".join(lines).rstrip())
     return "\n\n".join(blocks)
@@ -489,7 +500,8 @@ def _next_steps(rep, evaluation):
     for finding in evaluation["findings"][:3]:
         if finding.get("patch"):
             steps.append("先改 **%s**：%s（验收：%s）"
-                         % (finding["dimension"], finding["patch"]["text"], finding["verify"]))
+                         % (finding["dimension"], _markdown_text(finding["patch"]["text"]),
+                            _markdown_text(finding["verify"])))
     if not steps:
         steps.append("规则未命中：优先人工读“工具结果原文”，确认失败是真实的还是仅在文本里出现。")
     steps.append("改完后用同一份日志重跑本工具，对比高危条数与失败率变化。")

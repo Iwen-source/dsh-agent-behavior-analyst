@@ -104,11 +104,14 @@ def _f(rule_id, severity, dimension, title, detail, evidence, patch, verify,
     return finding
 
 
-def _ev(line, quote, seq=None):
+def _ev(line, quote, seq=None, ordinal=None):
     anchor = "L%s" % line if line else None
     if anchor and seq is not None:
         anchor = "%s event=%s" % (anchor, seq)
-    return {"line": line, "seq": seq, "anchor": anchor, "quote": clip(quote, 200)}
+    evidence = {"line": line, "seq": seq, "anchor": anchor, "quote": clip(quote, 200)}
+    if anchor and type(ordinal) is int and ordinal > 0:
+        evidence.update(anchor="%s element=%s" % (anchor, ordinal), ordinal=ordinal)
+    return evidence
 
 
 def _pct(value):
@@ -574,23 +577,26 @@ def r18(rep, th):
 
 
 def r19(rep, th):
-    """压缩后的约束是否真的被违反/丢失。
+    """压缩前约束与压缩后调用记录的冲突线索。
 
-    主判据（E1）：压缩之后出现了与压缩前硬约束直接冲突的工具调用（例如约束说
-    “禁止修改 data/”，之后却对 data/ 下的文件执行写/删）。这是可证伪的行为证据。
+    主判据（E1）：写类调用的参数命中禁止路径，且唯一配对的后续结果记录为成功。
     辅助（E3）：摘要的特征词保留率——单独用它会近乎永真（摘要本来就会改写措辞），
     因此只在“多份摘要、全部约束都 0 保留”时才降级为 low 提示。
     """
-    conflicts = rep.get("constraint_conflicts") or []
+    conflicts = [row for row in rep.get("constraint_conflicts") or []
+                 if type(row.get("result_line")) is int and row["result_line"] > 0]
     if conflicts:
         first = conflicts[0]
-        return _f("R19", "high", "上下文健康", "压缩后出现违反约束的调用",
-                  "%d 处压缩后动作与压缩前硬约束冲突：约束要求「%s」，但之后调用了 %s。"
-                  "这不是措辞问题——它证明约束在压缩/后续轮次里失效了。"
+        return _f("R19", "high", "上下文健康", "压缩后出现疑似违反约束的调用",
+                  "日志记录了 %d 处压缩后写类调用，其参数命中压缩前约束中的禁止路径，配对结果标记为成功。"
+                  "首处约束为「%s」，涉及工具 %s。"
                   % (len(conflicts), first["constraint"], first["tool"]),
                   [_ev(first["constraint_line"], "压缩前约束：%s" % first["constraint"],
-                       first.get("constraint_seq")),
-                   _ev(first["line"], "%s：%s" % (first["tool"], first["args"]), first.get("seq"))],
+                       first.get("constraint_seq"), first.get("constraint_ordinal")),
+                   _ev(first["line"], "%s：%s" % (first["tool"], first["args"]),
+                       first.get("seq"), first.get("ordinal")),
+                   _ev(first["result_line"], "配对工具结果记录为成功（isError=false）",
+                       first.get("result_seq"), first.get("result_ordinal"))],
                   {"kind": "prompt",
                    "text": "把硬约束放进每次都会注入的位置（system 段/技能/记忆 key），并在压缩后第一条动作前复述。"},
                   "压缩后不再出现与约束冲突的调用",

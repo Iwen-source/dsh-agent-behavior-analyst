@@ -7,7 +7,7 @@ Field notes that shaped this file:
 
 * ``tool/result`` carries no tool name - the name only exists on
   ``tool/call``, so results must be joined through ``toolCallId``.
-* ``tool/result.data.message.isError`` is the only trustworthy failure flag.
+* A boolean ``tool/result.data.message.isError`` records the tool's outcome.
 * ``assistant/message.data.usage``: ``totalTokens`` already includes the
   cache fields, so the prompt size is ``input + cacheRead + cacheWrite``
   and *never* ``inputTokens`` alone.
@@ -23,7 +23,7 @@ import json
 import re
 from collections import Counter, defaultdict
 
-from .model import event_meta, fingerprint, norm_error, text_of_content
+from .model import TYPE_KEYS, event_meta, fingerprint, norm_error, text_of_content
 from .redact import clip, redact, redact_credentials
 from .rules import DEFAULTS
 
@@ -31,6 +31,12 @@ IDLE_GAP_MS = 60_000
 RESUME_GAP_MS = 3_600_000  # >1h 视为会话恢复/用户离开，不是空转
 MAX_CLUSTERS = 200
 SYSTEM_PROMPT_WARN = 20_000  # 系统提示词字符数，超过即单列为注入成本
+
+RECORDED_EVIDENCE_TYPES = {
+    "approval_asked": "approval/asked", "approval_decided": "approval/decided",
+    "tool_call": "tool/call", "tool_result": "tool/result",
+    "compaction_start": "compaction/start", "user_message": "user/message",
+}
 
 # user/message 里混着：用户真实输入、系统注入（记忆/技能/时间提示）、代理间消息。
 # 只有第一种能当"用户意图"用；其余参与统计但必须分类，否则会产出"用户重复交代"这类假结论。
@@ -207,6 +213,12 @@ def _key(value, default=None):
         return str(value)[:120]
 
 
+def _record_id(value):
+    if type(value) is int or (isinstance(value, str) and value.strip()):
+        return value
+    return None
+
+
 def _pair_sort_key(pair):
     """(turn, step) 可能混着数字和字符串，给一个全序，避免排序时 TypeError。"""
     def part(value):
@@ -229,6 +241,7 @@ class DshAnalyser:
         self.model = {}
         self.calls = []          # {line,seq,turn,step,call_id,name,args,fp,bad_args}
         self.results = {}        # callId -> {line,is_error,size,text}
+        self.ambiguous_results = set()
         self.results_without_call = 0
         self.ptc = {}            # (root,sub) -> {...}
         self.usage = []
@@ -248,7 +261,7 @@ class DshAnalyser:
         self.injected_chars = 0
         self.constraints = []
         self._constraint_seen = set()
-        self.timeline = []       # (line, type, turn)
+        self.timeline = []       # (position, type, turn)
         self.gaps = []
         self.steps = {}
         self.seq_breaks = 0
@@ -257,7 +270,7 @@ class DshAnalyser:
         self._last_time_line = None
         self._first_time = None
         self._last_type = None
-        self._last_line = None
+        self._ordinal = None
         self._sys_prompt_chars = 0
 
     # ------------------------------------------------------------------ feed
@@ -272,6 +285,7 @@ class DshAnalyser:
         line = ev.get("_line")
         self.event_types[etype] += 1
         self.counts["events"] += 1
+        self._ordinal = ev.get("_ordinal")
         if seq is not None:
             if self._last_seq is not None and seq <= self._last_seq:
                 self.seq_breaks += 1
@@ -290,13 +304,17 @@ class DshAnalyser:
             self._last_time = ts
             self._last_time_line = line
         self._last_type = etype
-        self._last_line = line
 
+        handler_name = etype.replace("/", "_").replace("-", "_")
+        recorded_type = RECORDED_EVIDENCE_TYPES.get(handler_name)
+        if recorded_type is not None and ev.get("type") != recorded_type:
+            if (etype != recorded_type or not any(key.lower() in TYPE_KEYS and value == etype
+                                                 for key, value in ev.items())):
+                return self
         turn = data.get("turn") if isinstance(data.get("turn"), int) else None
         if etype in ("turn/start", "turn/end", "user/message"):
-            self.timeline.append((line, etype, turn))
-
-        handler = getattr(self, "_h_" + etype.replace("/", "_").replace("-", "_"), None)
+            self.timeline.append((self.counts["events"], etype, turn))
+        handler = getattr(self, "_h_" + handler_name, None)
         if handler:
             handler(data, line, seq, ts, turn)
         return self
@@ -354,8 +372,9 @@ class DshAnalyser:
                 bad_args = True
         self.calls.append({
             "line": line, "seq": seq, "turn": turn, "step": data.get("step"),
-            "call_id": _key(data.get("callId")), "name": name, "fp": fp,
+            "call_id": _record_id(data.get("callId")), "name": name, "fp": fp,
             "args": clip(args_text, 200), "bad_args": bad_args,
+            "_position": self.counts["events"], "_ordinal": self._ordinal,
         })
         if name in DELEGATION_TOOLS:
             self.delegation_calls.append({
@@ -373,19 +392,25 @@ class DshAnalyser:
 
     def _h_tool_result(self, data, line, seq, ts, turn):
         message = data.get("message") if isinstance(data.get("message"), dict) else data
-        call_id = _key(message.get("toolCallId") or data.get("toolCallId")
-                       or data.get("callId") or message.get("callId"))
-        is_error = message.get("isError")
-        if is_error is None:
-            is_error = data.get("isError")
-        body = text_of_content(message.get("content") or data.get("content"))
-        if call_id is None:
+        records = (data,) if message is data else (message, data)
+        call_ids = {_record_id(record[key]) for record in records
+                    for key in ("toolCallId", "callId") if key in record}
+        if len(call_ids) != 1 or None in call_ids:
+            self.ambiguous_results.update(call_ids - {None})
             return
+        call_id = call_ids.pop()
+        flags = [record["isError"] for record in records if "isError" in record]
+        is_error = None
+        if flags and type(flags[0]) is bool and all(flag is flags[0] for flag in flags):
+            is_error = flags[0]
+        body = text_of_content(message.get("content") or data.get("content"))
         if call_id in self.results:
             self.counts["duplicate_results"] += 1
+            self.ambiguous_results.add(call_id)
         self.results[call_id] = {
-            "line": line, "seq": seq, "is_error": bool(is_error),
+            "line": line, "seq": seq, "is_error": is_error,
             "size": len(body), "text": body[:2000],
+            "_position": self.counts["events"], "_ordinal": self._ordinal,
         }
 
     def _ptc_entry(self, data, line):
@@ -400,7 +425,7 @@ class DshAnalyser:
 
     def _h_tool_ptc_dispatch(self, data, line, seq, ts, turn):
         entry = self._ptc_entry(data, line)
-        entry["is_error"] = bool(data.get("isError")) or entry["is_error"]
+        entry["is_error"] = data.get("isError") is True or entry["is_error"]
 
     def _h_tool_ptc_dispatch_start(self, data, line, seq, ts, turn):
         self._ptc_entry(data, line)
@@ -453,15 +478,28 @@ class DshAnalyser:
         })
 
     def _h_approval_asked(self, data, line, seq, ts, turn):
+        tool = data.get("toolName")
         self.approvals_asked.append({
-            "line": line, "seq": seq, "id": _key(data.get("id"), line),
-            "tool": str(_key(data.get("toolName"), "?")),
-            "call_id": data.get("callId"), "reason": clip(str(data.get("reason") or ""), 160),
+            "line": line, "seq": seq, "id": _record_id(data.get("id")),
+            "tool": tool if isinstance(tool, str) and tool.strip() else "?",
+            "call_id": _record_id(data.get("callId")),
+            "reason": clip(str(data.get("reason") or ""), 160),
+            "_position": self.counts["events"], "_ordinal": self._ordinal,
         })
 
     def _h_approval_decided(self, data, line, seq, ts, turn):
-        self.approvals_decided[_key(data.get("id"), line)] = {
-            "line": line, "seq": seq, "outcome": data.get("outcome") or "?",
+        approval_id = _record_id(data.get("id"))
+        if approval_id is None:
+            return
+        if approval_id in self.approvals_decided:
+            self.approvals_decided[approval_id] = None
+            return
+        outcome = data.get("outcome")
+        self.approvals_decided[approval_id] = {
+            "line": line, "seq": seq,
+            "outcome": outcome if outcome in ("allowed-once", "rejected") else "unknown",
+            "identity": {key: data[key] for key in ("toolName", "callId") if key in data},
+            "_position": self.counts["events"], "_ordinal": self._ordinal,
         }
 
     def _compaction(self, data, line):
@@ -470,10 +508,13 @@ class DshAnalyser:
             "id": cid, "start_line": line, "start_seq": None,
             "end_line": None, "end_seq": None,
             "summary_chars": 0, "summary_line": None,
+            "_start_position": None,
         })
 
     def _h_compaction_start(self, data, line, seq, ts, turn):
-        self._compaction(data, line)["start_seq"] = seq
+        entry = self._compaction(data, line)
+        if entry["_start_position"] is None:
+            entry.update(start_line=line, start_seq=seq, _start_position=self.counts["events"])
 
     def _h_compaction_summary(self, data, line, seq, ts, turn):
         entry = self._compaction(data, line)
@@ -579,7 +620,8 @@ class DshAnalyser:
         self.user_kinds[kind] += 1
         if kind == "injected":
             self.injected_chars += len(text)
-        self.users.append({"line": line, "seq": seq, "turn": None, "text": text[:6000], "kind": kind})
+        self.users.append({"line": line, "seq": seq, "turn": None, "text": text[:6000], "kind": kind,
+                           "_position": self.counts["events"]})
         if kind == "user":
             self._collect_constraints(text, "user", line, seq)
 
@@ -623,14 +665,15 @@ class DshAnalyser:
                 continue
             self._constraint_seen.add(key)
             self.constraints.append({"source": source, "line": line, "seq": seq,
-                                     "text": sentence})
+                                     "text": sentence, "_position": self.counts["events"],
+                                     "_ordinal": self._ordinal})
 
     # ------------------------------------------------------------- turn fill
     def _fill_user_turns(self):
         """user/message has no turn; borrow it from the turn skeleton."""
         turn_at = [None] * (len(self.timeline) + 1)
         current = None
-        for index, (_line, etype, turn) in enumerate(self.timeline):
+        for index, (_position, etype, turn) in enumerate(self.timeline):
             if etype == "turn/start":
                 current = turn if turn is not None else current
             turn_at[index] = current
@@ -638,17 +681,53 @@ class DshAnalyser:
                 current = None
         next_turn = None
         for index in range(len(self.timeline) - 1, -1, -1):
-            line, etype, turn = self.timeline[index]
+            _position, etype, turn = self.timeline[index]
             if etype == "turn/start" and turn is not None:
                 next_turn = turn
             if turn_at[index] is None and next_turn is not None:
                 turn_at[index] = next_turn
-        by_line = {line: turn_at[index]
-                   for index, (line, _etype, _t) in enumerate(self.timeline)}
+        by_position = {position: turn_at[index]
+                       for index, (position, _etype, _turn) in enumerate(self.timeline)}
         for user in self.users:
-            user["turn"] = by_line.get(user["line"])
+            user["turn"] = by_position.get(user["_position"])
 
     # ----------------------------------------------------------------- report
+    def _paired_results(self, call_by_id):
+        call_counts = Counter(call["call_id"] for call in self.calls)
+        return {call_id: result for call_id, result in self.results.items()
+                if call_counts[call_id] == 1 and call_id not in self.ambiguous_results
+                and call_by_id[call_id]["_position"] < result["_position"]}
+
+    def _approval_view(self):
+        requests = Counter(asked["id"] for asked in self.approvals_asked)
+        approvals = []
+        for asked in self.approvals_asked:
+            approval_id = asked["id"]
+            decision = self.approvals_decided.get(approval_id)
+            outcome = "unknown"
+            decided_line = None
+            if approval_id is not None and requests[approval_id] == 1:
+                if approval_id not in self.approvals_decided:
+                    outcome = "pending"
+                elif decision is not None and asked["_position"] < decision["_position"]:
+                    identity = decision["identity"]
+                    same_tool = identity.get("toolName", asked["tool"]) == asked["tool"]
+                    same_call = "callId" not in identity or (asked["call_id"] is not None
+                                                           and _record_id(identity["callId"]) == asked["call_id"])
+                    if same_tool and same_call:
+                        outcome = decision["outcome"]
+                        decided_line = decision["line"]
+            if outcome == "allowed-once" and (asked["tool"] == "?" or asked["call_id"] is None):
+                outcome = "unknown"
+            row = {key: value for key, value in asked.items() if not key.startswith("_")}
+            row.update(outcome=outcome, decided_line=decided_line)
+            if asked["_ordinal"] is not None:
+                row["ordinal"] = asked["_ordinal"]
+            if decided_line is not None and decision["_ordinal"] is not None:
+                row["decided_ordinal"] = decision["_ordinal"]
+            approvals.append(row)
+        return approvals
+
     def report(self, top=12, thresholds=None, children=None):
         # 阈值只有一个来源（rules.DEFAULTS）：直接调 analyse() 时也要与 CLI 一致
         th = dict(DEFAULTS)
@@ -658,7 +737,8 @@ class DshAnalyser:
         if self._first_time is not None and self._last_time is not None:
             self.session["span_s"] = round((self._last_time - self._first_time) / 1000.0, 1)
 
-        call_by_id = {c["call_id"]: c for c in self.calls if c["call_id"]}
+        call_by_id = {c["call_id"]: c for c in self.calls if c["call_id"] is not None}
+        paired_results = self._paired_results(call_by_id)
         errors = 0
         unpaired = 0
         first_unpaired = None
@@ -673,7 +753,7 @@ class DshAnalyser:
                 "first_error": None,
             })
             stat["calls"] += 1
-            result = self.results.get(call["call_id"]) if call["call_id"] else None
+            result = paired_results.get(call["call_id"])
             if result is None:
                 unpaired += 1
                 if first_unpaired is None:
@@ -687,7 +767,7 @@ class DshAnalyser:
             if result["size"] > biggest["chars"]:
                 biggest = {"line": result["line"], "seq": result.get("seq"),
                            "tool": call["name"], "chars": result["size"]}
-            if result["is_error"]:
+            if result["is_error"] is True:
                 errors += 1
                 stat["errors"] += 1
                 error_texts.append(result["text"])
@@ -698,11 +778,10 @@ class DshAnalyser:
         # 未配对的调用里，如果最后一条事件就是它自己，说明会话还在跑（结果尚未落盘），
         # 这不是日志损坏，单独记成 in_flight，避免把"正在执行"报成"缺结果"。
         in_flight = 0
-        if self._last_type == "tool/call" and self._last_line is not None:
-            in_flight = sum(1 for c in self.calls
-                            if c["call_id"] not in self.results and c["line"] == self._last_line)
-            unpaired = max(0, unpaired - in_flight)
-            if first_unpaired and first_unpaired["line"] == self._last_line:
+        if self.calls and self.calls[-1]["_position"] == self.counts["events"]:
+            in_flight = int(self.calls[-1]["call_id"] not in self.results)
+            unpaired -= in_flight
+            if unpaired == 0:
                 first_unpaired = None
 
         # 结果无对应调用：本地计数，不修改实例状态（report 必须可重复调用）
@@ -785,8 +864,8 @@ class DshAnalyser:
                 continue
             failed = 0
             for item in items:
-                result = self.results.get(item["call_id"]) if item["call_id"] else None
-                if result and result["is_error"]:
+                result = paired_results.get(item["call_id"])
+                if result and result["is_error"] is True:
                     failed += 1
             loops.append({
                 "name": name, "count": len(items), "errors": failed,
@@ -849,14 +928,8 @@ class DshAnalyser:
                                    "from": before, "to": after,
                                    "ratio": round(after / before, 2)})
 
-        approvals = []
-        rejected = 0
-        for asked in self.approvals_asked:
-            decided = self.approvals_decided.get(asked["id"]) or {}
-            outcome = decided.get("outcome") or "pending"
-            if outcome.startswith("reject"):
-                rejected += 1
-            approvals.append({**asked, "outcome": outcome, "decided_line": decided.get("line")})
+        approvals = self._approval_view()
+        rejected = sum(asked["outcome"] == "rejected" for asked in approvals)
 
         jobs = list(self.jobs.values())
         job_failed = [j for j in jobs if j["status"] == "failed"]
@@ -890,7 +963,7 @@ class DshAnalyser:
 
         constraints = self._rank_constraints()
         compaction_risks = self._compaction_risks(constraints)
-        constraint_conflicts = self._constraint_conflicts(constraints)
+        constraint_conflicts = self._constraint_conflicts(constraints, paired_results)
 
         types = self.event_types
         # 只把"本该有却整段缺失"的结构性事件算成缺事件：小样本会话（几十条）本来就可能
@@ -977,7 +1050,7 @@ class DshAnalyser:
             "approvals": approvals[:top],
             "approval_count": len(approvals),
             "approval_rejected": rejected,
-            "compactions": [{k: v for k, v in item.items() if k != "summary_text"}
+            "compactions": [{k: v for k, v in item.items() if k not in ("summary_text", "_start_position")}
                             for item in compactions],
             "compaction_risks": compaction_risks,
             "prunes": self.prunes,
@@ -988,7 +1061,8 @@ class DshAnalyser:
             "users": users[:top],
             "user_count": len(users),
             "user_repeats": repeats[:top],
-            "constraints": constraints,
+            "constraints": [{k: v for k, v in item.items() if not k.startswith("_")}
+                            for item in constraints],
             "constraint_conflicts": constraint_conflicts,
             "goal_drift": goal_drift,
             "loops": loops[:top],
@@ -1042,11 +1116,12 @@ class DshAnalyser:
         for comp in self.compactions.values():
             text = comp.get("summary_text") or ""
             start = comp.get("start_line")
-            if not text or not start:
+            start_position = comp.get("_start_position", start)
+            if not text or not start_position:
                 continue
             summary_terms = _terms(text)
             for item in users:
-                if item["line"] >= start:
+                if item.get("_position", item["line"]) >= start_position:
                     continue
                 terms = _terms(item["text"])
                 if not terms:
@@ -1191,13 +1266,14 @@ class DshAnalyser:
                                           "text": clip(user["text"], 100)})
         return out
 
-    def _constraint_conflicts(self, constraints):
-        """压缩后出现违反压缩前"否定型"约束的写操作（E1）。
+    def _constraint_conflicts(self, constraints, paired_results=None):
+        """查找压缩后写类调用命中的压缩前否定型约束。
 
         两条前置条件缺一不可，否则会把"遵守指令"判成"违反约束"：
         1. 只有"否定词作用范围内"的路径才是禁止目标（见 `_forbidden_paths`：
            按标点切子句、否定词必须在同一子句且位于路径之前；例外句跳过）；
-        2. 只有写操作命中该路径（归一化后前缀匹配）才算。
+        2. 只有写操作的参数文本命中该路径才算。
+        报告还要求有唯一、按顺序配对的成功结果记录。
         """
         write_tools = {"write", "edit", "delete", "remove", "rm", "mv", "move",
                        "rename", "apply_patch", "multi_edit", "write_file"}
@@ -1210,16 +1286,17 @@ class DshAnalyser:
             return conflicts
         for comp in self.compactions.values():
             start_line = comp.get("start_line")
-            if not start_line:
+            start_position = comp.get("_start_position", start_line)
+            if not start_position:
                 continue
             for item in users:
-                if item["line"] >= start_line:
+                if item.get("_position", item["line"]) >= start_position:
                     continue
                 paths = self._forbidden_paths(item["text"])
                 if not paths:
                     continue
                 for call in self.calls:
-                    if call["line"] <= start_line:
+                    if call.get("_position", call["line"]) <= start_position:
                         continue
                     if call["name"] not in write_tools and call["name"] not in ("pwsh", "run_code"):
                         continue
@@ -1231,13 +1308,22 @@ class DshAnalyser:
                                 if p in target or (p + "/") in target), None)
                     if not hit:
                         continue
-                    conflicts.append({
+                    row = {
                         "compaction": comp.get("id"), "start_line": start_line,
                         "constraint_line": item["line"], "constraint_seq": item.get("seq"),
                         "constraint": clip(item["text"], 120),
                         "tool": call["name"], "line": call["line"], "seq": call.get("seq"),
                         "args": clip(args, 160), "path": hit.rstrip("/"),
-                    })
+                    }
+                    if paired_results is not None:
+                        result = paired_results.get(call["call_id"])
+                        if result is None or result["is_error"] is not False:
+                            continue
+                        row.update(result_line=result["line"], result_seq=result["seq"])
+                        for key, record in (("constraint_ordinal", item), ("ordinal", call), ("result_ordinal", result)):
+                            if record.get("_ordinal") is not None:
+                                row[key] = record["_ordinal"]
+                    conflicts.append(row)
         return conflicts
 
     def _signals(self, th, **kw):
