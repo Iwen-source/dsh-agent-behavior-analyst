@@ -73,29 +73,30 @@ class ReaderTests(unittest.TestCase):
         payload = SAMPLE.read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "payload.txt"
-            src.write_text(payload, encoding="utf-8")
             out = Path(tmp) / "frames.zst"
             script = Path(tmp) / "frame.js"
             script.write_text(
                 "const fs=require('fs'),z=require('zlib');\n"
-                "const text=fs.readFileSync(process.argv[2],'utf8').split('\\n');\n"
+                "const text=fs.readFileSync(process.argv[2],'utf8').split(/(?<=\\n)/);\n"
                 "const third=Math.ceil(text.length/3);\n"
                 "const parts=[];\n"
-                "for(let i=0;i<3;i++){const chunk=text.slice(i*third,(i+1)*third).join('\\n');\n"
+                "for(let i=0;i<3;i++){const chunk=text.slice(i*third,(i+1)*third).join('');\n"
                 "  if(chunk.length) parts.push(z.zstdCompressSync(Buffer.from(chunk,'utf8')));}\n"
                 "fs.writeFileSync(process.argv[3],Buffer.concat(parts));\n",
                 encoding="utf-8")
-            done = subprocess.run([node, str(script), str(src), str(out)],
-                                  capture_output=True, timeout=60)
-            if done.returncode != 0:
-                self.skipTest("node 的 zstd 不可用：%s" % done.stderr[:200])
-            raw = out.read_bytes()
-            self.assertGreater(raw.count(reader.ZSTD_MAGIC), 1, "fixture 必须是多帧")
-            with reader.open_text(str(out)) as (handle, info):
-                text = handle.read()
-            self.assertIn("session-example-0001", text)
-            self.assertEqual(len(text.strip().splitlines()), len(payload.strip().splitlines()))
-            self.assertEqual(info["mode"], "zstd")
+            for newline in ("\n", "\r\n"):
+                with self.subTest(newline=newline):
+                    expected = payload.replace("\n", newline)
+                    src.write_bytes(expected.encode("utf-8"))
+                    done = subprocess.run([node, str(script), str(src), str(out)],
+                                          capture_output=True, timeout=60)
+                    if done.returncode != 0:
+                        self.skipTest("node 的 zstd 不可用：%s" % done.stderr[:200])
+                    raw = out.read_bytes()
+                    self.assertGreater(raw.count(reader.ZSTD_MAGIC), 1, "fixture 必须是多帧")
+                    with reader.open_text(str(out)) as (handle, info):
+                        self.assertEqual(handle.read(), expected)
+                    self.assertEqual(info["mode"], "zstd")
 
 
 class ModelTests(unittest.TestCase):
