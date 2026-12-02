@@ -44,15 +44,15 @@ jobs:
           ruff check .
 
       - name: Compile check (SyntaxWarning as error)
-        run: python -W error::SyntaxWarning -m compileall -q scripts
+        run: python -W error::SyntaxWarning -m compileall -q skills/dsh-agent-behavior-analyst/scripts
 
       - name: Smoke test on bundled sample (generic syntax, no zstd needed)
-        run: python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
+        run: python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl --check
 
       - name: Smoke test markdown + json output
         run: |
-          python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --format md --out sample.md
-          python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --format json --out sample.json
+          python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl --format md --out sample.md
+          python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl --format json --out sample.json
           python -c "import json,sys; d=json.load(open('sample.json',encoding='utf-8')); assert d['schema']=='report/v3'; print('ok', d['report']['counts'])"
 
       - name: Build wheel

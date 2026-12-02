@@ -41,7 +41,7 @@ pip install -e ".[zstd]"      # zstd 可选，装了最省事
 dsh-log-scan --version
 
 # 方式二：不安装，直接跑
-python scripts/dsh_log_scan.py --help
+python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py --help
 ```
 
 读取 zstd 日志按顺序尝试，任一可用即可：`zstandard` 包 → Node.js 18+（`node:zlib`）→ `zstd` / 7-Zip 命令行。
@@ -62,7 +62,7 @@ dsh-log-scan session.v4.jsonl.zstd --check
 # 4) 输出 JSON 给流水线；调阈值做团队基线
 #    JSON 里的中文一律转义成 \uXXXX，管道/重定向在任何编码下都能解析
 dsh-log-scan session.jsonl --format json --out report.json
-dsh-log-scan session.jsonl --config examples/thresholds.json
+dsh-log-scan session.jsonl --config skills/dsh-agent-behavior-analyst/examples/thresholds.json
 
 # 5) 子代理是独立会话文件：父会话要评估第五维就加关联
 dsh-log-scan "sessions/.../parent/session.v4.jsonl.zstd" --link-subagents
@@ -76,12 +76,17 @@ dsh-log-scan session.jsonl --no-timestamp --out a.md
 
 所有阈值只有一个来源（`scanlib/rules.py` 的 `DEFAULTS`）；报告里的"信号总表"也读同一份阈值，不会出现"规则关了、信号还在报"的情况。
 
-Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`，路径加引号即可。
+Windows PowerShell 里把 `dsh-log-scan` 换成 `python skills\dsh-agent-behavior-analyst\scripts\dsh_log_scan.py`，路径加引号即可。
 
 ### 作为技能使用
 
-把整个目录放进技能目录（任何读取 `SKILL.md` 的 Agent 都能用）：
+支持通过 `npx skills` 直接安装，或将 `skills/dsh-agent-behavior-analyst/` 目录放入技能目录（任何读取 `SKILL.md` 的 Agent 都能用）：
 
+```bash
+npx skills add Iwen-source/dsh-agent-behavior-analyst
+```
+
+- Claude Code：`~/.claude/skills/dsh-agent-behavior-analyst`
 - DeepSeek Harness：`<DSH 数据目录>/skills/dsh-agent-behavior-analyst`
 - 其他兼容 Agent Skills 的客户端：放进它约定的 skills 目录
 
@@ -89,7 +94,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 
 ## 输出长什么样
 
-报告是结论先行的 markdown，第一节直接给三件事（节选，来自 `examples/sample_session.v4.jsonl`）：
+报告是结论先行的 markdown，第一节直接给三件事（节选，来自 `skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl`）：
 
 ```text
 ## 1. 结论摘要
@@ -154,7 +159,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 | R19 | 压缩后出现违反压缩前**否定型**用户约束的写操作（E1：否定词与路径同子句且在路径之前，路径前缀命中；例外句"除了 X 之外"不算；"禁止…，绝对路径是 X"会把禁令带到下一子句；同子句"不要动 /a 而是写到 /b"只报 /a；引号里的规则原文算转述；Windows/Unix 路径都归一化）；"3 次以上压缩且保留率全为 0"只是辅助信号（E3） | 上下文健康 |
 | R20 | 后段用户消息里首条目标词**一条不剩**（覆盖 0%），且 ≥2 处显式纠偏（"不是我要的/跑偏了/不放行"）；用户说"这题不做了/换成别的"算目标变更，跳过。只报交集：后段还提过任一目标词就是返工，不报漂移 | 目标漂移 |
 
-阈值都可以用 `--config` 覆盖（示例见 [`examples/thresholds.json`](examples/thresholds.json)）。
+阈值都可以用 `--config` 覆盖（示例见 [`skills/dsh-agent-behavior-analyst/examples/thresholds.json`](skills/dsh-agent-behavior-analyst/examples/thresholds.json)）。
 
 ## 五个诊断维度
 
@@ -168,48 +173,50 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python scripts\dsh_log_scan.py`
 
 加 `--link-subagents` 时，子会话按首行 `parentSession` 关联（不会串号），并汇总"子代理合计耗时 ÷ 父会话墙钟"——占比很低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等；多个子代理并行时耗时区间会重叠，合计可能超过墙钟。首屏的轮次是**父会话自身**的 `turn/start`，括号里才是"含子会话合计"。
 
-详细阈值、常见误判和"证据不足怎么写"在 [`references/diagnosis-playbook.md`](references/diagnosis-playbook.md)；事件字段速查在 [`references/dsh-log-format.md`](references/dsh-log-format.md)。
+详细阈值、常见误判和"证据不足怎么写"在 [`skills/dsh-agent-behavior-analyst/references/diagnosis-playbook.md`](skills/dsh-agent-behavior-analyst/references/diagnosis-playbook.md)；事件字段速查在 [`skills/dsh-agent-behavior-analyst/references/dsh-log-format.md`](skills/dsh-agent-behavior-analyst/references/dsh-log-format.md)。
 
 ## 目录结构
 
 ```text
 dsh-agent-behavior-analyst/
-├── SKILL.md                       # 技能入口：硬规则、四步流程、输出规范
 ├── README.md / CHANGELOG.md / LICENSE / .gitignore
 ├── pyproject.toml                 # pip 安装、dsh-log-scan 入口
 ├── .github/workflows/tests.yml    # 三平台 × Python 3.9/3.12
-├── examples/
-│   ├── sample_session.v4.jsonl    # 合成样例（死循环/审批拒绝/压缩/重试/中止轮）
-│   └── thresholds.json            # 阈值的可复制模板
-├── references/
-│   ├── diagnosis-playbook.md      # 五维信号、阈值、误判排除
-│   ├── dsh-log-format.md          # DSH v4 事件与字段速查
-│   └── output-template.md         # 报告骨架、Prompt 补丁库、配置建议库
-├── scripts/
-│   ├── dsh_log_scan.py            # 兼容入口（等价于 python -m scanlib）
-│   └── scanlib/
-│       ├── reader.py              # 多帧 zstd / gz / stdin / 编码回退
-│       ├── model.py               # 事件模型、指纹、错误归一、脱敏引用
-│       ├── dsh.py                 # DSH v4 流式分析器
-│       ├── generic.py             # 通用 JSONL/纯文本回退
-│       ├── rules.py               # R01–R20 规则引擎
-│       ├── render.py              # 结论先行的 markdown / JSON 渲染
-│       └── cli.py                 # 参数、体检清单、自检
+├── skills/
+│   └── dsh-agent-behavior-analyst/
+│       ├── SKILL.md               # 技能入口：硬规则、四步流程、输出规范
+│       ├── examples/
+│       │   ├── sample_session.v4.jsonl  # 合成样例（死循环/审批拒绝/压缩/重试/中止轮）
+│       │   └── thresholds.json          # 阈值的可复制模板
+│       ├── references/
+│       │   ├── diagnosis-playbook.md    # 五维信号、阈值、误判排除
+│       │   ├── dsh-log-format.md        # DSH v4 事件与字段速查
+│       │   └── output-template.md       # 报告骨架、Prompt 补丁库、配置建议库
+│       └── scripts/
+│           ├── dsh_log_scan.py          # 兼容入口（等价于 python -m scanlib）
+│           └── scanlib/
+│               ├── reader.py            # 多帧 zstd / gz / stdin / 编码回退
+│               ├── model.py             # 事件模型、指纹、错误归一、脱敏引用
+│               ├── dsh.py               # DSH v4 流式分析器
+│               ├── generic.py           # 通用 JSONL/纯文本回退
+│               ├── rules.py             # R01–R20 规则引擎
+│               ├── render.py            # 结论先行的 markdown / JSON 渲染
+│               └── cli.py               # 参数、体检清单、自检
 └── tests/
     ├── fixtures/
     │   ├── real-58events.v4.jsonl.gz   # 真实会话派生（脱敏+截断，含工具调用）
     │   ├── real-30events.v4.jsonl.gz   # 真实会话派生（样本不足路径）
     │   ├── *.golden.json               # 上面两份的计数/结论快照
-    │   ├── synthetic-user-prompts.json # R20 锚点（按真实测量值重造，不含真实原文）
-│   ├── real-*.golden.json         # 计数/结论快照（只有数字）
-    └── test_scan.py               # 132 条回归测试
+    │   └── synthetic-user-prompts.json # R20 锚点（按真实测量值重造，不含真实原文）
+    ├── test_reader_security.py         # 外部解压器安全查找测试（2 条）
+    └── test_scan.py                    # 主回归测试（133 条；合计 135 条回归测试）
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v     # 132 tests, 纯标准库
-python scripts/dsh_log_scan.py examples/sample_session.v4.jsonl --check
+python -m unittest discover -s tests -v     # 135 tests, 纯标准库
+python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl --check
 python -m ruff check .                      # 需要先 pip install ruff，配置在 pyproject.toml
 
 # 在真实的 3.9 上验一遍（本机默认 3.13，用 uv 拉一个 3.9）

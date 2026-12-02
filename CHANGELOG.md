@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.0 — 2026-12-02
+
+### Changed
+- **目录结构迁移为标准 skills 布局**：将 `SKILL.md`、`examples/`、`references/`、`scripts/` 迁移至 `skills/dsh-agent-behavior-analyst/`，满足 `npx skills find` / `npx skills add` 与 skills.sh 检索收录规范。
+- 同步更新 `pyproject.toml`（版本升至 `0.4.0`，保留 `Development Status :: 4 - Beta`，`package-dir` 指向 `skills/dsh-agent-behavior-analyst/scripts`）、`.github/workflows/tests.yml` 与测试路径定位。
+
+### Fixed
+- **SKILL.md 路径硬编码修复**：改造 `skills/dsh-agent-behavior-analyst/SKILL.md` 内脚本与配置调用命令，先按 `SKILL_DIR`（本地开发目录、`~/.claude/skills/`、`~/.agents/skills/`、`~/.dsh/skills/`）定位脚本，不再依赖当前工作目录（CWD），保证任意 CWD 下均可执行。
+- **`.gitignore` 样例放行规则适配**：将 `!examples/*.jsonl` 修正为 `!skills/*/examples/*.jsonl`，避免新布局下样例 JSONL 被忽略。
+
+### Docs
+- 修正 README 与 CHANGELOG 中回归测试数量描述：当前 `main` 基线实际共 **135 条**（`test_scan.py` 133 条 + `test_reader_security.py` 2 条，涵盖 v0.3.6 之后合入的外部解压器查找加固与多帧 zstd 换行修复测试），替换旧的 132 条描述。
+
 ## v0.3.6 — 2026-11-30
 
 ### Added

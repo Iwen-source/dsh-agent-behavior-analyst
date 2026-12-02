@@ -51,24 +51,56 @@ description: "分析 AI Agent 会话日志（DSH / DeepSeek Harness 原生 sessi
 
 ### 1.2 五种入口
 
+所有脚本与资源路径均相对于本 `SKILL.md` 所在技能目录（`SKILL_DIR`），**不要依赖当前工作目录（CWD）下的 `scripts/dsh_log_scan.py`**。执行前先定位 `SKILL_DIR`（若调用方已注入技能目录路径，直接赋给 `SKILL_DIR` 即可）：
+
+```bash
+# 定位脚本路径（同时兼容本地开发目录与安装到 ~/.claude/skills/ 等用户目录，与 CWD 无关）
+for d in \
+  "${SKILL_DIR:-}" \
+  "./skills/dsh-agent-behavior-analyst" \
+  "$HOME/.claude/skills/dsh-agent-behavior-analyst" \
+  "$HOME/.agents/skills/dsh-agent-behavior-analyst" \
+  "$HOME/.dsh/skills/dsh-agent-behavior-analyst" \
+  "."; do
+  [ -n "$d" ] && [ -f "$d/scripts/dsh_log_scan.py" ] && SKILL_DIR="$d" && break
+done
+SCANNER="$SKILL_DIR/scripts/dsh_log_scan.py"
+```
+
+Windows PowerShell 下同样按 `SKILL.md` 所在目录定位（无需切换 CWD）：
+
+```powershell
+$SkillDir = @(
+  $env:SKILL_DIR,
+  ".\skills\dsh-agent-behavior-analyst",
+  (Join-Path $HOME ".claude\skills\dsh-agent-behavior-analyst"),
+  (Join-Path $HOME ".agents\skills\dsh-agent-behavior-analyst"),
+  (Join-Path $HOME ".dsh\skills\dsh-agent-behavior-analyst"),
+  "."
+) | Where-Object { $_ -and (Test-Path (Join-Path $_ "scripts\dsh_log_scan.py")) } | Select-Object -First 1
+$Scanner = Join-Path $SkillDir "scripts\dsh_log_scan.py"
+```
+
+定位 `$SCANNER`（PowerShell 为 `$Scanner`）后，使用以下五种入口：
+
 ```bash
 # a) 体检：哪个会话最值得复盘（按病灶分 = 失败 + 重试×2 + 中止×3 排序）
-python scripts/dsh_log_scan.py <sessions 目录> --list
+python "$SCANNER" <sessions 目录> --list
 
 # b) 先验日志完整性，再决定信不信报告
-python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --check
+python "$SCANNER" <session.v4.jsonl.zstd> --check
 
 # c) 单会话完整报告（传目录也行，会自动取其中的 session.v4.jsonl.zstd）
-python scripts/dsh_log_scan.py <session.v4.jsonl.zstd> --out report.md
+python "$SCANNER" <session.v4.jsonl.zstd> --out report.md
 
 # d) 子代理是独立会话文件：要评第五维就先关联（father 会话 + 兄弟目录）
 # 关联优先读子会话首行 parentSession，其次 label/±5 分钟；children 表带 轮次/工具/失败/耗时/距父会话开始
 # 首屏"轮次"是父会话自身的 turn/start，括号里才是"含子会话合计"（子代理记在独立文件里，不从父会话里减）
 # 报告同时给"子代理合计耗时 ÷ 父会话墙钟"——占比低说明父代理不是空等，而是自己在跑长任务
-python scripts/dsh_log_scan.py <parent/session.v4.jsonl.zstd> --link-subagents
+python "$SCANNER" <parent/session.v4.jsonl.zstd> --link-subagents
 
 # e) 管道 / 用户直接粘贴的文本
-type log.txt | python scripts/dsh_log_scan.py -
+type log.txt | python "$SCANNER" -
 ```
 
 脚本参数：`--format md|json`、`--top N`（聚类/表格条数，默认 12）、`--out 文件`、`--config 阈值.json`（比例类写 0–1，计数/毫秒写正整数，写错会直接报"配置项 X 需要…"而不是崩）、`--link-subagents`、`--no-timestamp`（两次运行做 diff 时用）、`--redact-paths`（对外分享前把绝对路径换成 `<path>`）、`--no-redact`（仅完全本地）、`--version`。装了 `pip install -e .` 之后可直接用 `dsh-log-scan`。
@@ -137,7 +169,7 @@ type log.txt | python scripts/dsh_log_scan.py -
 - **证据行必须回原文看一眼**，确认参数与结果；规则看到的"同参"可能是两次不同意图的调用。
 - **置信 E1/E2/E3** 与硬规则的证据分级一一对应；规则给 E3 的，你的结论也只能写到「待复核」。
 - 规则被跳过（`skipped`）说明日志缺字段（如无 usage、无 system prompt），写进「诊断边界」，不要用别处的数字替代。
-- 阈值不合你的任务类型时，用 `--config examples/thresholds.json` 改，并在报告里写明改了哪几条——否则读者无法复现。
+- 阈值不合你的任务类型时，用 `--config "$SKILL_DIR/examples/thresholds.json"` 改，并在报告里写明改了哪几条——否则读者无法复现。
 - **压缩类结论**分开看：R07 只看摘要长度；R19 的主证据是 **E1**——压缩之后出现违反压缩前"否定型"用户约束的写操作（`禁止/不得/不要/严禁/切勿/请勿/不准`，以及 `别+动作`、`勿+动作`；路径前缀命中，Windows 盘符与 `/` 都做了归一化）；"3 次以上压缩且保留率全为 0"才是辅助信号（E3）。R19 的否定作用域按子句绑定（否定词与路径必须同子句、且否定词在路径之前，不设字数窗口）："必须写到 X，不要改动其他文件"里的 X 不是禁止目标；例外句（"除了 X 之外不要动"）跳过；"禁止改…，这批文件的绝对路径是 X"会把禁令带到下一子句；同一子句里"不要动 /a 而是写到 /b"只把 /a 当禁令目标（转折词之后话锋已转正）；被引号包住且在讲"规则/示例"的路径（`“不要删除 /a”`）算转述，不算禁令。仍未覆盖的是"整句都在反讽/假设"这种语义层用法，看到 E1 一律先回原文核对该子句。
 - **漂移类结论**（R20）只报"用户否认 + 目标词整体消失"的交集：只要后段还提过任何一个首条目标词，就说明用户还在谈同一件事——那是返工（看 R11/R12），不是漂移。甲方逐阶段验收（反复"不放行/返工"，但每轮都在谈同一份交付物）**必须不报**；报告里对应的是"后段反复退回产出"这条软信号（只陈述事实，不下结论）。
 
@@ -281,13 +313,15 @@ type log.txt | python scripts/dsh_log_scan.py -
 
 ## 资源
 
+以下相对路径均以本 `SKILL.md` 所在技能目录（`SKILL_DIR`）为基准：
+
 | 文件 | 用途 |
 |---|---|
-| `scripts/dsh_log_scan.py` | 兼容入口（等价于在 `scripts/` 目录下 `python -m scanlib`；仓库根直接跑 `python -m scanlib` 会找不到包，需先 `set PYTHONPATH=scripts`） |
+| `scripts/dsh_log_scan.py` | 兼容入口（支持从任意 CWD 通过绝对/已解析路径直接运行，等价于在 `scripts/` 目录下 `python -m scanlib`） |
 | `scripts/scanlib/` | 扫描器实现：reader / model / dsh / generic / rules / render / cli |
 | `references/dsh-log-format.md` | DSH v4 事件与字段速查、解码坑、章节映射 |
 | `references/diagnosis-playbook.md` | 五维信号表、阈值、误判排除、优先级定级 |
 | `references/output-template.md` | 报告骨架、Prompt 补丁库、Workflow 修正库、配置建议库 |
 | `examples/sample_session.v4.jsonl` | 合成样例（死循环/审批拒绝/压缩/重试/中止轮），可跑通全流程 |
 | `examples/thresholds.json` | 阈值模板，配合 `--config` |
-| `tests/test_scan.py` | 回归测试：`python -m unittest discover -s tests` |
+| `../../tests/test_scan.py` | 仓库开发态回归测试：`python -m unittest discover -s tests` |

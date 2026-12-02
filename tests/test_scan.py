@@ -22,8 +22,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
-SAMPLE = ROOT / "examples" / "sample_session.v4.jsonl"
+SKILL_DIR = ROOT / "skills" / "dsh-agent-behavior-analyst"
+SCRIPTS = SKILL_DIR / "scripts"
+SAMPLE = SKILL_DIR / "examples" / "sample_session.v4.jsonl"
 sys.path.insert(0, str(SCRIPTS))
 
 import scanlib

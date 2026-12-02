@@ -15,7 +15,7 @@ report*.json
 
 # 真实日志不要进仓
 *.jsonl
-!examples/*.jsonl
+!skills/*/examples/*.jsonl
 *.jsonl.zstd
 *.jsonl.gz
 *.zst
