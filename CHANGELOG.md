@@ -2,6 +2,10 @@
 
 ## v0.4.0 — 2026-12-02
 
+### Added
+- **Python `>= 3.9` 环境前置校验**：`SKILL.md` 执行入口前新增可用 Python `>= 3.9` 解释器探测（Bash / PowerShell）；`dsh_log_scan.py` 与 `scanlib/__main__.py` 在导入 `scanlib` 之前增加版本守卫，版本不足时向 `stderr` 输出清晰中文提示并以退出码 2 友好退出。
+- **插件市场清单**：新增 `.claude-plugin/marketplace.json`（声明 `skills/dsh-agent-behavior-analyst`），支持 Claude Code 插件市场检索与一键安装。
+
 ### Changed
 - **目录结构迁移为标准 skills 布局**：将 `SKILL.md`、`examples/`、`references/`、`scripts/` 迁移至 `skills/dsh-agent-behavior-analyst/`，满足 `npx skills find` / `npx skills add` 与 skills.sh 检索收录规范。
 - 同步更新 `pyproject.toml`（版本升至 `0.4.0`，保留 `Development Status :: 4 - Beta`，`package-dir` 指向 `skills/dsh-agent-behavior-analyst/scripts`）、`.github/workflows/tests.yml` 与测试路径定位。

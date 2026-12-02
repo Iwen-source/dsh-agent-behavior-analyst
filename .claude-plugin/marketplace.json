@@ -1,0 +1,41 @@
+{
+  "name": "dsh-agent-behavior-analyst",
+  "owner": {
+    "name": "Iwen-source",
+    "url": "https://github.com/Iwen-source"
+  },
+  "metadata": {
+    "description": "Diagnose AI agent session logs (DeepSeek Harness v4 or generic JSONL/text) for goal drift, wasted retries, tool inefficiency, context decay, constraint loss, and subagent overhead — with evidence-anchored fixes.",
+    "version": "0.4.0"
+  },
+  "plugins": [
+    {
+      "name": "dsh-agent-behavior-analyst",
+      "description": "Post-mortem analysis skill for AI agent session logs (DSH / DeepSeek Harness v4, generic JSONL, or plain transcripts) producing evidence-anchored prompt patches, workflow fixes, and configuration adjustments.",
+      "version": "0.4.0",
+      "author": {
+        "name": "Iwen-source",
+        "url": "https://github.com/Iwen-source"
+      },
+      "homepage": "https://github.com/Iwen-source/dsh-agent-behavior-analyst",
+      "repository": "https://github.com/Iwen-source/dsh-agent-behavior-analyst",
+      "license": "MIT",
+      "keywords": [
+        "agent",
+        "observability",
+        "session-log",
+        "llm",
+        "prompt-engineering",
+        "deepseek-harness",
+        "dsh",
+        "behavior-analysis"
+      ],
+      "category": "developer-tools",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/dsh-agent-behavior-analyst"
+      ]
+    }
+  ]
+}

@@ -57,13 +57,12 @@ description: "分析 AI Agent 会话日志（DSH / DeepSeek Harness 原生 sessi
 
 ### 1.2 五种入口
 
-所有脚本与资源路径均相对于本 `SKILL.md` 所在技能目录（`SKILL_DIR`），**不要依赖当前工作目录（CWD）下的 `scripts/dsh_log_scan.py`**。执行前先按以下顺序定位 `SKILL_DIR`：
-1. 优先使用调用方注入或宿主替换的技能目录绝对路径（Claude Code 支持将 `${CLAUDE_SKILL_DIR}` 替换为本技能目录绝对路径；其他宿主由调用方直接传入技能目录路径）；
-2. 未替换/未传入时，按候选安装目录依次兜底探测（覆盖 `npx skills` 项目级/全局安装、仓库开发态、Claude Code、DSH）；
-3. 若全部候选路径均未命中，**必须立即报错“未定位到技能目录，请给出安装路径”并停止，绝不静默跳过脚本直接分析**。
+所有脚本与资源路径均相对于本 `SKILL.md` 所在技能目录（`SKILL_DIR`），**不要依赖当前工作目录（CWD）下的 `scripts/dsh_log_scan.py`**。执行扫描前必须完成两项前置检查：
+1. **定位 `SKILL_DIR`**：优先使用调用方注入或宿主替换的技能目录绝对路径（Claude Code 支持将 `${CLAUDE_SKILL_DIR}` 替换为本技能目录绝对路径；其他宿主由调用方直接传入技能目录路径）；未替换/未传入时按候选安装目录兜底探测（覆盖 `npx skills` 项目级/全局安装、仓库开发态、Claude Code、DSH）；全部落空时**立即报错“未定位到技能目录，请给出安装路径”并停止，绝不静默跳过脚本直接分析**。
+2. **检测 Python 环境（`requires-python >=3.9`）**：先探测可用的 `>= 3.9` 解释器，无符合版本 Python 时**立即友好报错并停止**（脚本入口 `dsh_log_scan.py` 也会在导入 `scanlib` 前再次拦截 `< 3.9` 解释器）。
 
 ```bash
-# 定位脚本路径（兼容 Claude Code / npx skills 项目级与全局 / 仓库开发态 / DSH，与 CWD 无关）
+# 1) 定位脚本路径（兼容 Claude Code / npx skills 项目级与全局 / 仓库开发态 / DSH，与 CWD 无关）
 SKILL_DIR=""
 for d in \
   '${CLAUDE_SKILL_DIR}' \
@@ -84,9 +83,22 @@ if [ -z "$SKILL_DIR" ]; then
   exit 1
 fi
 SCANNER="$SKILL_DIR/scripts/dsh_log_scan.py"
+
+# 2) 前置校验 Python >= 3.9（requires-python >=3.9）
+PYTHON_BIN=""
+for py in python3 python; do
+  if command -v "$py" >/dev/null 2>&1 && "$py" -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" 2>/dev/null; then
+    PYTHON_BIN="$py"
+    break
+  fi
+done
+if [ -z "$PYTHON_BIN" ]; then
+  echo "依赖不满足：需要 Python >= 3.9（requires-python >=3.9），当前环境未检测到符合版本的解释器。请安装或切换到 Python 3.9+ 后重试。" >&2
+  exit 1
+fi
 ```
 
-Windows PowerShell 下按同样顺序定位（无需切换 CWD）：
+Windows PowerShell 下按同样顺序定位并检测 Python >= 3.9（无需切换 CWD）：
 
 ```powershell
 $SkillDir = @(
@@ -103,28 +115,42 @@ if (-not $SkillDir) {
   exit 1
 }
 $Scanner = Join-Path $SkillDir "scripts\dsh_log_scan.py"
+
+$PyExe = $null; $PyArgs = @()
+foreach ($cand in @(,@("python"), ,@("python3"), ,@("py", "-3"))) {
+  $exe = $cand[0]
+  $prefix = if ($cand.Length -gt 1) { $cand[1..($cand.Length - 1)] } else { @() }
+  if (Get-Command $exe -ErrorAction SilentlyContinue) {
+    & $exe @prefix -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" 2>$null
+    if ($LASTEXITCODE -eq 0) { $PyExe = $exe; $PyArgs = $prefix; break }
+  }
+}
+if (-not $PyExe) {
+  Write-Error "依赖不满足：需要 Python >= 3.9（requires-python >=3.9），当前环境未检测到符合版本的解释器。请安装或切换到 Python 3.9+ 后重试。"
+  exit 1
+}
 ```
 
-定位 `$SCANNER`（PowerShell 为 `$Scanner`）后，使用以下五种入口：
+定位 `$SCANNER` 与 `$PYTHON_BIN`（PowerShell 下用 `& $PyExe @PyArgs "$Scanner"`）后，使用以下五种入口：
 
 ```bash
 # a) 体检：哪个会话最值得复盘（按病灶分 = 失败 + 重试×2 + 中止×3 排序）
-python "$SCANNER" <sessions 目录> --list
+"$PYTHON_BIN" "$SCANNER" <sessions 目录> --list
 
 # b) 先验日志完整性，再决定信不信报告
-python "$SCANNER" <session.v4.jsonl.zstd> --check
+"$PYTHON_BIN" "$SCANNER" <session.v4.jsonl.zstd> --check
 
 # c) 单会话完整报告（目录只自动选择其中的普通日志文件，链接文件需显式指定）
-python "$SCANNER" <session.v4.jsonl.zstd> --out report.md
+"$PYTHON_BIN" "$SCANNER" <session.v4.jsonl.zstd> --out report.md
 
 # d) 子代理是独立会话文件：要评第五维就先关联（father 会话 + 兄弟目录）
 # 子会话存在 parentSession 时须匹配；缺少父标识时按标签或 ±5 分钟推断，报告标明关联依据
 # 首屏"轮次"是父会话自身的 turn/start，括号里才是"含子会话合计"（子代理记在独立文件里，不从父会话里减）
 # 报告同时给"子代理合计耗时 ÷ 父会话墙钟"——占比低说明父代理不是空等，而是自己在跑长任务
-python "$SCANNER" <parent/session.v4.jsonl.zstd> --link-subagents
+"$PYTHON_BIN" "$SCANNER" <parent/session.v4.jsonl.zstd> --link-subagents
 
 # e) 管道 / 用户直接粘贴的文本
-type log.txt | python "$SCANNER" -
+type log.txt | "$PYTHON_BIN" "$SCANNER" -
 ```
 
 脚本参数：`--format md|json`、`--top N`（聚类/表格条数，默认 12）、`--out 文件`、`--config 阈值.json`（比例类写 0–1，计数/毫秒写正整数，写错会直接报"配置项 X 需要…"而不是崩）、`--link-subagents`、`--no-timestamp`（两次运行做 diff 时用）、`--redact-paths`（对外分享前把绝对路径换成 `<path>`）、`--no-redact`（仅完全本地）、`--version`。装了 `pip install -e .` 之后可直接用 `dsh-log-scan`。

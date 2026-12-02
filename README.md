@@ -80,10 +80,15 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python skills\dsh-agent-behavio
 
 ### 作为技能使用
 
-支持通过 `npx skills` 直接安装，或将 `skills/dsh-agent-behavior-analyst/` 目录放入技能目录（任何读取 `SKILL.md` 的 Agent 都能用）：
+支持通过 `npx skills`、Claude Code 插件市场一键安装，或将 `skills/dsh-agent-behavior-analyst/` 目录放入技能目录（任何读取 `SKILL.md` 的 Agent 都能用，运行环境要求 Python >= 3.9）：
 
 ```bash
+# 方式一：npx skills（支持 skills.sh 生态检索）
 npx skills add Iwen-source/dsh-agent-behavior-analyst
+
+# 方式二：Claude Code 插件市场（.claude-plugin/marketplace.json）
+claude plugin marketplace add Iwen-source/dsh-agent-behavior-analyst
+claude plugin install dsh-agent-behavior-analyst@dsh-agent-behavior-analyst
 ```
 
 - Claude Code：`~/.claude/skills/dsh-agent-behavior-analyst`
@@ -181,6 +186,8 @@ npx skills add Iwen-source/dsh-agent-behavior-analyst
 dsh-agent-behavior-analyst/
 ├── README.md / CHANGELOG.md / LICENSE / .gitignore
 ├── pyproject.toml                 # pip 安装、dsh-log-scan 入口
+├── .claude-plugin/
+│   └── marketplace.json           # Claude Code 插件市场清单
 ├── .github/workflows/tests.yml    # 三平台 × Python 3.9/3.12
 ├── skills/
 │   └── dsh-agent-behavior-analyst/
