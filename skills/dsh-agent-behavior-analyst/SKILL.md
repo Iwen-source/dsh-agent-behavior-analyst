@@ -57,33 +57,51 @@ description: "分析 AI Agent 会话日志（DSH / DeepSeek Harness 原生 sessi
 
 ### 1.2 五种入口
 
-所有脚本与资源路径均相对于本 `SKILL.md` 所在技能目录（`SKILL_DIR`），**不要依赖当前工作目录（CWD）下的 `scripts/dsh_log_scan.py`**。执行前先定位 `SKILL_DIR`（若调用方已注入技能目录路径，直接赋给 `SKILL_DIR` 即可）：
+所有脚本与资源路径均相对于本 `SKILL.md` 所在技能目录（`SKILL_DIR`），**不要依赖当前工作目录（CWD）下的 `scripts/dsh_log_scan.py`**。执行前先按以下顺序定位 `SKILL_DIR`：
+1. 优先使用调用方注入或宿主替换的技能目录绝对路径（Claude Code 支持将 `${CLAUDE_SKILL_DIR}` 替换为本技能目录绝对路径；其他宿主由调用方直接传入技能目录路径）；
+2. 未替换/未传入时，按候选安装目录依次兜底探测（覆盖 `npx skills` 项目级/全局安装、仓库开发态、Claude Code、DSH）；
+3. 若全部候选路径均未命中，**必须立即报错“未定位到技能目录，请给出安装路径”并停止，绝不静默跳过脚本直接分析**。
 
 ```bash
-# 定位脚本路径（同时兼容本地开发目录与安装到 ~/.claude/skills/ 等用户目录，与 CWD 无关）
+# 定位脚本路径（兼容 Claude Code / npx skills 项目级与全局 / 仓库开发态 / DSH，与 CWD 无关）
+SKILL_DIR=""
 for d in \
-  "${SKILL_DIR:-}" \
+  '${CLAUDE_SKILL_DIR}' \
+  "./.agents/skills/dsh-agent-behavior-analyst" \
   "./skills/dsh-agent-behavior-analyst" \
-  "$HOME/.claude/skills/dsh-agent-behavior-analyst" \
   "$HOME/.agents/skills/dsh-agent-behavior-analyst" \
+  "$HOME/.claude/skills/dsh-agent-behavior-analyst" \
   "$HOME/.dsh/skills/dsh-agent-behavior-analyst" \
   "."; do
-  [ -n "$d" ] && [ -f "$d/scripts/dsh_log_scan.py" ] && SKILL_DIR="$d" && break
+  case "$d" in ""|*'$'*) continue ;; esac
+  if [ -f "$d/scripts/dsh_log_scan.py" ]; then
+    SKILL_DIR="$d"
+    break
+  fi
 done
+if [ -z "$SKILL_DIR" ]; then
+  echo "未定位到技能目录，请给出安装路径" >&2
+  exit 1
+fi
 SCANNER="$SKILL_DIR/scripts/dsh_log_scan.py"
 ```
 
-Windows PowerShell 下同样按 `SKILL.md` 所在目录定位（无需切换 CWD）：
+Windows PowerShell 下按同样顺序定位（无需切换 CWD）：
 
 ```powershell
 $SkillDir = @(
-  $env:SKILL_DIR,
+  '${CLAUDE_SKILL_DIR}',
+  ".\.agents\skills\dsh-agent-behavior-analyst",
   ".\skills\dsh-agent-behavior-analyst",
-  (Join-Path $HOME ".claude\skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".agents\skills\dsh-agent-behavior-analyst"),
+  (Join-Path $HOME ".claude\skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".dsh\skills\dsh-agent-behavior-analyst"),
   "."
-) | Where-Object { $_ -and (Test-Path (Join-Path $_ "scripts\dsh_log_scan.py")) } | Select-Object -First 1
+) | Where-Object { $_ -and ($_ -notmatch '\$') -and (Test-Path (Join-Path $_ "scripts\dsh_log_scan.py")) } | Select-Object -First 1
+if (-not $SkillDir) {
+  Write-Error "未定位到技能目录，请给出安装路径"
+  exit 1
+}
 $Scanner = Join-Path $SkillDir "scripts\dsh_log_scan.py"
 ```
 
@@ -330,4 +348,4 @@ type log.txt | python "$SCANNER" -
 | `references/output-template.md` | 报告骨架、Prompt 补丁库、Workflow 修正库、配置建议库 |
 | `examples/sample_session.v4.jsonl` | 合成样例（死循环/审批拒绝/压缩/重试/中止轮），可跑通全流程 |
 | `examples/thresholds.json` | 阈值模板，配合 `--config` |
-| `../../tests/test_scan.py` | 仓库开发态回归测试：`python -m unittest discover -s tests` |
+| 仓库开发态：`tests/test_scan.py`（不随技能分发） | 回归测试：`python -m unittest discover -s tests` |
