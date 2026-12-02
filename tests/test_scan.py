@@ -304,12 +304,14 @@ class RuleTests(unittest.TestCase):
                    "compaction": "c1", "start_line": 10, "constraint_line": 5,
                    "constraint_seq": 5, "constraint": "禁止修改 data/ 下的原始文件",
                    "tool": "write", "line": 20, "seq": 20,
+                   "result_line": 21, "result_seq": 21,
                    "args": "data/raw.csv", "path": "data/"}]}
         out = rules.r19(rules._normalise(rep), dict(rules.DEFAULTS))
         self.assertIsNotNone(out)
         self.assertEqual(out["severity"], "high")
         self.assertEqual(out["confidence"], "E1")
         self.assertIn("L20 event=20", out["evidence"][1]["anchor"])
+        self.assertIn("L21 event=21", out["evidence"][2]["anchor"])
 
     def test_r19_retention_alone_is_only_a_hint(self):
         # 只有保留率、没有行为证据时最多 low，且需要多份摘要全 0
@@ -405,6 +407,13 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("规则内部错误", self.markdown)
 
 
+    def test_table_keeps_multiline_labels_in_one_cell(self):
+        output = render.table(["Label", "Count"], [["Choices | options\n<details>", 2]])
+        self.assertEqual(len(output.splitlines()), 3)
+        self.assertIn("Choices &#124; options &#60;details&#62;", output)
+        self.assertEqual(output.splitlines()[-1].count("|"), 3)
+
+
 class CliTests(unittest.TestCase):
     def test_markdown_renders_root_cause_and_impact(self):
         done = run_cli(SAMPLE)
@@ -441,6 +450,12 @@ class CliTests(unittest.TestCase):
         done = run_cli(SAMPLE, "--check")
         self.assertEqual(done.returncode, 0)
         self.assertIn("无阻断性问题", done.stdout)
+
+    def test_check_redacts_full_source_path_when_requested(self):
+        done = run_cli(SAMPLE, "--check", "--redact-paths")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("&#60;path&#62;", done.stdout)
+        self.assertNotIn(SAMPLE.name, done.stdout)
 
     def test_check_detects_bad_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -483,6 +498,38 @@ class CliTests(unittest.TestCase):
             done = run_cli(SAMPLE, "--out", out)
             self.assertEqual(done.returncode, 0)
             self.assertIn("结论摘要", out.read_text(encoding="utf-8"))
+
+    def test_output_path_is_hidden_in_status_with_redact_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "private workspace report.md"
+            done = run_cli(SAMPLE, "--out", out, "--redact-paths")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("已写入 <path>", done.stderr)
+            self.assertNotIn(out.name, done.stderr)
+            self.assertTrue(out.is_file())
+
+    def test_markdown_path_redaction_precedes_entity_escaping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "local & workspace"
+            folder.mkdir()
+            source = folder / "session.v4.jsonl"
+            shutil.copy(SAMPLE, source)
+            done = run_cli(source, "--redact-paths")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("workspace", done.stdout.splitlines()[4])
+            self.assertIn("&#60;path&#62;", done.stdout.splitlines()[4])
+
+    def test_config_diagnostic_reports_field_without_echoing_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cfg.json"
+            value = "fixture-only-configuration-label"
+            path.write_text(json.dumps({"error_rate_high": value}), encoding="utf-8")
+            done = run_cli(SAMPLE, "--config", path)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("[CONFIG]", done.stderr)
+            self.assertIn("error_rate_high", done.stderr)
+            self.assertNotIn(value, done.stderr)
+            self.assertNotIn(str(path), done.stderr)
 
     def test_bad_config_missing_file(self):
         done = run_cli(SAMPLE, "--config", ROOT / "no-such-config.json")
@@ -578,6 +625,41 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("sk-abcdefghijklmnop", text)
             self.assertNotIn("a.b@corp.com", text)
 
+    def test_report_masks_credential_arguments(self):
+        secret = "fixture-only-private-value"
+        fake_pat = "github_pat_" + "a" * 22 + "_" + "b" * 59
+        arguments = {
+            "auth": {"clientSecret": secret, "label": "visible-label"},
+            "description": fake_pat,
+        }
+        rows = [
+            {"type": "session", "version": 4, "id": "redaction-test", "data": {}},
+            {"type": "tool/call", "seq": 1, "data": {
+                "name": "subagent", "callId": "a", "arguments": arguments,
+            }},
+            {"type": "tool/call", "seq": 2, "data": {
+                "name": "subagent", "callId": "b", "arguments": json.dumps(arguments),
+            }},
+        ]
+        stdin = "\n".join(json.dumps(row) for row in rows) + "\n"
+        for render_format in ("md", "json"):
+            with self.subTest(render_format=render_format):
+                done = run_cli("-", "--format", render_format, stdin=stdin)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("visible-label", done.stdout)
+                self.assertIn("[REDACTED]", done.stdout)
+                self.assertNotIn(secret, done.stdout)
+                self.assertNotIn("github_pat_", done.stdout)
+                if render_format == "json":
+                    report = json.loads(done.stdout)["report"]
+                    self.assertEqual(report["counts"]["tool_calls"], 2)
+                    self.assertEqual(len(report["delegation_calls"]), 2)
+
+                raw = run_cli("-", "--format", render_format, "--no-redact", stdin=stdin)
+                self.assertEqual(raw.returncode, 0, raw.stderr)
+                self.assertIn(secret, raw.stdout)
+                self.assertIn(fake_pat, raw.stdout)
+
 
 class GenericTests(unittest.TestCase):
     def _write(self, folder, rows):
@@ -648,6 +730,14 @@ class RedactTests(unittest.TestCase):
         cleaned = redact.redact(data)
         self.assertNotIn("a.b@corp.com", json.dumps(cleaned))
         self.assertEqual(cleaned["count"], 1)
+
+    def test_redact_masks_nested_and_quoted_credentials(self):
+        data = {"outer": [{"access_token": {"value": "fixture"}, "prompt_tokens": 42}]}
+        expected = {"outer": [{"access_token": "[REDACTED]", "prompt_tokens": 42}]}
+        self.assertEqual(redact.redact(data), expected)
+        self.assertEqual(json.loads(redact.redact(json.dumps(data))), expected)
+        self.assertEqual(redact.redact_str('note "password": "fixture"'),
+                         'note "password": "[REDACTED]"')
 
     def test_clip(self):
         clipped = redact.clip("x" * 500, 10)
@@ -722,6 +812,20 @@ class RegressionTests(unittest.TestCase):
                               {"path": "/home/dev/project/data/a.csv"})
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["constraint_line"], 2)
+
+    def test_scope_accepts_only_resolved_candidates_inside_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            root = parent / "sessions"
+            root.mkdir()
+            local = root / "session.jsonl"
+            adjacent = parent / "adjacent.jsonl"
+            local.touch()
+            adjacent.touch()
+            self.assertEqual(cli._session_file(local, root), local)
+            self.assertIsNone(cli._session_file(adjacent, root))
+            self.assertEqual(cli.collect_files(root), [local])
+            self.assertEqual(cli.collect_files(adjacent), [adjacent])
 
     def test_link_children_prefers_parent_session(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -806,6 +910,35 @@ class RegressionTests(unittest.TestCase):
             long_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
             body = cli.list_sessions(str(tmp_path))
             self.assertLess(body.index("long.jsonl"), body.index("short.jsonl"))
+    def test_bare_filename_does_not_link_above_working_directory(self):
+        self.assertEqual(cli.link_children("session.v4.jsonl",
+                                          {"session": {"id": "example"}}), [])
+
+    def test_link_children_uses_heuristics_only_for_missing_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            parent = workspace / "parent"
+            parent.mkdir()
+            sessions = (("same", "current"), ("other", "other-session"), ("legacy", None), ("combined", "current"))
+            for name, recorded_parent in sessions:
+                folder = workspace / name
+                folder.mkdir()
+                data = {"createdAt": 2000}
+                if recorded_parent is not None:
+                    data["parentSession"] = recorded_parent
+                rows = [{"type": "session", "data": data}]
+                if name == "combined":
+                    rows.append({"type": "session", "data": data})
+                rows.append({"type": "subagent/descriptor", "data": {"label": "documentation"}})
+                (folder / "session.v4.jsonl").write_text(
+                    "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+                )
+            report = {"session": {"id": "current", "created_at": 1000},
+                      "delegation_calls": [{"spawn": True, "args": "documentation", "ts": 2000}]}
+            children = cli.link_children(parent / "session.v4.jsonl", report)
+            self.assertEqual({row["session"]: row["matched"] for row in children},
+                             {"same": "parentSession", "legacy": "label"})
+
     def test_redact_paths_masks_absolute_paths(self):
         masked = cli.mask_paths("`D:\\a b\\c.txt` 与 C:/tmp/x.log 与 /home/dev/y.py")
         self.assertEqual(masked.count("<path>"), 3)

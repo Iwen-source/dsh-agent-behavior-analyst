@@ -12,7 +12,7 @@ import re
 from collections import Counter, defaultdict
 
 from .model import canonical, fingerprint, leaves, norm_error
-from .redact import clip
+from .redact import clip, redact, redact_credentials
 
 TOOL_KEYS = ("tool", "tool_name", "toolname", "function", "function_name", "action", "command", "cmd")
 TOOL_ROLES = ("tool", "function", "observation", "tool_result", "tool_call", "tool_use")
@@ -73,7 +73,7 @@ def _soft_mention(fields):
     return False
 
 
-def analyse_generic(events, top=12):
+def analyse_generic(events, top=12, *, mask_credentials=False):
     calls = []
     user_turns = []
     token_growth = []
@@ -102,14 +102,21 @@ def analyse_generic(events, top=12):
         hard = _hard_failure(fields)
         soft = (not hard) and _soft_mention(fields)
         if soft:
-            soft_mentions.append({"line": line, "text": clip(str(text or event), 160)})
+            snippet = text or event
+            if mask_credentials:
+                snippet = redact(snippet, clean_text=redact_credentials)
+            soft_mentions.append({"line": line, "text": clip(str(snippet), 160)})
 
         if tool:
             name = clip(str(tool), 60)
             args = _first(fields, ARGS_KEYS)
+            displayed_args = args
+            if mask_credentials:
+                displayed_args = redact(args, clean_text=redact_credentials)
+            args_text = canonical(displayed_args) if displayed_args is not None else ""
             calls.append({"line": line, "name": name,
                           "fp": fingerprint(name, args),
-                          "args": clip(canonical(args) if args is not None else "", 200),
+                          "args": clip(args_text, 200),
                           "error_text": clip(str(text or ""), 400),
                           "hard": hard, "soft": soft,
                           "size": len(str(text or ""))})

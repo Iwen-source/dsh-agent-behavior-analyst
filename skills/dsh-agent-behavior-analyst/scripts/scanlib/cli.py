@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -18,46 +19,85 @@ from pathlib import Path
 from . import __version__
 from .dsh import DshAnalyser
 from .generic import analyse_generic
-from .model import event_meta, iter_events, looks_like_dsh
-from .reader import open_text
-from .redact import redact_str
+from .model import EventInputLimitError, event_meta, iter_events, looks_like_dsh
+from .reader import ReaderError, open_text
+from .redact import redact, redact_str
 from .render import human_bytes, render_json, render_markdown, table
 from .rules import DEFAULTS, evaluate
 
 SESSION_SUFFIXES = {".zstd", ".zst", ".jsonl", ".json", ".log", ".txt", ".gz"}
 DETECT_SAMPLE = 50
 LIST_LIMIT = 200
+CONFIG_LIMIT = 1024 * 1024
 
 
 class ScanError(RuntimeError):
-    pass
+    def __init__(self, message, *, code="SOURCE"):
+        super().__init__(message)
+        self.code = code
+
+
+def _diagnostic_error(exc):
+    if isinstance(exc, ScanError):
+        return exc.code, str(exc)
+    if isinstance(exc, (ReaderError, EventInputLimitError)):
+        return "READ", str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return "SOURCE", "找不到指定的日志文件。"
+    if isinstance(exc, PermissionError):
+        return "READ", "没有权限读取指定的日志。"
+    if isinstance(exc, OSError):
+        return "READ", "无法读取指定的日志，请检查文件及访问权限。"
+    return "DATA", "日志包含无法处理的数据，请用 --check 核对输入。"
 
 
 SESSION_NAMES = ("session.v4.jsonl.zstd", "session.v4.jsonl", "session.jsonl.zstd",
                  "session.jsonl", "session.v4.json", "session.json")
 
 
+def _resolve_in_root(path, root):
+    """Return the actual path only if it stays under the resolved root."""
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return resolved if resolved.is_relative_to(root) else None
+
+
+def _session_file(path, root):
+    resolved = _resolve_in_root(path, root)
+    # Keep implicit selection on ordinary files. Explicit paths can still use links.
+    return resolved if resolved == path and resolved.is_file() else None
+
+
 def resolve_dir_source(path):
     """目录 → 目录里的会话文件。DSH 的会话目录名是 session-xxxx，直接传目录很自然。"""
+    root = Path(path).resolve(strict=True)
     for name in SESSION_NAMES:
-        candidate = Path(path) / name
-        if candidate.is_file():
+        candidate = _session_file(root / name, root)
+        if candidate is not None:
             return str(candidate)
-    found = sorted(Path(path).glob("*.jsonl*")) + sorted(Path(path).glob("*.json"))
+    found = []
+    for pattern in ("*.jsonl*", "*.json"):
+        for path in sorted(root.glob(pattern)):
+            candidate = _session_file(path, root)
+            if candidate is not None and candidate not in found:
+                found.append(candidate)
     if len(found) > 1:
-        names = "、".join(item.name for item in found[:8])
-        raise ScanError("目录里有 %d 份候选日志，无法确定扫哪一份：%s。"
-                        "请指定其中一个文件，或先用 --list 看各会话概况"
-                        % (len(found), names))
+        raise ScanError("目录里有 %d 份候选日志，无法确定扫哪一份。"
+                        "请指定其中一个文件，或先用 --list 看各会话概况" % len(found))
     if found:
         return str(found[0])
-    raise ScanError("目录里没有会话文件：%s（用 --list 看目录，或指定到 session.v4.jsonl.zstd）" % path)
+    raise ScanError("目录里没有会话文件可自动读取（用 --list 看目录，或指定到 session.v4.jsonl.zstd）")
 
 
-def scan(src, top=12, thresholds=None, children=None, link=False):
+def scan(src, top=12, thresholds=None, children=None, link=False, *, mask_credentials=False):
     """Analyse one source. Returns (report, evaluation, meta)."""
+    link_source = src
     if src != "-" and Path(src).is_dir():
-        src = resolve_dir_source(src)
+        directory = Path(src)
+        src = resolve_dir_source(directory)
+        link_source = directory / Path(src).name
     # 阈值只有一个来源：rules.DEFAULTS。这里补全，信号表与规则表才不会各用一套默认值。
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in (thresholds or {}).items() if k in merged})
@@ -80,17 +120,18 @@ def scan(src, top=12, thresholds=None, children=None, link=False):
             if len(head) >= DETECT_SAMPLE:
                 break
         if looks_like_dsh(head):
-            analyser = DshAnalyser()
+            analyser = DshAnalyser(mask_credentials=mask_credentials)
             for event in head:
                 analyser.feed(event)
             for event in iterator:
                 analyser.feed(event)
             report = analyser.report(top=top, thresholds=thresholds, children=children)
         else:
-            report = analyse_generic(chain(head, iterator), top=top)
+            report = analyse_generic(chain(head, iterator), top=top,
+                                     mask_credentials=mask_credentials)
     if link:
         try:
-            children = link_children(src, report)
+            children = link_children(link_source, report)
             report["children"] = children
             report["delegation"]["children_linked"] = len(children)
             total = round(sum(float(row.get("duration_s") or 0) for row in children), 1)
@@ -107,11 +148,11 @@ def scan(src, top=12, thresholds=None, children=None, link=False):
             report["delegation"]["turns_total"] = parent_turns + child_turns
             if not children:
                 report["delegation"]["link_note"] = (
-                    "同目录下没有找到子会话文件（没有首行 parentSession 指向本会话的会话）。"
+                    "同目录下没有找到子会话文件（无可确认或推断的关联）。"
                     "本部署可能把子代理记在日志内（subagent/descriptor、job/settled），"
                     "第五维按日志内事件评估，不要据此判“没用子代理”。")
-        except OSError as exc:
-            report["delegation"]["link_note"] = "关联子会话失败：%s" % exc
+        except OSError:
+            report["delegation"]["link_note"] = "无法读取相邻会话目录，请检查目录及访问权限。"
     report["format_detail"] = {
         "mode": meta.get("mode"), "decoder": meta.get("decoder"),
         "syntax": meta.get("syntax"), "bad_lines": meta.get("bad_lines", 0),
@@ -131,12 +172,12 @@ def mask_paths(text):
     这也是报告模板坚持给路径加反引号的原因。
     """
     def _quoted(match):
-        inner = match.group(1)
+        inner = match.group(2)
         if re.match(r"(?:[A-Za-z]:[\\/]|\\\\|/)", inner):
             return "<path>"
         return match.group(0)
 
-    text = re.sub(r"`([^`\n]+)`", _quoted, text)
+    text = re.sub(r"""(?P<quote>[`"'])([^`"'\n]+)(?P=quote)""", _quoted, text)
     text = re.sub(r"[A-Za-z]:[\\/][^\s\"'`;,|)]+", "<path>", text)
     text = re.sub(r"\\\\[^\s\"'`;,|)]+", "<path>", text)
     return re.sub(r"/(?:home|Users|mnt|opt|srv|var|tmp)/[^\s\"'`;,|)]+", "<path>", text)
@@ -154,14 +195,20 @@ def mask_path(value, keep=2):
     return head + "...\\" + "\\".join(parts[-keep:])
 
 
-def check(src, mask=False):
+def check(src, mask=False, *, redact_paths=False):
     """Integrity self-check: what the reader saw and what is missing."""
     if str(src) != "-" and Path(src).is_dir():
         raise ScanError("--check 只接受单个日志文件；目录请用 --list 先看各会话概况")
     report, evaluation, meta = scan(src, top=0)
     integrity = report.get("integrity") or {}
+    displayed_path = meta["path"]
+    if str(src) != "-":
+        if redact_paths:
+            displayed_path = "<path>"
+        elif mask:
+            displayed_path = mask_path(displayed_path)
     rows = [
-        ["文件", mask_path(meta["path"]) if mask else meta["path"]],
+        ["文件", displayed_path],
         ["大小", "—" if str(src) == "-" else human_bytes(meta["bytes"])],
         ["解码", meta.get("decoder")],
         ["语法", meta.get("syntax")],
@@ -189,24 +236,35 @@ def check(src, mask=False):
     return table(["项", "值"], rows), problems
 
 
-def count_files(target):
+def _iter_session_files(target):
     path = Path(target)
     if path.is_file():
-        return 1
+        yield path  # 用户显式指定文件
+        return
     if not path.is_dir():
+        raise ScanError("日志路径不存在或无法读取")
+    root = path.resolve(strict=True)
+    for directory, subdirs, names in os.walk(root):
+        folder = Path(directory)
+        # 剪除链接目录，避免 Windows junction、别名和循环扩大自动扫描范围。
+        subdirs[:] = [name for name in subdirs
+                      if _resolve_in_root(folder / name, root) == folder / name]
+        for name in names:
+            path = folder / name
+            if path.suffix.lower() in SESSION_SUFFIXES:
+                candidate = _session_file(path, root)
+                if candidate is not None:
+                    yield candidate
+
+
+def count_files(target):
+    if not Path(target).exists():
         return 0
-    return sum(1 for item in path.rglob("*")
-               if item.is_file() and item.suffix.lower() in SESSION_SUFFIXES)
+    return len(set(_iter_session_files(target)))
 
 
 def collect_files(target):
-    path = Path(target)
-    if path.is_file():
-        return [path]
-    if not path.is_dir():
-        raise ScanError("路径不存在：%s" % path)
-    files = [item for item in path.rglob("*")
-             if item.is_file() and item.suffix.lower() in SESSION_SUFFIXES]
+    files = list(dict.fromkeys(_iter_session_files(target)))
     files.sort(key=lambda item: item.stat().st_mtime, reverse=True)
     return files[:LIST_LIMIT]
 
@@ -230,8 +288,9 @@ def _display_name(path):
 def quick_row(path):
     try:
         report, _evaluation, meta = scan(str(path), top=1)
-    except (OSError, RuntimeError, ValueError) as exc:
-        return {"name": _display_name(path), "error": str(exc)[:80]}
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        code, reason = _diagnostic_error(exc)
+        return {"name": _display_name(path), "error": "[%s] %s" % (code, reason)}
     counts = report["counts"]
     reasons = report.get("turn_reasons") or {}
     aborted = reasons.get("aborted", 0)
@@ -297,6 +356,8 @@ def _head_meta(path):
             for index, event in enumerate(iter_events(handle, {})):
                 etype, data, _seq, _ts = event_meta(event)
                 if etype == "session":
+                    if head:
+                        return {}  # 多个会话起点使描述符归属不明确
                     head = {"session": data.get("id"), "parent": data.get("parentSession"),
                             "origin": data.get("origin"),
                             "depth": data.get("delegationDepth"),
@@ -345,34 +406,38 @@ def _child_stats(path):
 def link_children(path, report):
     """把子代理会话关联到父会话。
 
-    关联优先级：**子会话首行的 `parentSession`**（确定性）> label 命中 > 时间相邻（±5 分钟）。
-    子代理会话是独立文件，父会话里只有发起调用、没有子会话的事件；同 workspace 并发
-    多个父会话时，只有 parentSession 能保证不串号。
+    优先使用子会话记录的 parentSession。仅在该字段缺失时按标签或时间推断。
     """
-    folder = Path(path).parent
-    workspace = folder.parent
+    if str(path) == "-":
+        return []
+    requested_folder = Path(path).parent
+    workspace = requested_folder.parent.resolve(strict=True)
+    folder = _resolve_in_root(requested_folder, workspace)
     parent_id = (report.get("session") or {}).get("id")
     spawns = [call for call in (report.get("delegation_calls") or []) if call.get("spawn")]
-    if not workspace.is_dir():
+    if folder is None or workspace == folder:
         return []
     children = []
     for candidate in workspace.iterdir():
-        if not candidate.is_dir() or candidate.name == folder.name:
+        if candidate == folder or _resolve_in_root(candidate, workspace) != candidate or not candidate.is_dir():
             continue
         log = None
         for name in ("session.v4.jsonl.zstd", "session.v4.jsonl", "session.jsonl"):
-            if (candidate / name).is_file():
-                log = candidate / name
+            log = _session_file(candidate / name, candidate)
+            if log is not None:
                 break
         if log is None:
             continue
         head = _head_meta(log)
         if not head.get("descriptor"):
             continue
+        recorded_parent = head.get("parent")
+        if recorded_parent is not None and (not parent_id or recorded_parent != parent_id):
+            continue
         label = str(head["descriptor"].get("label") or "")
         matched, delta = None, None
         parent_created = (report.get("session") or {}).get("created_at")
-        if parent_id and head.get("parent") == parent_id:
+        if recorded_parent is not None:
             matched = "parentSession"
             # 时间差统一口径：子会话创建 − 父会话创建（秒）。父会话没有 createdAt 时留空。
             if head.get("created_at") and parent_created:
@@ -408,60 +473,67 @@ def _need_number(key, value):
     """校验一个阈值：数字类型 + 合理范围（比例 0–1、计数/毫秒正整数）。"""
     default = DEFAULTS[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ScanError("配置项 %s 需要数字，收到 %s（%s）"
-                        % (key, json.dumps(value, ensure_ascii=False)[:40], type(value).__name__))
+        raise ScanError("配置项 %s 需要数字。" % key, code="CONFIG")
     if isinstance(default, float):
-        number = float(value)
-        if not 0 <= number <= 1:
-            raise ScanError("配置项 %s 是比例，取值应在 [0, 1] 之间（60%% 写成 0.6），收到 %r"
-                            % (key, value))
-        return number
-    number = int(value)
-    if number != value or number <= 0:
-        raise ScanError("配置项 %s 需要正整数，收到 %r" % (key, value))
-    return number
+        if not 0 <= value <= 1:
+            raise ScanError("配置项 %s 是比例，取值应在 [0, 1] 之间（60%% 写成 0.6）。" % key, code="CONFIG")
+        return float(value)
+    if value <= 0 or (isinstance(value, float) and not value.is_integer()):
+        raise ScanError("配置项 %s 需要正整数。" % key, code="CONFIG")
+    return int(value)
 
 
 def load_config(path):
     if not path:
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        with open(path, "rb") as handle:
+            raw = handle.read(CONFIG_LIMIT + 1)
     except OSError as exc:
-        raise ScanError("读不到配置文件 %s：%s" % (path, exc.strerror or exc))
-    except ValueError as exc:
-        raise ScanError("配置文件不是合法 JSON（%s）：%s" % (path, exc))
+        raise ScanError("读不到配置文件，请检查文件及访问权限。", code="CONFIG") from exc
+    if len(raw) > CONFIG_LIMIT:
+        raise ScanError("配置文件超过 1 MiB。", code="CONFIG")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ScanError("配置文件不是合法 JSON，请使用 UTF-8 编码。", code="CONFIG") from exc
     if not isinstance(data, dict):
-        raise ScanError("配置文件必须是 JSON 对象，例如 {\"error_rate_high\": 0.2}")
-    unknown = [key for key in data
-               if key not in DEFAULTS and key not in ("top", "thresholds")
-               and not key.startswith("_")]
-    if unknown:
-        raise ScanError(
-            "配置文件里有未知阈值：%s\n可用键：%s"
-            % (", ".join(sorted(unknown)), ", ".join(sorted(DEFAULTS))))
+        raise ScanError("配置文件必须是 JSON 对象。", code="CONFIG")
+    if any(key not in DEFAULTS and key not in ("top", "thresholds") and not key.startswith("_") for key in data):
+        raise ScanError("配置文件里有未知阈值。可用键：%s" % ", ".join(sorted(DEFAULTS)), code="CONFIG")
     for key in [item for item in data if item in DEFAULTS]:
         data[key] = _need_number(key, data[key])
     if "top" in data:
         top = data["top"]
         if isinstance(top, bool) or not isinstance(top, int) or top < 1:
-            raise ScanError("配置项 top 需要 ≥1 的整数，收到 %r" % (top,))
+            raise ScanError("配置项 top 需要 ≥1 的整数。", code="CONFIG")
     thresholds = data.get("thresholds")
     if thresholds is not None:
         if not isinstance(thresholds, dict):
-            raise ScanError("thresholds 需要 JSON 对象，例如 {\"context_pct_medium\": 0.5}")
-        unknown = [key for key in thresholds if key not in DEFAULTS and not key.startswith("_")]
-        if unknown:
-            raise ScanError("thresholds 里有未知阈值：%s" % ", ".join(sorted(unknown)))
+            raise ScanError("thresholds 需要 JSON 对象。", code="CONFIG")
+        if any(key not in DEFAULTS and not key.startswith("_") for key in thresholds):
+            raise ScanError("thresholds 里有未知阈值。可用键：%s" % ", ".join(sorted(DEFAULTS)), code="CONFIG")
         for key in list(thresholds):
             if key in DEFAULTS:
                 thresholds[key] = _need_number(key, thresholds[key])
     return data
 
 
+_MISSING_SOURCE = "需要指定日志文件、目录或 -（--list 也必须给一个目录）"
+_TOP_TYPE = "需要一个整数"
+_TOP_RANGE = "必须 ≥1（0 会让所有表格变空）"
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse 的错误可能拼入用户传入的参数，只展示可信的用法提示。
+        hints = (_MISSING_SOURCE, _TOP_TYPE, _TOP_RANGE)
+        reason = next((hint for hint in hints if message.endswith(hint)), "命令参数有误，请查看 --help。")
+        super().error("[USAGE] " + reason)
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="dsh-log-scan",
         description="分析 AI Agent 会话日志，产出带日志锚点的行为诊断。",
     )
@@ -477,7 +549,7 @@ def build_parser():
     parser.add_argument("--config", help="JSON 配置文件：{top, thresholds}")
     parser.add_argument("--no-redact", action="store_true", help="关闭脱敏（不建议）")
     parser.add_argument("--redact-paths", action="store_true",
-                        help="把报告里的绝对路径换成 <path>（对外分享时用）")
+                        help="遮盖报告和终端提示里的路径（对外分享时用）")
     parser.add_argument("--no-timestamp", action="store_true",
                         help="报告里不写扫描时间/耗时，便于两次运行做 diff")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -488,9 +560,9 @@ def _positive_int(text):
     try:
         value = int(text)
     except (TypeError, ValueError):
-        raise argparse.ArgumentTypeError("需要一个整数：%r" % (text,))
+        raise argparse.ArgumentTypeError(_TOP_TYPE)
     if value < 1:
-        raise argparse.ArgumentTypeError("必须 ≥1（0 会让所有表格变空）")
+        raise argparse.ArgumentTypeError(_TOP_RANGE)
     return value
 
 
@@ -506,7 +578,19 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.source:
-        parser.error("需要指定日志文件、目录或 -（--list 也必须给一个目录）")
+        parser.error(_MISSING_SOURCE)
+
+    def clean_text(text):
+        text = redact_str(text)
+        return mask_paths(text) if args.redact_paths else text
+
+    def clean_report_text(text):
+        # A structured field that starts with a path may contain Windows spaces.
+        if args.redact_paths and re.match(r"(?:[A-Za-z]:[\\/]|\\\\|/)", text):
+            return "<path>"
+        return clean_text(text)
+
+    json_report = args.format == "json" and not (args.list or args.check)
     try:
         config = load_config(args.config)
         top = int(config.get("top", args.top))
@@ -517,7 +601,7 @@ def main(argv=None):
             text = "# 多会话体检\n\n" + list_sessions(args.source)
             code = 0
         elif args.check:
-            body, problems = check(args.source, mask=not args.no_redact)
+            body, problems = check(args.source, mask=not args.no_redact, redact_paths=args.redact_paths)
             text = "# 日志完整性自检\n\n" + body
             if problems:
                 text += "\n\n**问题**\n\n" + "\n".join("- " + problem for problem in problems)
@@ -528,30 +612,33 @@ def main(argv=None):
         else:
             report, evaluation, meta = scan(args.source, top=top,
                                             thresholds=thresholds,
-                                            link=args.link_subagents)
-            if args.format == "json":
+                                            link=args.link_subagents,
+                                            mask_credentials=not args.no_redact)
+            if not args.no_redact:
+                report, evaluation, meta = redact((report, evaluation, meta), clean_text=clean_report_text)
+            if json_report:
                 text = render_json(report, evaluation, meta)
             else:
                 text = render_markdown(report, evaluation, meta,
                                        no_timestamp=args.no_timestamp)
             code = 0
-        if not args.no_redact:
-            text = redact_str(text) if isinstance(text, str) else text
-            if args.redact_paths and isinstance(text, str):
-                text = mask_paths(text)
+        if not args.no_redact and not json_report:
+            text = clean_text(text)
         if args.out:
-            Path(args.out).write_text(text, encoding="utf-8")
-            sys.stderr.write("已写入 %s（%d 字符）\n" % (args.out, len(text)))
+            try:
+                Path(args.out).write_text(text, encoding="utf-8")
+            except OSError as exc:
+                raise ScanError("无法写入报告，请检查输出目录及访问权限。", code="OUTPUT") from exc
+            destination = "<path>" if args.redact_paths else redact_str(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", args.out))
+            sys.stderr.write("已写入 %s（%d 字符）\n" % (destination, len(text)))
         else:
             sys.stdout.write(text)
             if not text.endswith("\n"):
                 sys.stdout.write("\n")
         return code
-    except TypeError as exc:
-        sys.stderr.write("出错：数据类型不对（%s）。请检查 --config 里的阈值是否为数字\n" % exc)
-        return 1
-    except (OSError, RuntimeError, ValueError) as exc:
-        sys.stderr.write("出错：%s\n" % exc)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        error_code, reason = _diagnostic_error(exc)
+        sys.stderr.write("出错 [%s]：%s\n" % (error_code, clean_text(reason)))
         return 1
 
 

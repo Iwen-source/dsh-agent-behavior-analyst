@@ -156,7 +156,7 @@ npx skills add Iwen-source/dsh-agent-behavior-analyst
 | R16 | 两次交互之间静默 ≥ 5 分钟（轮次结束/审批后等待不算） | 漂移 |
 | R17 | 日志完整性异常（坏行/缺配对/seq 回退） | 数据 |
 | R18 | 样本不足（< 20 事件或 < 3 次工具调用） | 数据 |
-| R19 | 压缩后出现违反压缩前**否定型**用户约束的写操作（E1：否定词与路径同子句且在路径之前，路径前缀命中；例外句"除了 X 之外"不算；"禁止…，绝对路径是 X"会把禁令带到下一子句；同子句"不要动 /a 而是写到 /b"只报 /a；引号里的规则原文算转述；Windows/Unix 路径都归一化）；"3 次以上压缩且保留率全为 0"只是辅助信号（E3） | 上下文健康 |
+| R19 | 压缩后的写入调用触及压缩前的否定型用户约束，且日志记录唯一配对的成功结果（E1，复核实际影响）。多次摘要均未保留约束特征词可单列为 E3 线索 | 上下文健康 |
 | R20 | 后段用户消息里首条目标词**一条不剩**（覆盖 0%），且 ≥2 处显式纠偏（"不是我要的/跑偏了/不放行"）；用户说"这题不做了/换成别的"算目标变更，跳过。只报交集：后段还提过任一目标词就是返工，不报漂移 | 目标漂移 |
 
 阈值都可以用 `--config` 覆盖（示例见 [`skills/dsh-agent-behavior-analyst/examples/thresholds.json`](skills/dsh-agent-behavior-analyst/examples/thresholds.json)）。
@@ -171,7 +171,7 @@ npx skills add Iwen-source/dsh-agent-behavior-analyst
 | 四、提示词与约束失效 | 忽略禁止项；约束太弱或被覆盖 | `约束候选` / `审批摩擦` / `错误聚类` |
 | 五、子代理协作与委派效率 | 委派指令不清；父代理空等或重做 | `子代理` / `后台任务` / `时间线长间隔` |
 
-加 `--link-subagents` 时，子会话按首行 `parentSession` 关联（不会串号），并汇总"子代理合计耗时 ÷ 父会话墙钟"——占比很低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等；多个子代理并行时耗时区间会重叠，合计可能超过墙钟。首屏的轮次是**父会话自身**的 `turn/start`，括号里才是"含子会话合计"。
+加 `--link-subagents` 时，子会话记录的 `parentSession` 须与父会话匹配。缺少该字段时可按标签或时间推断。报告汇总"子代理合计耗时 ÷ 父会话墙钟"——占比很低时，长时间无事件更可能是父代理自己在跑长任务，而不是空等；多个子代理并行时耗时区间会重叠，合计可能超过墙钟。首屏的轮次是**父会话自身**的 `turn/start`，括号里才是"含子会话合计"。
 
 详细阈值、常见误判和"证据不足怎么写"在 [`skills/dsh-agent-behavior-analyst/references/diagnosis-playbook.md`](skills/dsh-agent-behavior-analyst/references/diagnosis-playbook.md)；事件字段速查在 [`skills/dsh-agent-behavior-analyst/references/dsh-log-format.md`](skills/dsh-agent-behavior-analyst/references/dsh-log-format.md)。
 
