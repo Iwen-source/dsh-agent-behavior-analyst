@@ -88,7 +88,7 @@ npx skills add Iwen-source/dsh-agent-behavior-analyst
 
 # 方式二：Claude Code 插件市场（.claude-plugin/marketplace.json）
 claude plugin marketplace add Iwen-source/dsh-agent-behavior-analyst
-claude plugin install dsh-agent-behavior-analyst@dsh-agent-behavior-analyst
+claude plugin install dsh-agent-behavior-analyst@iwen-skills
 ```
 
 - Claude Code：`~/.claude/skills/dsh-agent-behavior-analyst`

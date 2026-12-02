@@ -111,8 +111,7 @@ $SkillDir = @(
   "."
 ) | Where-Object { $_ -and ($_ -notmatch '\$') -and (Test-Path (Join-Path $_ "scripts\dsh_log_scan.py")) } | Select-Object -First 1
 if (-not $SkillDir) {
-  Write-Error "未定位到技能目录，请给出安装路径"
-  exit 1
+  throw "未定位到技能目录，请给出安装路径"
 }
 $Scanner = Join-Path $SkillDir "scripts\dsh_log_scan.py"
 
@@ -126,8 +125,7 @@ foreach ($cand in @(,@("python"), ,@("python3"), ,@("py", "-3"))) {
   }
 }
 if (-not $PyExe) {
-  Write-Error "依赖不满足：需要 Python >= 3.9（requires-python >=3.9），当前环境未检测到符合版本的解释器。请安装或切换到 Python 3.9+ 后重试。"
-  exit 1
+  throw "依赖不满足：需要 Python >= 3.9（requires-python >=3.9），当前环境未检测到符合版本的解释器。请安装或切换到 Python 3.9+ 后重试。"
 }
 ```
 
