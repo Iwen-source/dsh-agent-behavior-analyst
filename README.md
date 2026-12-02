@@ -208,14 +208,15 @@ dsh-agent-behavior-analyst/
     │   ├── real-30events.v4.jsonl.gz   # 真实会话派生（样本不足路径）
     │   ├── *.golden.json               # 上面两份的计数/结论快照
     │   └── synthetic-user-prompts.json # R20 锚点（按真实测量值重造，不含真实原文）
-    ├── test_reader_security.py         # 外部解压器安全查找测试（2 条）
-    └── test_scan.py                    # 主回归测试（133 条；合计 135 条回归测试）
+    ├── test_evidence_integrity.py      # 锚点与证据完整性测试（9 条）
+    ├── test_reader_security.py         # 读取边界与外部解压器安全测试（11 条）
+    └── test_scan.py                    # 主回归测试（143 条；三文件合计 163 条回归测试）
 ```
 
 ## 开发与测试
 
 ```bash
-python -m unittest discover -s tests -v     # 135 tests, 纯标准库
+python -m unittest discover -s tests -v     # 163 tests, 纯标准库
 python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl --check
 python -m ruff check .                      # 需要先 pip install ruff，配置在 pyproject.toml
 
