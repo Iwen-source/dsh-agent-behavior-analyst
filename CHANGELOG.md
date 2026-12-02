@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.0 — 2026-12-02
+
+### Added
+- **五端原生会话日志适配（DSH / Claude Code / Codex / WorkBuddy / Antigravity）**：新增 `skills/dsh-agent-behavior-analyst/scripts/scanlib/adapters.py`，自动探测并归一化 Claude Code / WorkBuddy JSONL（`tool_use`/`tool_result` + Anthropic 缓存 usage + `summary` 压缩）、Codex rollout JSONL（`session_meta`/`response_item`/`event_msg` + OpenAI 缓存拆分 + `turn_aborted`）与 Antigravity `transcript.jsonl`（`USER_INPUT`/`PLANNER_RESPONSE`/`GENERIC` + `input_tokens`/`cache_read_tokens`），直接复用 `DshAnalyser` 与 R01–R20 规则引擎。
+- **多端插件清单**：新增根目录 `plugin.json`（Antigravity 原生插件清单）与 `.claude-plugin/plugin.json`（Claude Code / WorkBuddy 插件清单）。
+- **五端定位与文档**：扩展 `SKILL.md` 触发描述、五端默认日志路径表与全套项目级/全局技能目录兜底（新增 `~/.codex/skills/`、`./.workbuddy/skills/`、`~/.workbuddy/skills/`、`~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/`）；新增 `references/supported-formats.md`；`cli.py` 目录自动解析与 `--list` 支持 `transcript.jsonl` / `transcript_full.jsonl`。
+- **回归测试（168 → 173）**：新增 `tests/test_adapters.py`（5 条），覆盖 Claude Code、WorkBuddy、Codex、Antigravity 原生解析、token 口径、R02 命中、脱敏防泄露、目录自动解析及多端插件清单一致性。
+
 ## v0.4.1 — 2026-12-02
 
 ### Added

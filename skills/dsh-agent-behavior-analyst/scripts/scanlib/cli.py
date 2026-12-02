@@ -17,9 +17,10 @@ from itertools import chain
 from pathlib import Path
 
 from . import __version__
+from .adapters import STRUCTURED_FORMATS, adapt_events, detect_format
 from .dsh import DshAnalyser
 from .generic import analyse_generic
-from .model import EventInputLimitError, event_meta, iter_events, looks_like_dsh
+from .model import EventInputLimitError, event_meta, iter_events
 from .reader import ReaderError, open_text
 from .redact import redact, redact_str
 from .render import human_bytes, render_json, render_markdown, table
@@ -52,7 +53,8 @@ def _diagnostic_error(exc):
 
 
 SESSION_NAMES = ("session.v4.jsonl.zstd", "session.v4.jsonl", "session.jsonl.zstd",
-                 "session.jsonl", "session.v4.json", "session.json")
+                 "session.jsonl", "session.v4.json", "session.json",
+                 "transcript.jsonl", "transcript_full.jsonl")
 
 
 def _resolve_in_root(path, root):
@@ -119,13 +121,14 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *, mask_creden
             head.append(event)
             if len(head) >= DETECT_SAMPLE:
                 break
-        if looks_like_dsh(head):
+        fmt = detect_format(head, src)
+        if fmt in STRUCTURED_FORMATS:
             analyser = DshAnalyser(mask_credentials=mask_credentials)
-            for event in head:
-                analyser.feed(event)
-            for event in iterator:
+            stream = chain(head, iterator) if fmt == "dsh-v4" else adapt_events(fmt, chain(head, iterator), source_path=src)
+            for event in stream:
                 analyser.feed(event)
             report = analyser.report(top=top, thresholds=thresholds, children=children)
+            report["format"] = fmt
         else:
             report = analyse_generic(chain(head, iterator), top=top,
                                      mask_credentials=mask_credentials)
@@ -282,6 +285,11 @@ def _display_name(path):
                 return folder[:16]
         if len(folder) >= 8:  # 裸 uuid 目录：子代理会话
             return folder[:8]
+    if path.name in ("transcript.jsonl", "transcript_full.jsonl"):
+        parts = path.parts
+        for idx, part in enumerate(parts):
+            if part == "brain" and idx + 1 < len(parts):
+                return parts[idx + 1][:12]
     return path.name
 
 

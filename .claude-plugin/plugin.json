@@ -1,0 +1,27 @@
+{
+  "name": "dsh-agent-behavior-analyst",
+  "description": "Post-mortem analysis skill for AI agent session logs across DSH (DeepSeek Harness), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored prompt patches, workflow fixes, and configuration adjustments.",
+  "version": "0.5.0",
+  "author": {
+    "name": "Iwen-source",
+    "url": "https://github.com/Iwen-source"
+  },
+  "homepage": "https://github.com/Iwen-source/dsh-agent-behavior-analyst",
+  "repository": "https://github.com/Iwen-source/dsh-agent-behavior-analyst",
+  "license": "MIT",
+  "keywords": [
+    "agent",
+    "agent-skills",
+    "observability",
+    "session-log",
+    "claude-code",
+    "codex",
+    "workbuddy",
+    "antigravity",
+    "deepseek-harness",
+    "dsh"
+  ],
+  "skills": [
+    "./skills/dsh-agent-behavior-analyst"
+  ]
+}

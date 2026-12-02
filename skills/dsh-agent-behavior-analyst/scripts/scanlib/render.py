@@ -137,7 +137,7 @@ def _verdict(rep, evaluation):
     bullets.append("- 事件 **%d** 条，工具调用 **%d** 次（失败 %d，%s%%），轮次 **%s**%s。"
                    % (counts["events"], counts["tool_calls"], counts["tool_errors"],
                       counts["error_pct"], turns_text, turns_note))
-    if rep["format"] == "dsh-v4":
+    if rep["format"] != "generic":
         usage = rep.get("usage") or {}
         if usage.get("prompt_max"):
             pct = usage.get("peak_pct")
@@ -186,7 +186,7 @@ def _fleet(rep, top):
     turns_text, turns_note = _turns_label(rep)
     rows = [
         ["工具调用", counts["tool_calls"], "-"],
-        ["失败调用", counts["tool_errors"], "isError=真" if rep["format"] == "dsh-v4" else "显式状态字段"],
+        ["失败调用", counts["tool_errors"], "isError=真" if rep["format"] != "generic" else "显式状态字段"],
         ["失败率", "%s%%" % counts["error_pct"], "样本 <20 次时仅作参考"],
         ["轮次", turns_text, "turn/start 计数" + turns_note],
         ["步骤", counts["steps"], "step/start 计数"],

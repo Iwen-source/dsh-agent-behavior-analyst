@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dsh-agent-behavior-analyst"
-version = "0.4.1"
-description = "Diagnose AI agent session logs (DeepSeek Harness v4, or generic JSONL) for goal drift, wasted retries, tool inefficiency, context decay and constraint loss — with evidence-anchored fixes."
+version = "0.5.0"
+description = "Diagnose AI agent session logs across DSH (DeepSeek Harness), Claude Code, Codex, WorkBuddy, and Antigravity for goal drift, wasted retries, tool inefficiency, context decay and constraint loss — with evidence-anchored fixes."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }

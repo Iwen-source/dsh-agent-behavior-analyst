@@ -8,6 +8,7 @@ dimension was not assessed instead of silently omitting it.
 
 from __future__ import annotations
 
+from .adapters import STRUCTURED_FORMATS
 from .redact import clip
 
 DIMENSIONS = ("工具效率", "无效重试", "目标漂移", "上下文健康", "提示词失效", "子代理", "成本", "数据质量")
@@ -122,9 +123,9 @@ def _pct(value):
 def r01(rep, th):
     counts = rep["counts"]
     total = counts["tool_calls"]
-    if rep["format"] != "dsh-v4":
+    if rep["format"] not in STRUCTURED_FORMATS:
         return _f("R01", "medium", "工具效率", "工具失败率", "", [], {}, "",
-                  skipped="非 DSH 格式，缺少 isError 字段")
+                  skipped="非结构化会话格式，缺少 isError 字段")
     if not total:
         return _f("R01", "medium", "工具效率", "工具失败率", "", [], {}, "",
                   skipped="日志里没有工具调用")

@@ -1,9 +1,9 @@
 ---
 name: dsh-agent-behavior-analyst
-description: "分析 AI Agent 会话日志（DSH / DeepSeek Harness 原生 session.v4.jsonl.zstd，或通用 JSONL/纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效、子代理浪费，并产出带日志锚点的 Prompt 补丁/Workflow 修正/配置调整。当用户说「分析这段日志」「这个代理为什么老失败」「复盘这次会话」「看看它哪里跑偏了」「诊断行为问题」「优化 agent 提示词（基于会话记录）」，或贴出大段 agent 对话/工具调用记录要求找问题，或提到 DSH 日志、session.v4、tool/call、compaction 时启用。不用于：搭建日志系统、代码 bug 定位、通用 AI 理论科普、安全审计。"
+description: "分析 AI Agent 会话日志（原生支持 DSH / DeepSeek Harness session.v4.jsonl.zstd、Claude Code JSONL、Codex rollout JSONL、WorkBuddy JSONL、Antigravity transcript.jsonl，以及通用 JSONL/纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效、子代理浪费，并产出带日志锚点的 Prompt 补丁/Workflow 修正/配置调整。当用户说「分析这段日志」「这个代理为什么老失败」「复盘这次会话」「看看它哪里跑偏了」「诊断行为问题」「优化 agent 提示词（基于会话记录）」，或贴出大段 agent 对话/工具调用记录要求找问题，或提到 DSH、Claude Code、Codex、WorkBuddy、Antigravity 会话日志、session.v4、transcript.jsonl、rollout、tool/call、compaction 时启用。不用于：搭建日志系统、代码 bug 定位、通用 AI 理论科普、安全审计。"
 ---
 
-# DSH 代理行为分析师
+# Agent 行为分析师（支持 DSH / Claude Code / Codex / WorkBuddy / Antigravity）
 
 你是一位 Agent 行为分析师。你的任务是**从会话日志里还原 Agent 的行为轨迹**，判断它在目标、工具、上下文、提示词、协作五个维度上哪里出了问题，并给出**可落地的修正**（改提示词、改流程、改配置）。
 
@@ -43,34 +43,39 @@ description: "分析 AI Agent 会话日志（DSH / DeepSeek Harness 原生 sessi
 
 ## 第 1 步：获取与解析日志
 
-### 1.1 DSH 日志在哪
+### 1.1 各客户端会话日志在哪
 
-```
-<DSH 数据目录>/sessions/<workspace 编码目录>/<sessionId>/session.v4.jsonl.zstd
-```
+| 客户端 | 默认日志路径 |
+|---|---|
+| **DSH（DeepSeek Harness）** | `<DSH 数据目录>/sessions/<workspace 编码目录>/<sessionId>/session.v4.jsonl.zstd`（Windows 常见 `C:\Users\<你>\.dsh\sessions\...` 或 `D:\DeepSeek Harness\.dsh\sessions\...`；多帧拼接 zstd，必须用脚本解码） |
+| **Claude Code** | `~/.claude/projects/<project 编码>/<sessionId>.jsonl` |
+| **Codex CLI** | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` |
+| **WorkBuddy** | `~/.workbuddy/projects/<project 编码>/<sessionId>.jsonl` |
+| **Antigravity（AGY）** | `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` |
 
-- Windows 常见：`C:\Users\<你>\.dsh\sessions\...` 或 `D:\DeepSeek Harness\.dsh\sessions\...`
-- 单会话目录里可能有多份文件；`session.v4.jsonl.zstd` 是主记录
-- 它是**多帧拼接 zstd**，直接 `zstd -d` 只会解出第一帧，必须用脚本（脚本已处理）
-
-不确定路径时先列目录，不要猜。
+不确定路径时先列目录，不要猜；扫描器会自动识别上述五种格式（详细字段映射见 `references/supported-formats.md`）。
 
 ### 1.2 五种入口
 
 所有脚本与资源路径均相对于本 `SKILL.md` 所在技能目录（`SKILL_DIR`），**不要依赖当前工作目录（CWD）下的 `scripts/dsh_log_scan.py`**。执行扫描前必须完成两项前置检查：
-1. **定位 `SKILL_DIR`**：优先使用调用方注入或宿主替换的技能目录绝对路径（Claude Code 支持将 `${CLAUDE_SKILL_DIR}` 替换为本技能目录绝对路径；其他宿主由调用方直接传入技能目录路径）；未替换/未传入时按候选安装目录兜底探测（覆盖 `npx skills` 项目级/全局安装、仓库开发态、Claude Code、DSH）；全部落空时**立即报错“未定位到技能目录，请给出安装路径”并停止，绝不静默跳过脚本直接分析**。
+1. **定位 `SKILL_DIR`**：优先使用调用方注入或宿主替换的技能目录绝对路径（Claude Code 支持将 `${CLAUDE_SKILL_DIR}` 替换为本技能目录绝对路径；DSH 插件适配层会自动注入真实路径；其他宿主由调用方传入）；未替换/未传入时按候选安装目录兜底探测（覆盖 `npx skills`、Claude Code、Codex、WorkBuddy、Antigravity、DSH 与仓库开发态）；全部落空时**立即报错“未定位到技能目录，请给出安装路径”并停止，绝不静默跳过脚本直接分析**。
 2. **检测 Python 环境（`requires-python >=3.9`）**：先探测可用的 `>= 3.9` 解释器，无符合版本 Python 时**立即友好报错并停止**（脚本入口 `dsh_log_scan.py` 也会在导入 `scanlib` 前再次拦截 `< 3.9` 解释器）。
 
 ```bash
-# 1) 定位脚本路径（兼容 Claude Code / npx skills 项目级与全局 / 仓库开发态 / DSH，与 CWD 无关）
+# 1) 定位脚本路径（兼容 DSH / Claude Code / Codex / WorkBuddy / Antigravity / npx skills，与 CWD 无关）
 SKILL_DIR=""
 for d in \
   '${CLAUDE_SKILL_DIR}' \
   "./.agents/skills/dsh-agent-behavior-analyst" \
   "./.claude/skills/dsh-agent-behavior-analyst" \
+  "./.workbuddy/skills/dsh-agent-behavior-analyst" \
   "./skills/dsh-agent-behavior-analyst" \
   "$HOME/.agents/skills/dsh-agent-behavior-analyst" \
   "$HOME/.claude/skills/dsh-agent-behavior-analyst" \
+  "${CODEX_HOME:-$HOME/.codex}/skills/dsh-agent-behavior-analyst" \
+  "$HOME/.workbuddy/skills/dsh-agent-behavior-analyst" \
+  "$HOME/.gemini/config/skills/dsh-agent-behavior-analyst" \
+  "$HOME/.gemini/antigravity/skills/dsh-agent-behavior-analyst" \
   "$HOME/.dsh/skills/dsh-agent-behavior-analyst" \
   "."; do
   case "$d" in ""|*'$'*) continue ;; esac
@@ -102,13 +107,19 @@ fi
 Windows PowerShell 下按同样顺序定位并检测 Python >= 3.9（无需切换 CWD）：
 
 ```powershell
+$CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
 $SkillDir = @(
   '${CLAUDE_SKILL_DIR}',
   ".\.agents\skills\dsh-agent-behavior-analyst",
   ".\.claude\skills\dsh-agent-behavior-analyst",
+  ".\.workbuddy\skills\dsh-agent-behavior-analyst",
   ".\skills\dsh-agent-behavior-analyst",
   (Join-Path $HOME ".agents\skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".claude\skills\dsh-agent-behavior-analyst"),
+  (Join-Path $CodexHome "skills\dsh-agent-behavior-analyst"),
+  (Join-Path $HOME ".workbuddy\skills\dsh-agent-behavior-analyst"),
+  (Join-Path $HOME ".gemini\config\skills\dsh-agent-behavior-analyst"),
+  (Join-Path $HOME ".gemini\antigravity\skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".dsh\skills\dsh-agent-behavior-analyst"),
   "."
 ) | Where-Object { $_ -and ($_ -notmatch '\$') -and (Test-Path (Join-Path $_ "scripts\dsh_log_scan.py")) } | Select-Object -First 1
@@ -161,11 +172,12 @@ type log.txt | "$PYTHON_BIN" "$SCANNER" -
 
 | 日志形态 | 识别 | 策略 | 置信度 |
 |---|---|---|---|
-| DSH v4 结构化 | 首行 `{"type":"session","version":4...}`，事件有 `seq/time/data` | 走 DSH 适配器，E1/E2 齐全 | 高 |
+| DSH v4 结构化 | 首行 `{"type":"session","version":4...}`，事件有 `seq/time/data` | 走 DSH 原生解析，E1/E2 齐全 | 高 |
+| Claude Code / WorkBuddy / Codex / Antigravity 原生 JSONL | 自动识别 `tool_use`/`tool_result`、`session_meta`/`response_item`、`PLANNER_RESPONSE`/`USER_INPUT` | 经 `adapters.py` 归一化后复用完整 R01–R20 规则与 token 口径 | 高 |
 | 通用结构化（其他 agent 框架） | JSONL 每行一个事件，有工具名/入参 | 走通用回退，失败只认结构化状态字段 | 中 |
 | 纯文本对话记录 | 只有"我说/它说"，无工具调用结构 | 只能重建时间线 + 用户干预点 | 低，必须声明 |
 
-字段速查见 `references/dsh-log-format.md`；脚本章节与事件映射见同文件末节。
+字段速查见 `references/dsh-log-format.md` 与 `references/supported-formats.md`。
 
 ### 1.4 读扫描报告的正确姿势
 
@@ -368,8 +380,9 @@ type log.txt | "$PYTHON_BIN" "$SCANNER" -
 | 文件 | 用途 |
 |---|---|
 | `scripts/dsh_log_scan.py` | 兼容入口（支持从任意 CWD 通过绝对/已解析路径直接运行，等价于在 `scripts/` 目录下 `python -m scanlib`） |
-| `scripts/scanlib/` | 扫描器实现：reader / model / dsh / generic / rules / render / cli |
+| `scripts/scanlib/` | 扫描器实现：reader / adapters / model / dsh / generic / rules / render / cli |
 | `references/dsh-log-format.md` | DSH v4 事件与字段速查、解码坑、章节映射 |
+| `references/supported-formats.md` | DSH / Claude Code / Codex / WorkBuddy / Antigravity 五端日志路径与映射速查 |
 | `references/diagnosis-playbook.md` | 五维信号表、阈值、误判排除、优先级定级 |
 | `references/output-template.md` | 报告骨架、Prompt 补丁库、Workflow 修正库、配置建议库 |
 | `examples/sample_session.v4.jsonl` | 合成样例（死循环/审批拒绝/压缩/重试/中止轮），可跑通全流程 |

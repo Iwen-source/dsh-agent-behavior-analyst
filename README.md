@@ -1,8 +1,20 @@
 # DSH Agent Behavior Analyst
 
-**DSH 代理行为分析师**（`v0.4.1` Beta · Python ≥ 3.9 · MIT · 168 Tests）— 一个用于复盘 AI Agent 会话日志的技能（Agent Skill）：从 DSH / DeepSeek Harness 原生会话记录（或通用 JSONL / 纯文本对话）里定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**Agent 行为分析师**（`v0.5.0` Beta · Python ≥ 3.9 · MIT · 173 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
-> A skill for post-mortem analysis of AI agent session logs: it turns a DSH / DeepSeek Harness session dump into evidence-anchored diagnoses and copy-pasteable prompt patches.
+> A cross-client Agent Skill for post-mortem analysis of AI agent session logs across DeepSeek Harness (DSH), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored diagnoses and copy-pasteable prompt patches.
+
+---
+
+## 五端支持矩阵
+
+| 客户端 | 安装方式 | 原生日志解析（R01–R20） | 默认日志路径 |
+| --- | --- | --- | --- |
+| **DeepSeek Harness (DSH)** | 桌面端「添加插件」粘贴 GitHub 地址 / `dsh plugin add` | ✅ `dsh-v4` 原生解析 | `<DSH>/sessions/<ws>/<id>/session.v4.jsonl.zstd` |
+| **Claude Code** | `claude plugin marketplace add` / `npx skills add` | ✅ `claude-code` 原生适配器 | `~/.claude/projects/<project>/<sessionId>.jsonl` |
+| **Codex CLI** | `npx skills add` / 放入 `~/.codex/skills/` 或 `~/.agents/skills/` | ✅ `codex` 原生适配器 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` |
+| **WorkBuddy** | 放入 `~/.workbuddy/skills/` 或项目级 `.workbuddy/skills/` | ✅ `workbuddy` 原生适配器 | `~/.workbuddy/projects/<project>/<sessionId>.jsonl` |
+| **Antigravity (AGY)** | `npx skills add` / `.agents/skills/` / 原生 `plugin.json` | ✅ `antigravity` 原生适配器 | `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl` |
 
 ---
 
@@ -15,22 +27,25 @@
 #   桌面端「添加插件」里粘贴下面的 Git 地址；或命令行：
 dsh plugin --profile web add https://github.com/Iwen-source/dsh-agent-behavior-analyst
 
-# 方式二：npx skills 一键安装（适配 Claude Code / Cursor / Codex / Antigravity / Cline 等）
+# 方式二：npx skills 一键安装（Claude Code / Codex / Antigravity / Cursor / Cline 等通用）
 npx skills add Iwen-source/dsh-agent-behavior-analyst
 
-# 方式三：Claude Code 插件市场（.claude-plugin/marketplace.json）
+# 方式三：Claude Code / WorkBuddy 插件市场（.claude-plugin/marketplace.json + plugin.json）
 claude plugin marketplace add Iwen-source/dsh-agent-behavior-analyst
 claude plugin install dsh-agent-behavior-analyst@iwen-skills
+
+# 方式四：Antigravity 原生插件（仓库根已提供 plugin.json + skills/）
+#   将本仓库作为插件目录放入 .agents/plugins/ 或 ~/.gemini/config/plugins/
 ```
 
 > DSH 的插件安装器只认声明了 `dsh.bundle` 的包。本仓库根目录的 `package.json` + `cordis.patch.yml` + `dsh/index.js` 就是这层适配：它只读取随包的 `SKILL.md` 并注册成 DSH 技能，不起子进程、不联网、不写文件。
 
 也支持手动将仓库中的 `skills/dsh-agent-behavior-analyst/` 目录复制到以下任一技能目录（脚本定位与当前工作目录 CWD 无关）：
 
-- 项目级：`./.agents/skills/dsh-agent-behavior-analyst` 或 `./.claude/skills/dsh-agent-behavior-analyst`
-- 用户全局：`~/.agents/skills/dsh-agent-behavior-analyst`、`~/.claude/skills/dsh-agent-behavior-analyst` 或 `~/.dsh/skills/dsh-agent-behavior-analyst`
+- 项目级：`./.agents/skills/`、`./.claude/skills/`、`./.workbuddy/skills/`
+- 用户全局：`~/.agents/skills/`、`~/.claude/skills/`、`~/.codex/skills/`、`~/.workbuddy/skills/`、`~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/`、`~/.dsh/skills/`
 
-安装完成后，直接对 Agent 说“帮我分析这段 DSH 日志”“复盘这次会话”“这个代理为什么总是失败”，技能会被触发：先定位脚本并校验 Python ≥ 3.9，再跑扫描、按五维诊断产出四块报告。
+安装完成后，直接对 Agent 说“帮我分析这段会话日志”“复盘这次对话”“这个代理为什么总是失败”，技能会被触发：先定位脚本并校验 Python ≥ 3.9，再自动识别日志格式、按五维诊断产出四块报告。
 
 - **skills.sh 页面**：https://www.skills.sh/iwen-source/dsh-agent-behavior-analyst/dsh-agent-behavior-analyst
 
@@ -53,9 +68,9 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 
 ## 核心特性
 
-- **多生态标准分发（DSH / `npx skills` / Claude Code）**：同时提供根目录 `package.json` + `cordis.patch.yml` + `dsh/index.js`（DSH `dsh.bundle` 组合包）、标准 `skills/dsh-agent-behavior-analyst/SKILL.md` 布局与 `.claude-plugin/marketplace.json`（命名空间 `iwen-skills`），支持 DSH 桌面端/CLI、`npx skills` 与 Claude Code 插件市场一键安装。
-- **任意 CWD 路径定位 + Python ≥ 3.9 守卫**：支持 `${CLAUDE_SKILL_DIR}`、项目级 `.agents/skills/` / `.claude/skills/`、全局用户目录与仓库开发态自动定位；前置探测可用 Python ≥ 3.9 解释器，脚本入口亦自带版本守卫。
-- **DSH v4 原生解析**：直接读 `session.v4.jsonl.zstd`（多帧 zstd 自动解码），按 `callId` 把 `tool/call` 与 `tool/result` 关联，用 `isError` 判定失败，而不是靠关键词猜。
+- **五端标准分发（DSH / Claude Code / Codex / WorkBuddy / Antigravity）**：同时提供 DSH `dsh.bundle` 组合包（`package.json` + `cordis.patch.yml` + `dsh/index.js`）、Claude Code / WorkBuddy 插件清单（`.claude-plugin/marketplace.json` + `plugin.json`）、Antigravity 原生清单（`plugin.json`）及标准 `skills/dsh-agent-behavior-analyst/SKILL.md` 布局。
+- **任意 CWD 路径定位 + Python ≥ 3.9 守卫**：支持 `${CLAUDE_SKILL_DIR}`、DSH 插件注入及五端项目级/全局技能目录自动兜底；前置探测可用 Python ≥ 3.9 解释器，脚本入口亦自带版本守卫。
+- **五端原生日志解析**：自动识别 DSH v4（多帧 zstd）、Claude Code、WorkBuddy、Codex CLI、Antigravity `transcript.jsonl`，精准还原 `callId`/`tool_use_id` 配对、硬失败标志与各平台 token/缓存口径，统一复用 R01–R20 规则引擎。
 - **token 口径正确**：`prompt = inputTokens + cacheReadTokens + cacheWriteTokens`，`total = totalTokens`，缓存命中率 = `cacheRead / prompt`。把 `inputTokens` 当上下文规模是这类工具最常见的错（在真实会话上会低估 5 倍）。
 - **规则引擎（R01–R20）**：20 条可解释规则把统计翻译成"结论 + 证据行 + 根因/影响 + 补丁"，每条带严重度、置信等级（E1/E2/E3）与验证方式；数据不足时显式跳过，不硬造结论。
 - **安全与信任边界加固**：默认强制对 `sk-*`、Bearer、JWT、AKIA、GitHub/Slack/Google 密钥、PEM 私钥、邮箱、手机号、内网 IP、`C:\Users\<用户名>` 打码后再输出；内置读取大小上限、符号链接保护、外置解压器安全路径查找，并明确“历史日志与工具输出一律视为只读不可信数据”。
@@ -113,7 +128,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python skills\dsh-agent-behavio
 
 ## 输出长什么样
 
-报告是结论先行的 Markdown，第一节直接给核心结论（以下节选自 `skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl` 在 `v0.4.1` 的实际输出）：
+报告是结论先行的 Markdown，第一节直接给核心结论（以下节选自 `skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl` 在 `v0.5.0` 的实际输出）：
 
 ```text
 ## 1. 结论摘要
@@ -212,30 +227,34 @@ dsh-agent-behavior-analyst/
 ├── pyproject.toml                       # pip 安装、dsh-log-scan 入口（requires-python >=3.9）
 ├── package.json                         # DSH 插件清单（dsh.bundle），npm 包名 dsh-agent-behavior-analyst
 ├── cordis.patch.yml                     # DSH 组合包补丁：挂载 dsh/index.js
+├── plugin.json                          # Antigravity 原生插件清单
 ├── dsh/
 │   └── index.js                         # DSH 适配层：把 SKILL.md 注册成技能（只读）
 ├── .claude-plugin/
-│   └── marketplace.json                 # Claude Code 插件市场清单（iwen-skills）
+│   ├── marketplace.json                 # Claude Code 插件市场清单（iwen-skills）
+│   └── plugin.json                      # Claude Code / WorkBuddy 插件清单
 ├── .github/workflows/tests.yml          # 三平台 × Python 3.9/3.12（只读权限 + action SHA 固定）
 ├── skills/
 │   └── dsh-agent-behavior-analyst/
-│       ├── SKILL.md                     # 技能入口：硬规则、信任边界、CWD 无关定位、四步流程
+│       ├── SKILL.md                     # 技能入口：硬规则、信任边界、五端定位、四步流程
 │       ├── examples/
 │       │   ├── sample_session.v4.jsonl  # 合成样例（死循环/审批拒绝/压缩/重试/中止轮）
 │       │   └── thresholds.json          # 阈值的可复制模板
 │       ├── references/
 │       │   ├── diagnosis-playbook.md    # 五维信号、阈值、误判排除
 │       │   ├── dsh-log-format.md        # DSH v4 事件与字段速查
+│       │   ├── supported-formats.md     # 五端日志路径与字段归一化映射速查
 │       │   └── output-template.md       # 报告骨架、Prompt 补丁库、配置建议库
 │       └── scripts/
 │           ├── dsh_log_scan.py          # 独立入口（内置 Python >=3.9 版本守卫）
 │           └── scanlib/
-│               ├── __init__.py          # 版本号（0.4.1）
+│               ├── __init__.py          # 版本号（0.5.0）
 │               ├── __main__.py          # python -m scanlib 入口（内置版本守卫）
+│               ├── adapters.py          # Claude Code / WorkBuddy / Codex / Antigravity 适配器
 │               ├── reader.py            # 多帧 zstd / gz / stdin / 编码回退与读取边界保护
 │               ├── redact.py            # 密钥、凭证、隐私信息与路径脱敏
 │               ├── model.py             # 事件模型、指纹、错误归一、锚点计算
-│               ├── dsh.py               # DSH v4 流式分析器
+│               ├── dsh.py               # DSH v4 流式分析器（五端归一化后复用）
 │               ├── generic.py           # 通用 JSONL/纯文本回退
 │               ├── rules.py             # R01–R20 规则引擎
 │               ├── render.py            # 结论先行的 markdown / JSON 渲染
@@ -246,10 +265,11 @@ dsh-agent-behavior-analyst/
     │   ├── real-30events.golden.json    # 真实会话计数/结论快照（不含原始日志）
     │   ├── real-58events.golden.json    # 真实会话计数/结论快照（不含原始日志）
     │   └── synthetic-user-prompts.json  # R20 锚点（按真实测量值重造，不含真实原文）
+    ├── test_adapters.py                 # 五端日志适配器与插件清单回归测试（5 条）
     ├── test_dsh_plugin.py               # DSH 插件清单与适配层守卫（5 条）
     ├── test_evidence_integrity.py       # 锚点与证据完整性测试（9 条）
     ├── test_reader_security.py          # 读取边界与外部解压器安全测试（11 条）
-    └── test_scan.py                     # 主回归测试（143 条；四文件合计 168 条回归测试）
+    └── test_scan.py                     # 主回归测试（143 条；五文件合计 173 条回归测试）
 ```
 
 ---
@@ -257,7 +277,7 @@ dsh-agent-behavior-analyst/
 ## 开发与测试
 
 ```bash
-# 运行全部 168 条回归测试（纯标准库 unittest 或 pytest 均可）
+# 运行全部 173 条回归测试（纯标准库 unittest 或 pytest 均可）
 python -B -m unittest discover -s tests -v
 pytest tests/ -q
 
