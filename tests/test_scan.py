@@ -655,10 +655,11 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(report["counts"]["tool_calls"], 2)
                     self.assertEqual(len(report["delegation_calls"]), 2)
 
-                raw = run_cli("-", "--format", render_format, "--no-redact", stdin=stdin)
-                self.assertEqual(raw.returncode, 0, raw.stderr)
-                self.assertIn(secret, raw.stdout)
-                self.assertIn(fake_pat, raw.stdout)
+                rejected = run_cli("-", "--format", render_format, "--no-redact", stdin=stdin)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("[USAGE]", rejected.stderr)
+                self.assertNotIn(secret, rejected.stdout + rejected.stderr)
+                self.assertNotIn(fake_pat, rejected.stdout + rejected.stderr)
 
 
 class GenericTests(unittest.TestCase):

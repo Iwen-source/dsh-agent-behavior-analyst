@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**Agent 行为分析师**（`v0.5.0` Beta · Python ≥ 3.9 · MIT · 173 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**Agent 行为分析师**（`v0.5.1` Beta · Python ≥ 3.9 · MIT · 173 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A cross-client Agent Skill for post-mortem analysis of AI agent session logs across DeepSeek Harness (DSH), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -128,7 +128,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python skills\dsh-agent-behavio
 
 ## 输出长什么样
 
-报告是结论先行的 Markdown，第一节直接给核心结论（以下节选自 `skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl` 在 `v0.5.0` 的实际输出）：
+报告是结论先行的 Markdown，第一节直接给核心结论（以下节选自 `skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl` 在 `v0.5.1` 的实际输出）：
 
 ```text
 ## 1. 结论摘要
@@ -248,7 +248,7 @@ dsh-agent-behavior-analyst/
 │       └── scripts/
 │           ├── dsh_log_scan.py          # 独立入口（内置 Python >=3.9 版本守卫）
 │           └── scanlib/
-│               ├── __init__.py          # 版本号（0.5.0）
+│               ├── __init__.py          # 版本号（0.5.1）
 │               ├── __main__.py          # python -m scanlib 入口（内置版本守卫）
 │               ├── adapters.py          # Claude Code / WorkBuddy / Codex / Antigravity 适配器
 │               ├── reader.py            # 多帧 zstd / gz / stdin / 编码回退与读取边界保护

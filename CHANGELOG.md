@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.1 — 2026-12-02
+
+### Security
+- **彻底移除 `--no-redact` 关闭脱敏开关**：从 CLI（`scanlib/cli.py`）移除 `--no-redact` 参数，所有输出（`--check` / `md` / `json`）永久强制对密钥、令牌、私钥、账号名、邮箱、手机号与内网 IP 打码；同步清除 `references/output-template.md` 中的未脱敏输出指引，根除 Snyk `W007 (HIGH)` 触发源。
+- **收紧只读脱敏复核边界（降低 `W011` 暴露面）**：统一收紧 `SKILL.md` 与 `references/diagnosis-playbook.md` 措辞，明确仅基于扫描器产出的脱敏摘要与受控脱敏摘录复核证据，不直接读取未脱敏原始日志全文，所有日志正文严格视为只读不可信数据。
+
+### Fixed
+- **修复 `SKILL.md` 跨平台命令与自定义目录定位**：将 Bash 示例块中的 Windows 命令 `type log.txt` 修正为 `cat log.txt`（补注 PowerShell `Get-Content`）；路径探测新增 `$DSH_SKILL_DIR` 与 `$DSH_HOME/skills/...` 支持，解决非默认盘安装路径漏定位问题；统一五端通用表述。
+- **补齐 Antigravity 插件清单展示字段**：`plugin.json` 新增 `displayName` 与 3 条 `suggestedPrompts`。
+
 ## v0.5.0 — 2026-12-02
 
 ### Added

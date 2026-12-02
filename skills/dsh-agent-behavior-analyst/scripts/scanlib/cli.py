@@ -555,7 +555,6 @@ def build_parser():
     parser.add_argument("--link-subagents", action="store_true",
                         help="关联同一 workspace 下的子代理会话（独立日志文件）")
     parser.add_argument("--config", help="JSON 配置文件：{top, thresholds}")
-    parser.add_argument("--no-redact", action="store_true", help="关闭脱敏（不建议）")
     parser.add_argument("--redact-paths", action="store_true",
                         help="遮盖报告和终端提示里的路径（对外分享时用）")
     parser.add_argument("--no-timestamp", action="store_true",
@@ -609,7 +608,7 @@ def main(argv=None):
             text = "# 多会话体检\n\n" + list_sessions(args.source)
             code = 0
         elif args.check:
-            body, problems = check(args.source, mask=not args.no_redact, redact_paths=args.redact_paths)
+            body, problems = check(args.source, mask=True, redact_paths=args.redact_paths)
             text = "# 日志完整性自检\n\n" + body
             if problems:
                 text += "\n\n**问题**\n\n" + "\n".join("- " + problem for problem in problems)
@@ -621,16 +620,15 @@ def main(argv=None):
             report, evaluation, meta = scan(args.source, top=top,
                                             thresholds=thresholds,
                                             link=args.link_subagents,
-                                            mask_credentials=not args.no_redact)
-            if not args.no_redact:
-                report, evaluation, meta = redact((report, evaluation, meta), clean_text=clean_report_text)
+                                            mask_credentials=True)
+            report, evaluation, meta = redact((report, evaluation, meta), clean_text=clean_report_text)
             if json_report:
                 text = render_json(report, evaluation, meta)
             else:
                 text = render_markdown(report, evaluation, meta,
                                        no_timestamp=args.no_timestamp)
             code = 0
-        if not args.no_redact and not json_report:
+        if not json_report:
             text = clean_text(text)
         if args.out:
             try:
