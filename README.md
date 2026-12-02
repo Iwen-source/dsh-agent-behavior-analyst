@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**DSH 代理行为分析师**（`v0.4.0` Beta · Python ≥ 3.9 · MIT · 168 Tests）— 一个用于复盘 AI Agent 会话日志的技能（Agent Skill）：从 DSH / DeepSeek Harness 原生会话记录（或通用 JSONL / 纯文本对话）里定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**DSH 代理行为分析师**（`v0.4.1` Beta · Python ≥ 3.9 · MIT · 168 Tests）— 一个用于复盘 AI Agent 会话日志的技能（Agent Skill）：从 DSH / DeepSeek Harness 原生会话记录（或通用 JSONL / 纯文本对话）里定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A skill for post-mortem analysis of AI agent session logs: it turns a DSH / DeepSeek Harness session dump into evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -53,7 +53,7 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 
 ## 核心特性
 
-- **标准 Skill 与插件市场分发**：采用标准 `skills/dsh-agent-behavior-analyst/SKILL.md` 布局与 `.claude-plugin/marketplace.json`（命名空间 `iwen-skills`），支持 `npx skills` 与 Claude Code 插件市场一键安装。
+- **多生态标准分发（DSH / `npx skills` / Claude Code）**：同时提供根目录 `package.json` + `cordis.patch.yml` + `dsh/index.js`（DSH `dsh.bundle` 组合包）、标准 `skills/dsh-agent-behavior-analyst/SKILL.md` 布局与 `.claude-plugin/marketplace.json`（命名空间 `iwen-skills`），支持 DSH 桌面端/CLI、`npx skills` 与 Claude Code 插件市场一键安装。
 - **任意 CWD 路径定位 + Python ≥ 3.9 守卫**：支持 `${CLAUDE_SKILL_DIR}`、项目级 `.agents/skills/` / `.claude/skills/`、全局用户目录与仓库开发态自动定位；前置探测可用 Python ≥ 3.9 解释器，脚本入口亦自带版本守卫。
 - **DSH v4 原生解析**：直接读 `session.v4.jsonl.zstd`（多帧 zstd 自动解码），按 `callId` 把 `tool/call` 与 `tool/result` 关联，用 `isError` 判定失败，而不是靠关键词猜。
 - **token 口径正确**：`prompt = inputTokens + cacheReadTokens + cacheWriteTokens`，`total = totalTokens`，缓存命中率 = `cacheRead / prompt`。把 `inputTokens` 当上下文规模是这类工具最常见的错（在真实会话上会低估 5 倍）。
@@ -113,7 +113,7 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python skills\dsh-agent-behavio
 
 ## 输出长什么样
 
-报告是结论先行的 Markdown，第一节直接给核心结论（以下节选自 `skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl` 在 `v0.4.0` 的实际输出）：
+报告是结论先行的 Markdown，第一节直接给核心结论（以下节选自 `skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl` 在 `v0.4.1` 的实际输出）：
 
 ```text
 ## 1. 结论摘要
@@ -230,7 +230,7 @@ dsh-agent-behavior-analyst/
 │       └── scripts/
 │           ├── dsh_log_scan.py          # 独立入口（内置 Python >=3.9 版本守卫）
 │           └── scanlib/
-│               ├── __init__.py          # 版本号（0.4.0）
+│               ├── __init__.py          # 版本号（0.4.1）
 │               ├── __main__.py          # python -m scanlib 入口（内置版本守卫）
 │               ├── reader.py            # 多帧 zstd / gz / stdin / 编码回退与读取边界保护
 │               ├── redact.py            # 密钥、凭证、隐私信息与路径脱敏

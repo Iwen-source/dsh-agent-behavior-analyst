@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-behavior-analyst",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "DeepSeek Harness plugin + Agent Skill: diagnose AI agent session logs (DSH v4 or generic JSONL) for goal drift, wasted retries, tool inefficiency, context decay and constraint loss, with evidence-anchored fixes. DSH 代理行为分析师：复盘会话日志，给出带日志锚点的诊断与修正。",
   "type": "module",
   "main": "dsh/index.js",

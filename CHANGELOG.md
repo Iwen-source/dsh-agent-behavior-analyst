@@ -1,12 +1,22 @@
 # Changelog
 
-## v0.4.0 — 2026-12-02
+## v0.4.1 — 2026-12-02
 
 ### Added
 - **DSH 插件安装器兼容**：新增根目录 `package.json`（声明 `dsh.bundle`）、`cordis.patch.yml` 与 `dsh/index.js`。解决 DSH 桌面端「添加插件」直接粘贴 Git 地址时因缺少 `dsh.bundle` 报“这个包没有声明组合包，不能作为插件管理”的问题；`dsh/index.js` 只读取随包 `SKILL.md` 并注册为 DSH 技能（不起子进程、不联网、不写文件），自动将 `'${CLAUDE_SKILL_DIR}'` 替换为真实技能目录；`package.json` 含 `dsh-plugin` 关键字并排除 `__pycache__` / `*.pyc`。
 - `tests/test_dsh_plugin.py`（5 条）：锁住 `dsh.bundle` 声明、补丁与包名一致、三处版本同步、字节码不入包，并在有 node 时实跑 `apply()`。
+
+### Fixed
+- **安全指令收紧与 `./.claude/skills/` 兜底**：移除 `SKILL.md` 中向 Agent 暴露的 `--no-redact` 参数说明并收紧只读脱敏摘录复核边界，消除 Snyk `W007` 高危触发点；在 Bash / PowerShell 路径兜底中补齐 `./.claude/skills/dsh-agent-behavior-analyst`。
+
+### Docs
+- 全面同步 `README.md` 至最新结构（DSH / `npx skills` / Claude Code 三种安装方式置顶、示例输出对齐、`dsh.bundle` 说明与 168 条回归测试统计）。
+
+## v0.4.0 — 2026-12-02
+
+### Added
 - **Python `>= 3.9` 环境前置校验**：`SKILL.md` 执行入口前新增可用 Python `>= 3.9` 解释器探测（Bash / PowerShell）；`dsh_log_scan.py` 与 `scanlib/__main__.py` 在导入 `scanlib` 之前增加版本守卫，版本不足时向 `stderr` 输出清晰中文提示并以退出码 2 友好退出。
-- **插件市场清单**：新增 `.claude-plugin/marketplace.json`（声明 `skills/dsh-agent-behavior-analyst`），支持 Claude Code 插件市场检索与一键安装。
+- **插件市场清单**：新增 `.claude-plugin/marketplace.json`（命名空间 `iwen-skills`，声明 `skills/dsh-agent-behavior-analyst`），支持 Claude Code 插件市场检索与一键安装。
 
 ### Changed
 - **目录结构迁移为标准 skills 布局**：将 `SKILL.md`、`examples/`、`references/`、`scripts/` 迁移至 `skills/dsh-agent-behavior-analyst/`，满足 `npx skills find` / `npx skills add` 与 skills.sh 检索收录规范。
@@ -14,11 +24,11 @@
 
 ### Fixed
 - **合并 `codex/security-followup` 的 4 个安全修复**：修复报告脱敏遗漏导致的凭证泄露高危漏洞、收紧日志读取/证据与报告输出边界（新增 `SKILL.md`「导入日志的信任边界」章节）、提高 `setuptools>=78.1.1` 安全版本下限、限制 CI 工作流 `permissions: contents: read` 并固定 action SHA 与工具版本。
-- **SKILL.md 路径硬编码与安全指令修复**：改造 `skills/dsh-agent-behavior-analyst/SKILL.md` 内脚本与配置调用命令，优先支持 `${CLAUDE_SKILL_DIR}` / 调用方传入路径，兜底探测 `./.agents/skills/`、`./.claude/skills/`、`./skills/`、`~/.agents/skills/`、`~/.claude/skills/`、`~/.dsh/skills/`，PowerShell 落空时使用 `throw` 报错停止；移除 `SKILL.md` 中向 Agent 暴露的 `--no-redact` 参数说明并收紧只读脱敏摘录复核边界，消除 Snyk `W007` 高危告警。
+- **SKILL.md 路径硬编码修复**：改造 `skills/dsh-agent-behavior-analyst/SKILL.md` 内脚本与配置调用命令，优先支持 `${CLAUDE_SKILL_DIR}` / 调用方传入路径，兜底探测 `./.agents/skills/`、`./skills/`、`~/.agents/skills/`、`~/.claude/skills/`、`~/.dsh/skills/`，PowerShell 落空时使用 `throw` 报错停止。
 - **`.gitignore` 样例放行规则适配**：将 `!examples/*.jsonl` 修正为 `!skills/*/examples/*.jsonl`，避免新布局下样例 JSONL 被忽略。
 
 ### Docs
-- 统一修正 README 与 CHANGELOG 中回归测试数量描述为 **168 条**（`test_scan.py` 143 条 + `test_reader_security.py` 11 条 + `test_evidence_integrity.py` 9 条 + `test_dsh_plugin.py` 5 条）。
+- 统一修正 README 与 CHANGELOG 中回归测试数量描述（`v0.4.0` 为 163 条，`v0.4.1` 增至 **168 条**）。
 
 ## v0.3.6 — 2026-11-30
 

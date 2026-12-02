@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "Diagnose AI agent session logs (DeepSeek Harness v4 or generic JSONL/text) for goal drift, wasted retries, tool inefficiency, context decay, constraint loss, and subagent overhead — with evidence-anchored fixes.",
-    "version": "0.4.0"
+    "version": "0.4.1"
   },
   "plugins": [
     {
       "name": "dsh-agent-behavior-analyst",
       "description": "Post-mortem analysis skill for AI agent session logs (DSH / DeepSeek Harness v4, generic JSONL, or plain transcripts) producing evidence-anchored prompt patches, workflow fixes, and configuration adjustments.",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "author": {
         "name": "Iwen-source",
         "url": "https://github.com/Iwen-source"
