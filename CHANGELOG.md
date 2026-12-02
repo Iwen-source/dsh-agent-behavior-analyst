@@ -12,7 +12,7 @@
 
 ### Fixed
 - **合并 `codex/security-followup` 的 4 个安全修复**：修复报告脱敏遗漏导致的凭证泄露高危漏洞、收紧日志读取/证据与报告输出边界（新增 `SKILL.md`「导入日志的信任边界」章节）、提高 `setuptools>=78.1.1` 安全版本下限、限制 CI 工作流 `permissions: contents: read` 并固定 action SHA 与工具版本。
-- **SKILL.md 路径硬编码修复**：改造 `skills/dsh-agent-behavior-analyst/SKILL.md` 内脚本与配置调用命令，优先支持 `${CLAUDE_SKILL_DIR}` / 调用方传入路径，兜底探测 `./.agents/skills/`、`./skills/`、`~/.agents/skills/`、`~/.claude/skills/`、`~/.dsh/skills/`，全部落空时显式报错停止，不再依赖当前工作目录（CWD）。
+- **SKILL.md 路径硬编码与安全指令修复**：改造 `skills/dsh-agent-behavior-analyst/SKILL.md` 内脚本与配置调用命令，优先支持 `${CLAUDE_SKILL_DIR}` / 调用方传入路径，兜底探测 `./.agents/skills/`、`./.claude/skills/`、`./skills/`、`~/.agents/skills/`、`~/.claude/skills/`、`~/.dsh/skills/`，PowerShell 落空时使用 `throw` 报错停止；移除 `SKILL.md` 中向 Agent 暴露的 `--no-redact` 参数说明并收紧只读脱敏摘录复核边界，消除 Snyk `W007` 高危告警。
 - **`.gitignore` 样例放行规则适配**：将 `!examples/*.jsonl` 修正为 `!skills/*/examples/*.jsonl`，避免新布局下样例 JSONL 被忽略。
 
 ### Docs
