@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**DSH 代理行为分析师**（`v0.4.0` Beta · Python ≥ 3.9 · MIT · 163 Tests）— 一个用于复盘 AI Agent 会话日志的技能（Agent Skill）：从 DSH / DeepSeek Harness 原生会话记录（或通用 JSONL / 纯文本对话）里定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**DSH 代理行为分析师**（`v0.4.0` Beta · Python ≥ 3.9 · MIT · 168 Tests）— 一个用于复盘 AI Agent 会话日志的技能（Agent Skill）：从 DSH / DeepSeek Harness 原生会话记录（或通用 JSONL / 纯文本对话）里定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A skill for post-mortem analysis of AI agent session logs: it turns a DSH / DeepSeek Harness session dump into evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -11,13 +11,19 @@
 运行环境要求：**Python >= 3.9**（纯标准库即可运行，零必选第三方依赖；执行前会自动探测可用解释器，版本不足时友好报错）。
 
 ```bash
-# 方式一：npx skills 一键安装（适配 Claude Code / Cursor / Codex / Antigravity / Cline 等）
+# 方式一：DeepSeek Harness（DSH）插件安装器 / CLI
+#   桌面端「添加插件」里粘贴下面的 Git 地址；或命令行：
+dsh plugin --profile web add https://github.com/Iwen-source/dsh-agent-behavior-analyst
+
+# 方式二：npx skills 一键安装（适配 Claude Code / Cursor / Codex / Antigravity / Cline 等）
 npx skills add Iwen-source/dsh-agent-behavior-analyst
 
-# 方式二：Claude Code 插件市场（.claude-plugin/marketplace.json）
+# 方式三：Claude Code 插件市场（.claude-plugin/marketplace.json）
 claude plugin marketplace add Iwen-source/dsh-agent-behavior-analyst
 claude plugin install dsh-agent-behavior-analyst@iwen-skills
 ```
+
+> DSH 的插件安装器只认声明了 `dsh.bundle` 的包。本仓库根目录的 `package.json` + `cordis.patch.yml` + `dsh/index.js` 就是这层适配：它只读取随包的 `SKILL.md` 并注册成 DSH 技能，不起子进程、不联网、不写文件。
 
 也支持手动将仓库中的 `skills/dsh-agent-behavior-analyst/` 目录复制到以下任一技能目录（脚本定位与当前工作目录 CWD 无关）：
 
@@ -204,6 +210,10 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python skills\dsh-agent-behavio
 dsh-agent-behavior-analyst/
 ├── README.md / CHANGELOG.md / LICENSE / .gitignore / .gitattributes
 ├── pyproject.toml                       # pip 安装、dsh-log-scan 入口（requires-python >=3.9）
+├── package.json                         # DSH 插件清单（dsh.bundle），npm 包名 dsh-agent-behavior-analyst
+├── cordis.patch.yml                     # DSH 组合包补丁：挂载 dsh/index.js
+├── dsh/
+│   └── index.js                         # DSH 适配层：把 SKILL.md 注册成技能（只读）
 ├── .claude-plugin/
 │   └── marketplace.json                 # Claude Code 插件市场清单（iwen-skills）
 ├── .github/workflows/tests.yml          # 三平台 × Python 3.9/3.12（只读权限 + action SHA 固定）
@@ -236,9 +246,10 @@ dsh-agent-behavior-analyst/
     │   ├── real-30events.golden.json    # 真实会话计数/结论快照（不含原始日志）
     │   ├── real-58events.golden.json    # 真实会话计数/结论快照（不含原始日志）
     │   └── synthetic-user-prompts.json  # R20 锚点（按真实测量值重造，不含真实原文）
+    ├── test_dsh_plugin.py               # DSH 插件清单与适配层守卫（5 条）
     ├── test_evidence_integrity.py       # 锚点与证据完整性测试（9 条）
     ├── test_reader_security.py          # 读取边界与外部解压器安全测试（11 条）
-    └── test_scan.py                     # 主回归测试（143 条；三文件合计 163 条回归测试）
+    └── test_scan.py                     # 主回归测试（143 条；四文件合计 168 条回归测试）
 ```
 
 ---
@@ -246,7 +257,7 @@ dsh-agent-behavior-analyst/
 ## 开发与测试
 
 ```bash
-# 运行全部 163 条回归测试（纯标准库 unittest 或 pytest 均可）
+# 运行全部 168 条回归测试（纯标准库 unittest 或 pytest 均可）
 python -B -m unittest discover -s tests -v
 pytest tests/ -q
 

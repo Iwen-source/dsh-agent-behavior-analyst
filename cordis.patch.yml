@@ -1,0 +1,8 @@
+# dsh-agent-behavior-analyst bundle patch.
+#
+# Applied automatically by `dsh plugin add` (and by DSH's plugin installer).
+# It only mounts dsh/index.js, which registers the bundled SKILL.md as a skill.
+# Do NOT insert this row again in the profile patch (duplicate ids crash the loader).
+- insert:
+    - id: dsh-agent-behavior-analyst
+      name: 'dsh-agent-behavior-analyst'

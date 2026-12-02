@@ -1,0 +1,53 @@
+{
+  "name": "dsh-agent-behavior-analyst",
+  "version": "0.4.0",
+  "description": "DeepSeek Harness plugin + Agent Skill: diagnose AI agent session logs (DSH v4 or generic JSONL) for goal drift, wasted retries, tool inefficiency, context decay and constraint loss, with evidence-anchored fixes. DSH 代理行为分析师：复盘会话日志，给出带日志锚点的诊断与修正。",
+  "type": "module",
+  "main": "dsh/index.js",
+  "exports": {
+    ".": "./dsh/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dsh",
+    "skills",
+    "!**/__pycache__",
+    "!**/*.pyc",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "skill",
+    "skills",
+    "agent-skills",
+    "agent-skill",
+    "claude-code",
+    "session-log",
+    "observability",
+    "prompt-engineering",
+    "llm"
+  ],
+  "author": "Iwen-source",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Iwen-source/dsh-agent-behavior-analyst.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Iwen-source/dsh-agent-behavior-analyst/issues"
+  },
+  "homepage": "https://github.com/Iwen-source/dsh-agent-behavior-analyst#readme",
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
