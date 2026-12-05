@@ -5,12 +5,15 @@ This file is a thin entry point kept for muscle memory and for callers that
 point at ``scripts/dsh_log_scan.py`` directly.  All logic lives in
 ``scanlib/`` next to it.
 
-    python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py session.v4.jsonl.zstd --out report.md
-    python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py "D:\\DeepSeek Harness\\.dsh\\sessions" --list
-    python -m scanlib session.jsonl            # same thing from scripts/
+    python -B skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py session.v4.jsonl.zstd --out report.md
+    python -B skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py "D:\\DeepSeek Harness\\.dsh\\sessions" --list
+    python -B -m scanlib session.jsonl            # same thing from scripts/
 """
 
 import sys
+
+sys.dont_write_bytecode = True
+
 from pathlib import Path
 
 MIN_PYTHON = (3, 9)

@@ -151,26 +151,26 @@ if (-not $PyExe) {
 }
 ```
 
-定位 `$SCANNER` 与 `$PYTHON_BIN`（PowerShell 下用 `& $PyExe @PyArgs "$Scanner"`）后，使用以下五种入口：
+定位 `$SCANNER` 与 `$PYTHON_BIN`（PowerShell 下用 `& $PyExe @PyArgs -B "$Scanner"`）后，使用以下五种入口（**统一加 `-B` 防止在插件安装目录生成 `__pycache__/*.pyc`**）：
 
 ```bash
 # a) 体检：哪个会话最值得复盘（按病灶分 = 失败 + 重试×2 + 中止×3 排序）
-"$PYTHON_BIN" "$SCANNER" <sessions 目录> --list
+"$PYTHON_BIN" -B "$SCANNER" <sessions 目录> --list
 
 # b) 先验日志完整性，再决定信不信报告
-"$PYTHON_BIN" "$SCANNER" <session.v4.jsonl.zstd> --check
+"$PYTHON_BIN" -B "$SCANNER" <session.v4.jsonl.zstd> --check
 
 # c) 单会话完整报告（目录只自动选择其中的普通日志文件，链接文件需显式指定）
-"$PYTHON_BIN" "$SCANNER" <session.v4.jsonl.zstd> --out report.md
+"$PYTHON_BIN" -B "$SCANNER" <session.v4.jsonl.zstd> --out report.md
 
 # d) 子代理是独立会话文件：要评第五维就先关联（father 会话 + 兄弟目录）
 # 子会话存在 parentSession 时须匹配；缺少父标识时按标签或 ±5 分钟推断，报告标明关联依据
 # 首屏"轮次"是父会话自身的 turn/start，括号里才是"含子会话合计"（子代理记在独立文件里，不从父会话里减）
 # 报告同时给"子代理合计耗时 ÷ 父会话墙钟"——占比低说明父代理不是空等，而是自己在跑长任务
-"$PYTHON_BIN" "$SCANNER" <parent/session.v4.jsonl.zstd> --link-subagents
+"$PYTHON_BIN" -B "$SCANNER" <parent/session.v4.jsonl.zstd> --link-subagents
 
-# e) 管道 / 用户直接粘贴的文本（PowerShell 下改用 Get-Content -Raw log.txt | & $PyExe @PyArgs "$Scanner" -）
-cat log.txt | "$PYTHON_BIN" "$SCANNER" -
+# e) 管道 / 用户直接粘贴的文本（PowerShell 下改用 Get-Content -Raw log.txt | & $PyExe @PyArgs -B "$Scanner" -）
+cat log.txt | "$PYTHON_BIN" -B "$SCANNER" -
 ```
 
 脚本参数：`--format md|json`、`--top N`（聚类/表格条数，默认 12）、`--out 文件`、`--config 阈值.json`（比例类写 0–1，计数/毫秒写正整数，写错会直接报"配置项 X 需要…"而不是崩）、`--link-subagents`、`--no-timestamp`（两次运行做 diff 时用）、`--redact-paths`（对外分享前把绝对路径换成 `<path>`，并保留 `scheme://host` URL）、`--allow-outside-session-roots`（显式放行五端默认会话目录之外的目录枚举与 `--link-subagents`，默认关闭）、`--allow-external-decompressors`（显式允许回退调用系统 PATH 中非用户可写目录的外部 zstd 解压器，默认关闭）、`--version`（所有输出始终强制脱敏）。装了 `pip install -e .` 之后可直接用 `dsh-log-scan`。
@@ -390,7 +390,7 @@ cat log.txt | "$PYTHON_BIN" "$SCANNER" -
 
 | 文件 | 用途 |
 |---|---|
-| `scripts/dsh_log_scan.py` | 兼容入口（支持从任意 CWD 通过绝对/已解析路径直接运行，等价于在 `scripts/` 目录下 `python -m scanlib`） |
+| `scripts/dsh_log_scan.py` | 兼容入口（支持从任意 CWD 通过绝对/已解析路径直接运行，等价于在 `scripts/` 目录下 `python -B -m scanlib`） |
 | `scripts/scanlib/` | 扫描器实现：reader / adapters / model / dsh / generic / rules / render / cli |
 | `references/dsh-log-format.md` | DSH v4 事件与字段速查、解码坑、章节映射 |
 | `references/supported-formats.md` | DSH / Claude Code / Codex / WorkBuddy / Antigravity 五端日志路径与映射速查 |
@@ -398,4 +398,4 @@ cat log.txt | "$PYTHON_BIN" "$SCANNER" -
 | `references/output-template.md` | 报告骨架、Prompt 补丁库、Workflow 修正库、配置建议库 |
 | `examples/sample_session.v4.jsonl` | 合成样例（死循环/审批拒绝/压缩/重试/中止轮），单文件扫描/`--check` 可直接跑通（`stderr` 提示路径在会话根外）；若对其所在目录做 `--list` 或 `--link-subagents` 需加 `--allow-outside-session-roots` |
 | `examples/thresholds.json` | 阈值模板，配合 `--config` |
-| 仓库开发态：`tests/test_scan.py`（不随技能分发） | 回归测试：`python -m unittest discover -s tests` |
+| 仓库开发态：`tests/test_scan.py`（不随技能分发） | 回归测试：`python -B -m unittest discover -s tests` |

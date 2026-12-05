@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.5.9 — 2026-12-05
+
+### Fixed
+- **彻底阻断扫描器 `pyc` 污染安装目录（原 v0.5.8 已知问题：已修复）**：D 轮真机触发（`session-ad5dabf9` `L71`）未带 `-B` 运行 `dsh_log_scan.py`，把安装目录从干净包 29 个文件写成 39 个（新增 10 个 `scanlib/__pycache__/*.pyc`）。现于 `dsh_log_scan.py` 在 `import scanlib` 之前固定设置 `sys.dont_write_bytecode = True`，并将 `SKILL.md` 全部 Python 调用示例统一加 `-B`。
+- **报告头部新增版本指纹**：`_header()` 固定输出 `扫描器版本`（`dsh-log-scan 0.5.9`）、`输入会话文件`、`字数口径`（`KEEP_TEXT_CHARS=6000`），配合既有 `生成时间` / `扫描时间`，消除"旧副本冒充新版本"的不可自证风险。
+- **修复 `tools/check_skill_registration.py` 两类假阳性**：
+  1. 判据由文件 `mtime` 改为 `<available_skills>` 所在事件的 `time`（早于 `--since-minutes` 阈值或缺失 `time` 均不计入），无合格块时返回 `exit 2`（不落到 `exit 1`）；
+  2. 严格区分事件类型，仅将 `user/message`（`role=user` 且正文含 `<available_skills>`）计为真实注入，`tool/call` / `tool/result` / `tool/ptc-dispatch` / `assistant/message` 中的同名引用一律排除（仅在工具结果引用中命中时明确提示并 `exit 2`；无注入块时打印「未找到注入块」并 `exit 2`），并通过结论强制输出块 `L` 行号与事件时间。
+
+### Tests
+- **回归测试（205 → 214）**：
+  - 新增 `tests/test_check_skill_registration.py`（7 条）：覆盖文件新但块旧 → 2、缺 `time` → 2、真实注入缺技能 + 工具结果引用含技能 → 2、仅引用块无注入块 → 2、合格块命中带 `L` 行号与事件时间 → 0、合格块缺技能 → 2、窗口内无文件 → 1。
+  - 新增 `tests/test_v059_hardening.py`（2 条）：临时副本目录不带 `-B` 跑 `--version` 与真实扫描断言无 `__pycache__` 且文件数不变；报告首屏断言含版本号、`扫描器版本`、输入文件名与 `KEEP_TEXT_CHARS=6000`。
+
+### Docs & Verification
+- `README.md` 补充 v0.5.8 装机、第 3 步真触发（`session-ad5dabf9` `L33`/`L34`/`L71`）与卸载恢复演练结论（含 `39 → 29` 差异已查明为 10 个 `scanlib/__pycache__/*.pyc`），并在「升级与卸载」写入三条实测前提（DSH 运行时会还原 `node_modules`、操作前须确认 DSH 进程数为 0、重装属元数据幂等而非磁盘态零漂移）。
+- 归档卫生：旧版含错误字数的 `D:\dsh-test\reports\session-e8c76ba2-postmortem.md` 已重命名为 `-obsolete.md` 并在首行标注作废。
+
+### Known limits
+- 本轮不重装插件，v0.5.9 装机验证需在 DSH 关闭窗口另排；若以 `python -m scanlib` 绕过 `dsh_log_scan.py` 且不带 `-B` 仍可能写 `pyc`（`SKILL.md` 已统一加 `-B`）。
+- 卸载/重装时 pnpm 仍可能报告 `Packages: -9`（卸载关联依赖）及跨盘 store 提示。
+- `check_skill_registration.py` 按 `user/message` + `<available_skills>` 判定真实注入：若用户自己在 `user/message` 中手工粘贴含 `<available_skills>` 的报告正文，仍会被误判为注入块。
+
 ## v0.5.8 — 2026-12-05
 
 ### Fixed
@@ -14,9 +37,14 @@
 - `SKILL.md` 硬规则补两条：**9. 归因前先看工具暴露面**（单一工具预设下串行/扇出类信号只记观察项）、**10. 报告内数字必须自洽**（加总对不上要显式标"扫描器输出不自洽"并给出两个数，不许照抄其中一个）。
 - `SKILL.md` 维度二开头加一句前置提醒，指向硬规则 9。
 
+### 实机验证与卸载恢复演练（2026-12-05，Windows 11 / DSH desktop）
+- 装机与自然触发：`dsh plugin --profile desktop add "...git#v0.5.8"` → `EXIT=0`；冷启动新会话 `session-ad5dabf9` 真实注入 `L22`（`2026-12-05 23:26:03`，注入块技能数 28），自然语言触发 `L33` `tool/ptc-dispatch` (`name="skill"`, `arguments={"name":"dsh-agent-behavior-analyst"}`)、`L34` 返回 `SKILL.md` 全文、`L71` 调用安装目录 `dsh_log_scan.py`。
+- 重装幂等与卸载恢复演练：DSH 进程数为 0 时执行同 tag 重装与 `remove` → `add #v0.5.8`，4 项元数据与 15/15 核心文件 SHA256 完全一致；`39 → 29` 文件数差异已查明为未加 `-B` 扫描产生的 10 个 `scanlib/__pycache__/*.pyc`。
+
 ### Known limits
 - 截断仍会丢掉超过 6000 字符注入项的尾部正文，因此"注入内容里是否藏了某条约束"这类检查在超长注入上仍不完整；本轮只保证**字数**准确，不保证正文全量可见。
 - "工具暴露面"只统计顶层 `tool/call` 的工具名，宿主若把工具藏在 PTC 子调用里（本插件自身就是这么跑的），暴露面仍显示为 1。
+- **不带 `-B` 调用扫描器会污染安装目录（已在 v0.5.9 修复）**：D 轮自然触发（`session-ad5dabf9` `L71`）以 `python <插件目录>/.../dsh_log_scan.py`（未加 `-B`）调用扫描器，导致 `profiles\desktop\node_modules\dsh-agent-behavior-analyst` 从干净包 **29 个文件**被写成 **39 个文件**（`scanlib\__pycache__\` 新增 10 个 `.pyc`）。
 
 ## v0.5.7 — 2026-12-05
 

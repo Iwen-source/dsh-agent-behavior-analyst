@@ -12,10 +12,13 @@
     python tools/check_skill_registration.py --sessions-root "$DSH_HOME/sessions"
 
 注意：同一会话里 DSH 可能在多轮之间重发目录（目录变化时会带一句
-"available skill catalog changed"）。本脚本取**最后一个**注入块，因为那才是当前
-状态；只看第一块会读到会话开头那份过期清单。
+"available skill catalog changed"）。本脚本不只看会话文件的 mtime，而是检查
+<available_skills> 注入块所在事件的 time（早于 --since-minutes 阈值的不算数），
+在合格块里取**最后一个**，并输出其 L 行号与事件时间。
 
-退出码：0 = 最近一个会话看得到该技能；2 = 看不到；1 = 没有可读会话。
+退出码：0 = 最近一个会话在阈值内有合格块且看得到该技能；
+        2 = 无晚于阈值的 available_skills 块，或合格块里看不到该技能；
+        1 = 会话根不存在或时间窗口内没有任何会话日志。
 DSH 原生日志是 session.v4.jsonl.zstd，需要 pip install zstandard。
 """
 import argparse
@@ -48,30 +51,139 @@ def read_text(path):
     return raw.decode("utf-8", "replace")
 
 
-def last_catalog(path):
-    """返回该会话里最后一个 available_skills 块里的技能名列表。"""
+def parse_event_time(event):
+    """从事件中解析本地 naive datetime；支持 ms/s 时间戳与 ISO-8601 字符串。"""
+    raw = event.get("time")
+    if raw is None:
+        raw = event.get("timestamp")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts >= 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.datetime.fromtimestamp(ts)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        return dt
+    return None
+
+
+def fmt_time(dt):
+    return dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else "缺失"
+
+
+def _extract_user_text(event):
+    """提取 user/message (role=user) 的纯文本正文；非真实用户注入事件返回 None。"""
+    if event.get("type") != "user/message":
+        return None
+    data = event.get("data")
+    if not isinstance(data, dict) or data.get("role") != "user":
+        return None
+    content = data.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return None
+
+
+def _extract_skills_from_tag(text):
+    """仅从 <available_skills>...</available_skills> 标签区间提取技能名。"""
+    start = text.find("<available_skills>")
+    if start < 0:
+        return []
+    end = text.find("</available_skills>", start)
+    segment = text[start:end] if end >= 0 else text[start:]
+    return BULLET.findall(segment)
+
+
+def scan_catalog_blocks(path):
+    """区分真实注入块（user/message + <available_skills>）与其它事件的引用块。"""
     text = read_text(path)
-    found = []
-    for line in text.splitlines():
-        line = line.strip()
+    injections = []
+    references = []
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
         if not line or "available_skills" not in line:
             continue
         try:
             event = json.loads(line)
         except ValueError:
             continue
+        ev_time = parse_event_time(event)
+        user_text = _extract_user_text(event)
+        if user_text is not None and "<available_skills>" in user_text:
+            names = _extract_skills_from_tag(user_text)
+            if names:
+                injections.append({
+                    "line": lineno,
+                    "seq": event.get("seq"),
+                    "time": ev_time,
+                    "names": names,
+                    "event_type": event.get("type"),
+                })
+                continue
         dumped = json.dumps(event, ensure_ascii=False)
         index = dumped.find("available_skills")
         if index < 0:
             continue
         names = BULLET.findall(dumped[index:])
         if names:
-            found.append(names)
-    return found[-1] if found else None
+            references.append({
+                "line": lineno,
+                "seq": event.get("seq"),
+                "time": ev_time,
+                "names": names,
+                "event_type": event.get("type"),
+            })
+    return injections, references
 
 
-def collect(root, since_minutes, limit):
-    cutoff = datetime.datetime.now() - datetime.timedelta(minutes=since_minutes)
+def catalog_blocks(path):
+    """返回会话里所有真实注入的 available_skills 块（排除工具结果等引用块）。"""
+    injections, _references = scan_catalog_blocks(path)
+    return injections
+
+
+def last_catalog(path, cutoff=None):
+    """返回该会话里最后一个合格的真实注入 available_skills 块；无合格块时返回 None。
+
+    cutoff 为 None 时退化为返回最后一个真实注入块（保持无阈值调用兼容）。
+    """
+    blocks = catalog_blocks(path)
+    if not blocks:
+        return None
+    if cutoff is None:
+        return blocks[-1]
+    eligible = [b for b in blocks if b["time"] is not None and b["time"] >= cutoff]
+    return eligible[-1] if eligible else None
+
+
+def collect(root, since_minutes, limit, now=None):
+    now = now or datetime.datetime.now()
+    cutoff = now - datetime.timedelta(minutes=since_minutes)
     rows = []
     for base, _dirs, files in os.walk(root):
         for name in files:
@@ -85,44 +197,114 @@ def collect(root, since_minutes, limit):
     return rows[:limit]
 
 
-def main():
+def main(argv=None, now=None):
     parser = argparse.ArgumentParser(description="确认技能是否进入了 DSH 会话的技能目录")
     parser.add_argument("--skill", default=SKILL_NAME)
     parser.add_argument("--sessions-root", default=default_sessions_root())
     parser.add_argument("--since-minutes", type=int, default=120)
     parser.add_argument("--limit", type=int, default=3)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    now = now or datetime.datetime.now()
+    cutoff = now - datetime.timedelta(minutes=args.since_minutes)
 
     if not os.path.isdir(args.sessions_root):
         print("会话根不存在：%s" % args.sessions_root)
         return 1
-    rows = collect(args.sessions_root, args.since_minutes, args.limit)
+    rows = collect(args.sessions_root, args.since_minutes, args.limit, now=now)
     if not rows:
         print("最近 %d 分钟内没有会话日志被写入——先在 DSH 里发一句话再验。" % args.since_minutes)
         return 1
 
     newest_ok = False
+    newest_block = None
+    newest_has_any_injection = False
+    newest_has_eligible = False
+    newest_ref_hit = None
     for order, (stamp, path) in enumerate(rows):
         session = os.path.basename(os.path.dirname(path))
         workspace = os.path.basename(os.path.dirname(os.path.dirname(path)))
         print("=" * 72)
         print("会话 %s" % session)
         print("工作区 %s" % workspace)
-        print("最后写入 %s" % stamp.strftime("%Y-%m-%d %H:%M:%S"))
-        names = last_catalog(path)
-        if names is None:
-            print("  结果：日志里没有可解析的技能目录注入块")
+        print("最后写入 %s" % fmt_time(stamp))
+        injections, references = scan_catalog_blocks(path)
+        ref_hits = [r for r in references if args.skill in r["names"]]
+        last_ref_hit = ref_hits[-1] if ref_hits else None
+
+        if order == 0:
+            newest_has_any_injection = bool(injections)
+            newest_ref_hit = last_ref_hit
+
+        if not injections:
+            print("  结果：未找到注入块（user/message 中无 <available_skills>）")
+            if last_ref_hit is not None:
+                print(
+                    "  提示：仅在工具结果引用中命中（L%d · %s · %s），不计为注入"
+                    % (last_ref_hit["line"], fmt_time(last_ref_hit["time"]), last_ref_hit.get("event_type") or "unknown")
+                )
             continue
+
+        eligible = [b for b in injections if b["time"] is not None and b["time"] >= cutoff]
+        if not eligible:
+            latest = injections[-1]
+            print(
+                "  结果：最后注入块 L%d（事件时间 %s）早于阈值 %s，不计入"
+                % (latest["line"], fmt_time(latest["time"]), fmt_time(cutoff))
+            )
+            if last_ref_hit is not None:
+                print(
+                    "  提示：仅在工具结果引用中命中（L%d · %s · %s），不计为注入"
+                    % (last_ref_hit["line"], fmt_time(last_ref_hit["time"]), last_ref_hit.get("event_type") or "unknown")
+                )
+            continue
+
+        block = eligible[-1]
+        names = block["names"]
         hit = args.skill in names
-        print("  技能数 %d · 含 %s：%s" % (len(names), args.skill, "是" if hit else "否"))
+        print(
+            "  块位置 L%d · 事件时间 %s · 注入块技能数 %d · 含 %s：%s"
+            % (block["line"], fmt_time(block["time"]), len(names), args.skill, "是" if hit else "否")
+        )
         if not hit:
             print("  清单：%s" % ", ".join(names))
+            if last_ref_hit is not None:
+                print(
+                    "  提示：仅在工具结果引用中命中（L%d · %s · %s），不计为注入"
+                    % (last_ref_hit["line"], fmt_time(last_ref_hit["time"]), last_ref_hit.get("event_type") or "unknown")
+                )
         if order == 0:
+            newest_has_eligible = True
+            newest_block = block
             newest_ok = hit
 
     print("=" * 72)
-    print("判定：%s" % ("通过——技能已在会话上下文中" if newest_ok else "未通过——最近一个会话看不到该技能"))
-    return 0 if newest_ok else 2
+    if newest_ok and newest_block is not None:
+        print(
+            "判定：通过——技能已在会话上下文中（L%d · %s）"
+            % (newest_block["line"], fmt_time(newest_block["time"]))
+        )
+        return 0
+    if not newest_has_any_injection:
+        if newest_ref_hit is not None:
+            print("判定：未通过——未找到注入块（仅在工具结果引用中命中，不计为注入）")
+        else:
+            print("判定：未通过——未找到注入块")
+        return 2
+    if not newest_has_eligible:
+        print("判定：未通过——最近 %d 分钟内无晚于阈值的 available_skills 块" % args.since_minutes)
+        return 2
+    if newest_ref_hit is not None:
+        print(
+            "判定：未通过——最近一个会话看不到该技能（L%d · %s；仅在工具结果引用中命中，不计为注入）"
+            % (newest_block["line"], fmt_time(newest_block["time"]))
+        )
+        return 2
+    print(
+        "判定：未通过——最近一个会话看不到该技能（L%d · %s）"
+        % (newest_block["line"], fmt_time(newest_block["time"]))
+    )
+    return 2
 
 
 if __name__ == "__main__":

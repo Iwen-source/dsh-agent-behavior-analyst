@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 
+from . import __version__
 from .model import KEEP_TEXT_CHARS
 from .redact import clip
 
@@ -88,13 +90,18 @@ def _fmt_ms(value):
 def _header(rep, meta, no_timestamp=False):
     session = rep.get("session") or {}
     model = rep.get("model") or {}
-    source = _markdown_text(meta.get("path") or meta.get("source") or "-")
+    raw_source = str(meta.get("path") or meta.get("source") or "-")
+    source = _markdown_text(raw_source)
+    input_name = _markdown_text(os.path.basename(raw_source.rstrip("\\/")) or raw_source)
     lines = [
         "# Agent 行为诊断报告",
         "",
         "| 项 | 值 |",
         "|---|---|",
         "| 日志 | %s |" % source,
+        "| 扫描器版本 | dsh-log-scan %s |" % _markdown_text(__version__),
+        "| 输入会话文件 | %s |" % input_name,
+        "| 字数口径 | KEEP_TEXT_CHARS=%d |" % KEEP_TEXT_CHARS,
         "| 大小 / 事件 | %s / %d |" % (human_bytes(meta["bytes"]) if meta.get("bytes") else "—",
                                        rep["counts"]["events"]),
         "| 格式识别 | %s（%s） |" % (_markdown_text(rep["format"]), _markdown_text(meta.get("syntax") or "未知")),
