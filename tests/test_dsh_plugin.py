@@ -45,8 +45,17 @@ class DshPluginManifestTests(unittest.TestCase):
         pkg = load_package()
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         py_version = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M).group(1)
+        plugin_json = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        claude_plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        marketplace = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual(pkg["version"], scanlib.__version__)
         self.assertEqual(pkg["version"], py_version)
+        self.assertEqual(pkg["version"], plugin_json["version"])
+        self.assertEqual(pkg["version"], claude_plugin["version"])
+        self.assertEqual(pkg["version"], marketplace["metadata"]["version"])
+        self.assertTrue(marketplace.get("plugins"), ".claude-plugin/marketplace.json 缺少 plugins 列表")
+        for entry in marketplace["plugins"]:
+            self.assertEqual(pkg["version"], entry["version"])
 
     def test_package_files_exclude_bytecode(self):
         files = load_package().get("files", [])

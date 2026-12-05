@@ -590,7 +590,8 @@ class DshAnalyser:
         key = (_key(data.get("turn", turn)), _key(data.get("step")))
         step = self.steps.setdefault(key, {"calls": 0, "line": line, "seq": seq,
                                            "start": ts, "end": None, "names": []})
-        step["end"] = ts
+        if ts is not None:
+            step["end"] = ts
         step.setdefault("seq", seq)
 
     @staticmethod
@@ -1163,6 +1164,19 @@ class DshAnalyser:
                 out.append(norm)
         return out
 
+    @staticmethod
+    def _path_hit(path, target):
+        """约束路径是否真的出现在参数里。
+
+        只做子串匹配会把 `a/b.txt` 命中 `a/b.txt.bak`、把 `data/` 命中
+        `metadata/`。文件路径要求右边界，目录路径允许任意后缀；两者左侧都
+        不能紧贴路径字符，但允许出现在更长的绝对路径里。
+        """
+        pattern = r"(?<![\w.-])" + re.escape(path)
+        if not path.endswith("/"):
+            pattern += r"(?![\w.-])"
+        return re.search(pattern, target) is not None
+
     @classmethod
     def _constraint_paths(cls, text):
         """约束句里出现的全部路径（不区分肯定/否定），用于"写到了约束合法路径"的核对。"""
@@ -1304,8 +1318,7 @@ class DshAnalyser:
                     if call["name"] in ("pwsh", "run_code") and not shell_write.search(args):
                         continue
                     target = self._norm_path(args)
-                    hit = next((p for p in paths
-                                if p in target or (p + "/") in target), None)
+                    hit = next((p for p in paths if self._path_hit(p, target)), None)
                     if not hit:
                         continue
                     row = {
@@ -1338,8 +1351,14 @@ class DshAnalyser:
         errors = kw["errors"]
         total = kw["total"]
         if total and errors / total >= t("error_rate_high", 0.15):
-            add("hard", "工具效率", "失败率偏高", None,
-                "%d/%d 次工具调用 isError=真" % (errors, total))
+            if total >= t("min_calls_rate", 20):
+                add("hard", "工具效率", "失败率偏高", None,
+                    "%d/%d 次工具调用 isError=真" % (errors, total))
+            else:
+                # 小样本不升级为硬信号，与 R01 的 min_calls_rate 降级口径一致。
+                add("soft", "工具效率", "失败率偏高", None,
+                    "%d/%d 次工具调用 isError=真（样本 %d < %d，仅软信号）"
+                    % (errors, total, total, t("min_calls_rate", 20)))
         for loop in kw["loops"][:5]:
             if loop["count"] >= t("loop_hard", 2) and loop["all_failed"]:
                 add("hard", "无效重试", "同一调用重复且全部失败",

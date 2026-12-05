@@ -211,7 +211,8 @@ def _run_decompressor(args, raw=None):
             workers.append(input_worker)
         data = result.result(timeout=_time_left(deadline))
         if proc.wait(timeout=_time_left(deadline)) == 0:
-            return data or None
+            # 空输出是合法的（空帧/空文件），不能和"解码失败"混为一谈。
+            return data
     except (FutureTimeoutError, subprocess.TimeoutExpired) as exc:
         raise ReaderError(DECOMPRESS_TIMEOUT_MESSAGE) from exc
     except OSError:
@@ -237,7 +238,7 @@ def _zstd_via_node(raw: bytes):
 def _zstd_via_cli(raw: bytes):
     for exe in _decompressor_paths("zstd"):
         out = _run_decompressor([exe, "-d", "-c"], raw)
-        if out:
+        if out is not None:
             return out
     seven = next(_decompressor_paths("7z"), None)
     if seven:
@@ -271,7 +272,7 @@ def decompress_zstd(raw: bytes):
                      ("node:zlib", _zstd_via_node),
                      ("zstd-cli", _zstd_via_cli)):
         out = fn(raw)
-        if out:
+        if out is not None:
             if len(out) > MAX_INFLATE_BYTES:
                 raise _size_error(MAX_INFLATE_BYTES, output=True)
             return out, name
@@ -336,6 +337,8 @@ def open_text(src: str):
         head = fh.read(8)
         is_zstd = head.startswith(ZSTD_MAGIC)
         read_as_zstd = is_zstd or path.suffix.lower() in (".zst", ".zstd")
+        if read_as_zstd and not is_zstd:
+            raise ReaderError("文件后缀是 .zst/.zstd，但内容不是 zstd；可能下载不完整或被改名。")
         if read_as_zstd:
             fh.seek(0)
             limit = MAX_INFLATE_BYTES // 2 if is_zstd else MAX_INFLATE_BYTES

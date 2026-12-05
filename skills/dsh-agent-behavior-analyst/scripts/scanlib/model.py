@@ -77,7 +77,7 @@ def event_meta(ev):
     ts = ev.get("time") or ev.get("timestamp") or ev.get("ts")
     if isinstance(ts, float):
         ts = int(ts * 1000) if ts < 1e11 else int(ts)
-    if not isinstance(ts, int):
+    if isinstance(ts, bool) or not isinstance(ts, int):
         ts = None
     return str(etype), data, seq, ts
 

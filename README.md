@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**Agent 行为分析师**（`v0.5.1` Beta · Python ≥ 3.9 · MIT · 173 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**Agent 行为分析师**（`v0.5.2` Beta · Python ≥ 3.9 · MIT · 183 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A cross-client Agent Skill for post-mortem analysis of AI agent session logs across DeepSeek Harness (DSH), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -77,7 +77,7 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 - **硬信号 / 软信号分离**：结构化字段（`isError`、`status`、`turn/end.reason`）算硬证据；正文出现 "error" 字样只算软信号，单独列出，不污染失败率。
 - **PTC 扇出分析**：区分根调用与 `tool/ptc-dispatch` 子调用，统计每次 `run_code` 实际调度了几个子工具——扇出为 1 说明用 PTC 反而不划算。
 - **系统注入不冒充用户**：`user/message` 里混着 `<system-reminder>`、`Time sampled…`、技能清单、审批策略变更，报告按 `用户 / 系统注入 / 代理消息` 分列，只有真实用户输入参与"目标漂移 / 重复交代 / 约束抽取"；跨天恢复（间隔 ≥1 小时）也不算"空转"。
-- **完整性自检**：`--check` 报告坏行、seq 回退、call/result 不配对、参数非法、样本门槛（它们决定报告可信度）。
+- **完整性自检**：`--check` 报告无事件、坏行、seq 回退、缺事件、call/result 不配对、重复结果、参数非法与样本门槛；任何一项异常都以退出码 2 阻断（它们决定报告可信度）。
 
 ---
 
@@ -93,6 +93,8 @@ python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py --help
 ```
 
 读取 zstd 日志按顺序尝试，任一可用即可：`zstandard` 包 → Node.js 18+（`node:zlib`）→ `zstd` / 7-Zip 命令行（仅从绝对 PATH 目录安全查找，跳过当前工作目录）。
+
+报告头部写的"大小"是磁盘文件字节数：`.zstd` / `.gz` 显示压缩后大小，不是解压后的内容量。
 
 ```bash
 # 1) 先体检：哪个会话最值得复盘（"病灶分" = (失败 + 重试×2 + 中止×3)÷调用数 × 活跃度阻尼）
@@ -179,14 +181,14 @@ Windows PowerShell 里把 `dsh-log-scan` 换成 `python skills\dsh-agent-behavio
 | ID | 触发条件（默认阈值） | 维度 |
 | --- | --- | --- |
 | R01 | 工具失败率 ≥ 8%（≥15% 升 high） | 工具 |
-| R02 | 同参调用重复 ≥ 2 次且全部失败 | 漂移 |
+| R02 | 同参调用重复 ≥ 2 次且全部失败 | 无效重试 |
 | R03 | 同一文件被重复读取 ≥ 3 次 | 工具 |
 | R04 | 中止轮占比 ≥ 20%（且 ≥10 轮；200 轮里 1 次不报） | 漂移 |
 | R05 | 审批被拒 ≥ 1 次 | 提示词 |
 | R06 | prompt 峰值占窗 ≥ 60%（≥85% 升 high） | 上下文 |
 | R07 | 压缩 ≥ 3 次，或摘要 < 200 字 | 上下文 |
 | R08 | 缓存命中率 < 50% | 上下文 |
-| R09 | LLM 重试 ≥ 3 次 | 漂移 |
+| R09 | LLM 重试 ≥ 3 次 | 工具效率 |
 | R10 | 后台任务失败 ≥ 1 次 | 协作 |
 | R11 | 同一用户指令被重复交代 ≥ 2 次 | 提示词 |
 | R12 | 真实用户约束 ≥ 12 条（表格行/标题/问句不计；系统提示词规模改为软信号；≥8 条来自同一条消息时降为 low——那是说明书不是冗余） | 提示词 |
@@ -269,7 +271,7 @@ dsh-agent-behavior-analyst/
     ├── test_dsh_plugin.py               # DSH 插件清单与适配层守卫（5 条）
     ├── test_evidence_integrity.py       # 锚点与证据完整性测试（9 条）
     ├── test_reader_security.py          # 读取边界与外部解压器安全测试（11 条）
-    └── test_scan.py                     # 主回归测试（143 条；五文件合计 173 条回归测试）
+    └── test_scan.py                     # 主回归测试（153 条；五文件合计 183 条回归测试）
 ```
 
 ---
@@ -277,7 +279,7 @@ dsh-agent-behavior-analyst/
 ## 开发与测试
 
 ```bash
-# 运行全部 173 条回归测试（纯标准库 unittest 或 pytest 均可）
+# 运行全部 183 条回归测试（纯标准库 unittest 或 pytest 均可）
 python -B -m unittest discover -s tests -v
 pytest tests/ -q
 

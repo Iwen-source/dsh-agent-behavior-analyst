@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.5.2 — 2026-12-05
+
+### Fixed
+- **修复通用/纯文本日志加 `--link-subagents` 崩溃**：`scanlib/cli.py` 在进入子代理关联分支前执行 `report.setdefault("delegation", {})`，当日志格式为 `generic`（不含 session id 与 workspace 语义）时跳过关联并在 `report["delegation"]["link_note"]` 写明跳过原因，避免 `KeyError`；新增回归测试 `test_generic_link_subagents_does_not_crash`。
+- **修复上一轮代码审计发现的 10 项核心缺陷（详见 `AUDIT.md` R-01~R-10）**：
+  - `R19` 路径边界匹配改用精确路径/目录边界判定，避免 `a/b.txt` 误命中 `a/b.txt.bak`（R-01）；
+  - 信号总表对小样本失败率对齐 `R01` 的 `min_calls_rate` 降级口径（R-02）；
+  - 合法空 zstd 流不再误报无法解码，`.zst` 非法魔数不再静默按纯文本分析（R-03、R-05）；
+  - `--check` 补齐 seq 回退、未配对调用与坏参数等阻断项，`--format json --check/--list` 显式报错而非静默输出 Markdown（R-04、R-10）；
+  - 显式 `--top` 优先于 `--config` 中的 `top`；`event_meta` 排除布尔值时间戳；`step/end` 缺时间戳不清空已有结束时间；`collect_files` 排序容忍并发删除 `OSError`（R-06~R-09）。
+- **打包清单与文档对齐**：`package.json` 的 `files` 补齐 `plugin.json` 与 `.claude-plugin/`（P-01）；修正 `README.md`、`SKILL.md` 与 `references/supported-formats.md` 中的规则维度、Antigravity `cache_write` 口径、`--check` 阻断项与 `.zstd` 大小说明（D-01~D-04）。
+
+### Tests & Maintenance
+- **锁住全量插件清单版本一致性**：`tests/test_dsh_plugin.py` 的 `test_versions_stay_in_sync` 扩展校验 `package.json`、`pyproject.toml`、`scanlib.__version__`、`plugin.json`、`.claude-plugin/plugin.json` 与 `.claude-plugin/marketplace.json`。
+- **回归测试（173 → 183）**：纳入 `AUDIT.md` 风险排查记录，`.gitignore` 增加 `.memsearch/`，并清理 5 个已合并远端分支。
+
 ## v0.5.1 — 2026-12-02
 
 ### Security

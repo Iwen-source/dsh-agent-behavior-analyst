@@ -30,7 +30,7 @@
 ### Antigravity (`antigravity`)
 - **探测特征**：含 `USER_INPUT` / `PLANNER_RESPONSE` / `GENERIC` / `SYSTEM_MESSAGE` 及 `step_index` / `created_at`。
 - **调用配对**：`PLANNER_RESPONSE.tool_calls[{name, args}]` 按序与后续 `GENERIC` 步骤配对；硬失败取 `GENERIC.status in (ERROR, FAILED, CANCELLED, ABORTED)`。
-- **token 口径**：`input_tokens`（非缓存输入）与 `cache_read_tokens`（缓存读取）相加构成 `prompt`，与 DSH v4 口径一致。
+- **token 口径**：`input_tokens`（非缓存输入）+ `cache_read_tokens`（缓存读取）+ `cache_write_tokens`（缓存写入）构成 `prompt`，与 DSH v4 口径一致。
 - **消息分类**：`USER_INPUT` 归真实用户，`SYSTEM_MESSAGE` 归系统注入。
 
 ## 3. 多端技能安装目录（`SKILL.md` 自动定位顺序）

@@ -171,7 +171,7 @@ cat log.txt | "$PYTHON_BIN" "$SCANNER" -
 
 脚本参数：`--format md|json`、`--top N`（聚类/表格条数，默认 12）、`--out 文件`、`--config 阈值.json`（比例类写 0–1，计数/毫秒写正整数，写错会直接报"配置项 X 需要…"而不是崩）、`--link-subagents`、`--no-timestamp`（两次运行做 diff 时用）、`--redact-paths`（对外分享前把绝对路径换成 `<path>`）、`--version`（所有输出始终强制脱敏）。装了 `pip install -e .` 之后可直接用 `dsh-log-scan`。
 
-`--check` 的六项（坏行、seq 回退、缺事件、call/result 未配对、参数非法、样本判定）决定报告可信度：任何一项异常，先在「诊断边界」里说明，不要装作没看见。`--format json` 的输出去掉了裸中文（中文转义成 `\uXXXX`），管道或重定向到文件后在任何编码下都能解析——要给人读仍用默认 markdown。
+`--check` 的门禁（无事件、坏行、seq 回退、缺事件、call/result 未配对、重复结果、参数非法、样本判定）决定报告可信度：任何一项异常都以退出码 2 阻断，先在「诊断边界」里说明，不要装作没看见。`--format json` 的输出去掉了裸中文（中文转义成 `\uXXXX`），管道或重定向到文件后在任何编码下都能解析——要给人读仍用默认 markdown。
 
 ### 1.3 按格式选策略
 

@@ -133,29 +133,35 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *, mask_creden
             report = analyse_generic(chain(head, iterator), top=top,
                                      mask_credentials=mask_credentials)
     if link:
-        try:
-            children = link_children(link_source, report)
-            report["children"] = children
-            report["delegation"]["children_linked"] = len(children)
-            total = round(sum(float(row.get("duration_s") or 0) for row in children), 1)
-            span = (report.get("session") or {}).get("span_s")
-            report["delegation"]["child_time_s"] = total
-            report["delegation"]["parent_span_s"] = span
-            report["delegation"]["child_time_pct"] = round(100.0 * total / span, 1) if span else None
-            child_turns = sum(int(row.get("turns") or 0) for row in children)
-            # 父会话的 counts 只统计本文件里的事件，子代理是独立文件，不能从里面减。
-            # 减法会把“父 1 轮 + 子 6 轮”报成“父会话没记 turn/start”。
-            parent_turns = int(report["counts"]["turns"])
-            report["delegation"]["turns"] = parent_turns
-            report["delegation"]["child_turns"] = child_turns
-            report["delegation"]["turns_total"] = parent_turns + child_turns
-            if not children:
-                report["delegation"]["link_note"] = (
-                    "同目录下没有找到子会话文件（无可确认或推断的关联）。"
-                    "本部署可能把子代理记在日志内（subagent/descriptor、job/settled），"
-                    "第五维按日志内事件评估，不要据此判“没用子代理”。")
-        except OSError:
-            report["delegation"]["link_note"] = "无法读取相邻会话目录，请检查目录及访问权限。"
+        report.setdefault("delegation", {})
+        if report.get("format") == "generic":
+            report["delegation"]["link_note"] = (
+                "已跳过子代理关联：当前日志为 generic 通用/纯文本格式，"
+                "不包含 session id 与 workspace 语义。")
+        else:
+            try:
+                children = link_children(link_source, report)
+                report["children"] = children
+                report["delegation"]["children_linked"] = len(children)
+                total = round(sum(float(row.get("duration_s") or 0) for row in children), 1)
+                span = (report.get("session") or {}).get("span_s")
+                report["delegation"]["child_time_s"] = total
+                report["delegation"]["parent_span_s"] = span
+                report["delegation"]["child_time_pct"] = round(100.0 * total / span, 1) if span else None
+                child_turns = sum(int(row.get("turns") or 0) for row in children)
+                # 父会话的 counts 只统计本文件里的事件，子代理是独立文件，不能从里面减。
+                # 减法会把“父 1 轮 + 子 6 轮”报成“父会话没记 turn/start”。
+                parent_turns = int(report["counts"]["turns"])
+                report["delegation"]["turns"] = parent_turns
+                report["delegation"]["child_turns"] = child_turns
+                report["delegation"]["turns_total"] = parent_turns + child_turns
+                if not children:
+                    report["delegation"]["link_note"] = (
+                        "同目录下没有找到子会话文件（无可确认或推断的关联）。"
+                        "本部署可能把子代理记在日志内（subagent/descriptor、job/settled），"
+                        "第五维按日志内事件评估，不要据此判“没用子代理”。")
+            except OSError:
+                report["delegation"]["link_note"] = "无法读取相邻会话目录，请检查目录及访问权限。"
     report["format_detail"] = {
         "mode": meta.get("mode"), "decoder": meta.get("decoder"),
         "syntax": meta.get("syntax"), "bad_lines": meta.get("bad_lines", 0),
@@ -220,6 +226,7 @@ def check(src, mask=False, *, redact_paths=False):
         ["坏行", meta.get("bad_lines", 0)],
         ["工具调用", report["counts"]["tool_calls"]],
         ["未配对调用", integrity.get("calls_without_result", 0)],
+        ["结果无调用", integrity.get("results_without_call", 0)],
         ["在途调用", integrity.get("in_flight", 0)],
         ["重复结果", integrity.get("duplicate_results", 0)],
         ["seq 回退", integrity.get("seq_breaks", 0)],
@@ -232,8 +239,18 @@ def check(src, mask=False, *, redact_paths=False):
         problems.append("没有读到任何事件")
     if meta.get("bad_lines"):
         problems.append("%d 行 JSON 解析失败" % meta["bad_lines"])
+    if integrity.get("seq_breaks"):
+        problems.append("%d 处 seq 回退" % integrity["seq_breaks"])
     if integrity.get("missing_expected"):
         problems.append("缺少事件：" + "、".join(integrity["missing_expected"]))
+    if integrity.get("calls_without_result"):
+        problems.append("%d 个工具调用没有结果" % integrity["calls_without_result"])
+    if integrity.get("results_without_call"):
+        problems.append("%d 条结果找不到对应调用" % integrity["results_without_call"])
+    if integrity.get("duplicate_results"):
+        problems.append("%d 条重复结果" % integrity["duplicate_results"])
+    if integrity.get("bad_arguments"):
+        problems.append("%d 个工具调用参数非法" % integrity["bad_arguments"])
     if (report.get("adequacy") or {}).get("verdict") == "insufficient":
         problems.append("样本不足，不能下行为结论")
     return table(["项", "值"], rows), problems
@@ -268,7 +285,14 @@ def count_files(target):
 
 def collect_files(target):
     files = list(dict.fromkeys(_iter_session_files(target)))
-    files.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+
+    def mtime(item):
+        try:
+            return item.stat().st_mtime
+        except OSError:  # 扫描与排序之间被删除/改名：跳过，不拖垮整批体检
+            return 0
+
+    files.sort(key=mtime, reverse=True)
     return files[:LIST_LIMIT]
 
 
@@ -530,12 +554,13 @@ def load_config(path):
 _MISSING_SOURCE = "需要指定日志文件、目录或 -（--list 也必须给一个目录）"
 _TOP_TYPE = "需要一个整数"
 _TOP_RANGE = "必须 ≥1（0 会让所有表格变空）"
+_JSON_MODE = "--check/--list 只支持 Markdown 输出"
 
 
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         # argparse 的错误可能拼入用户传入的参数，只展示可信的用法提示。
-        hints = (_MISSING_SOURCE, _TOP_TYPE, _TOP_RANGE)
+        hints = (_MISSING_SOURCE, _TOP_TYPE, _TOP_RANGE, _JSON_MODE)
         reason = next((hint for hint in hints if message.endswith(hint)), "命令参数有误，请查看 --help。")
         super().error("[USAGE] " + reason)
 
@@ -548,7 +573,7 @@ def build_parser():
     parser.add_argument("source", nargs="?", help="日志文件、目录，或 - 表示 stdin")
     parser.add_argument("--format", choices=("md", "json"), default="md")
     parser.add_argument("--out", help="写入文件而不是 stdout")
-    parser.add_argument("--top", type=_positive_int, default=12,
+    parser.add_argument("--top", type=_positive_int, default=None,
                         help="每节最多显示多少行（默认 12，必须 ≥1）")
     parser.add_argument("--list", action="store_true", help="目录模式下先做多会话体检")
     parser.add_argument("--check", action="store_true", help="只做完整性自检")
@@ -586,6 +611,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.source:
         parser.error(_MISSING_SOURCE)
+    if args.format == "json" and (args.list or args.check):
+        parser.error(_JSON_MODE)
 
     def clean_text(text):
         text = redact_str(text)
@@ -600,7 +627,7 @@ def main(argv=None):
     json_report = args.format == "json" and not (args.list or args.check)
     try:
         config = load_config(args.config)
-        top = int(config.get("top", args.top))
+        top = args.top if args.top is not None else int(config.get("top", 12))
         thresholds = dict(config.get("thresholds") or {})
         thresholds.update({k: v for k, v in config.items() if k in DEFAULTS})
 

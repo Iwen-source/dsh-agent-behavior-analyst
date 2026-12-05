@@ -99,6 +99,32 @@ class ReaderTests(unittest.TestCase):
                         self.assertEqual(handle.read(), expected)
                     self.assertEqual(info["mode"], "zstd")
 
+    def test_empty_zstd_stream_is_not_a_decode_failure(self):
+        """合法的空帧解压出 0 字节，不能被当成所有解码器都失败。"""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("需要 node 才能造空 zstd fixture")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "empty.zst"
+            done = subprocess.run(
+                [node, "-e",
+                 "const z=require('zlib');process.stdout.write(z.zstdCompressSync(Buffer.from('')))"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            if done.returncode != 0 or not done.stdout:
+                self.skipTest("node 的 zstd 不可用：%s" % done.stderr[:200])
+            target.write_bytes(done.stdout)
+            with reader.open_text(str(target)) as (handle, info):
+                self.assertEqual(handle.read(), "")
+            self.assertEqual(info["mode"], "zstd")
+
+    def test_zst_suffix_without_magic_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "fake.zst"
+            target.write_text("not zstd at all\n", encoding="utf-8")
+            with self.assertRaises(reader.ReaderError):
+                with reader.open_text(str(target)):
+                    pass
+
 
 class ModelTests(unittest.TestCase):
     def _events(self, text):
@@ -144,6 +170,10 @@ class ModelTests(unittest.TestCase):
                    {"type": "text", "text": "world"}]
         self.assertEqual(model.text_of_content(content), "hello\n[image]\nworld")
         self.assertEqual(model.text_of_content("plain"), "plain")
+
+    def test_bool_is_not_a_timestamp(self):
+        etype, _data, seq, ts = model.event_meta({"type": "x", "seq": 3, "time": True})
+        self.assertEqual((etype, seq, ts), ("x", 3, None))
 
     def test_detect_dsh(self):
         report, _evaluation, _meta = scan(SAMPLE)
@@ -238,6 +268,38 @@ class DshReportTests(unittest.TestCase):
         self.assertEqual(integrity["calls_without_result"], 0)
         self.assertEqual(self.report["adequacy"]["verdict"], "ok")
 
+    def test_step_end_without_timestamp_keeps_previous_end(self):
+        analyser = dsh.DshAnalyser()
+        for event in (
+            {"type": "step/start", "seq": 1, "time": 1000, "_line": 1,
+             "data": {"turn": 1, "step": 1}},
+            {"type": "tool/call", "seq": 2, "time": 2000, "_line": 2,
+             "data": {"name": "read", "arguments": {"path": "a"}, "callId": "c1",
+                      "turn": 1, "step": 1}},
+            {"type": "step/end", "seq": 3, "_line": 3, "data": {"turn": 1, "step": 1}},
+        ):
+            analyser.feed(event)
+        self.assertEqual(analyser.steps[(1, 1)]["end"], 2000)
+
+    def test_small_sample_failure_rate_is_a_soft_signal(self):
+        events = [
+            {"type": "tool/call", "seq": 1, "_line": 1,
+             "data": {"name": "glob", "arguments": {"path": "a"}, "callId": "c1",
+                      "turn": 1, "step": 1}},
+            {"type": "tool/result", "seq": 2, "_line": 2,
+             "data": {"callId": "c1", "isError": False}},
+            {"type": "tool/call", "seq": 3, "_line": 3,
+             "data": {"name": "glob", "arguments": {"path": "b"}, "callId": "c2",
+                      "turn": 1, "step": 2}},
+            {"type": "tool/result", "seq": 4, "_line": 4,
+             "data": {"callId": "c2", "isError": True}},
+        ]
+        report = dsh.analyse(events, thresholds={"min_calls_rate": 20})
+        rows = [item for item in report["signals"] if item["label"] == "失败率偏高"]
+        self.assertTrue(rows)
+        self.assertEqual(rows[0]["severity"], "soft")
+        self.assertIn("样本", rows[0]["note"])
+
     def test_signals_and_findings(self):
         signals = self.report["signals"]
         self.assertTrue(any(item["label"] == "失败率偏高" for item in signals))
@@ -329,6 +391,23 @@ class RuleTests(unittest.TestCase):
         rep = {"format": "dsh-v4", "counts": {"events": 100, "tool_calls": 10},
                "compaction_risks": []}
         self.assertIsNone(rules.r19(rules._normalise(rep), dict(rules.DEFAULTS)))
+
+    def test_r19_path_match_requires_a_boundary(self):
+        analyser = dsh.DshAnalyser()
+        analyser.compactions["c1"] = {"id": "c1", "start_line": 10, "_start_position": 10}
+        constraints = [{"source": "user", "line": 5, "seq": 5, "_position": 5,
+                        "text": "不要修改 a/b.txt"}]
+        call = {"name": "write", "line": 20, "seq": 20, "_position": 20,
+                "args": '{"path":"a/b.txt.bak"}', "call_id": "c1"}
+        analyser.calls = [call]
+        paired = {"c1": {"is_error": False, "line": 21, "seq": 21, "_position": 21}}
+        self.assertEqual(analyser._constraint_conflicts(constraints, paired), [])
+        call["args"] = '{"path":"a/b.txt2"}'
+        self.assertEqual(analyser._constraint_conflicts(constraints, paired), [])
+        call["args"] = '{"path":"a/b.txt"}'
+        rows = analyser._constraint_conflicts(constraints, paired)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["path"], "a/b.txt")
 
     def test_compaction_risk_keeps_constraint_when_summary_mentions_it(self):
         analyser = dsh.DshAnalyser()
@@ -464,6 +543,46 @@ class CliTests(unittest.TestCase):
             done = run_cli(path, "--check")
             self.assertEqual(done.returncode, 2)
             self.assertIn("坏行", done.stdout)
+
+    def test_check_blocks_on_seq_rollback(self):
+        events = [
+            {"type": "session", "seq": 1, "data": {"id": "s"}},
+            {"type": "turn/start", "seq": 2, "time": 1000, "data": {"turn": 1}},
+            {"type": "user/message", "seq": 3, "time": 1001,
+             "data": {"text": "go", "source": {"kind": "user"}}},
+        ]
+        seq = 4
+        for index in range(15):
+            events.append({"type": "tool/call", "seq": seq, "time": 1000 + index,
+                           "data": {"name": "read", "arguments": {"path": "f%d" % index},
+                                    "callId": "c%d" % index, "turn": 1, "step": index + 1}})
+            seq += 1
+            events.append({"type": "tool/result", "seq": seq, "time": 1000 + index,
+                           "data": {"callId": "c%d" % index, "isError": False}})
+            seq += 1
+        events[5]["seq"] = events[4]["seq"]  # 一次 seq 回退
+        events.append({"type": "turn/end", "seq": seq, "time": 1100,
+                       "data": {"turn": 1, "reason": "completed"}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollback.jsonl"
+            path.write_text("\n".join(json.dumps(event, ensure_ascii=False) for event in events),
+                            encoding="utf-8")
+            done = run_cli(path, "--check")
+        self.assertEqual(done.returncode, 2, done.stdout[-400:])
+        self.assertIn("seq 回退", done.stdout)
+
+    def test_explicit_top_beats_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.json"
+            cfg.write_text('{"top": 2}', encoding="utf-8")
+            done = run_cli(SAMPLE, "--format", "json", "--top", "3", "--config", str(cfg))
+        self.assertEqual(done.returncode, 0, done.stderr[:400])
+        self.assertEqual(json.loads(done.stdout)["meta"]["top"], 3)
+
+    def test_json_check_combination_is_rejected(self):
+        done = run_cli(SAMPLE, "--format", "json", "--check")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("只支持 Markdown", done.stderr)
 
     def test_stdin(self):
         payload = SAMPLE.read_text(encoding="utf-8")
@@ -700,6 +819,22 @@ class GenericTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             report, evaluation, _meta = scan(self._write(tmp, rows))
         self.assertEqual(report["adequacy"]["verdict"], "insufficient")
+
+    def test_generic_link_subagents_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plain_chat.txt"
+            path.write_text("User: 帮我检查一下配置文件\nAssistant: 好的，我先看一下。\n", encoding="utf-8")
+            report, evaluation, meta = cli.scan(str(path), link=True)
+            markdown = render.render_markdown(report, evaluation, meta)
+            proc = run_cli(str(path), "--link-subagents")
+        self.assertEqual(report["format"], "generic")
+        note = (report.get("delegation") or {}).get("link_note", "")
+        self.assertIn("跳过", note)
+        self.assertIn(note, markdown)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("跳过", proc.stdout)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertNotIn("Traceback", proc.stdout)
 
 
 class RedactTests(unittest.TestCase):
