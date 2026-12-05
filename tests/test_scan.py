@@ -1895,5 +1895,91 @@ class Py39CompatTests(unittest.TestCase):
         return False
 
 
+class TextClipAndSurfaceTests(unittest.TestCase):
+    """v0.5.8：正文截断不能污染字数；单一工具面不能当成调度失误。"""
+
+    def _report(self, events):
+        analyser = dsh.DshAnalyser()
+        for index, event in enumerate(events, 1):
+            event.setdefault("seq", index)
+            event["_line"] = index
+            analyser.feed(event)
+        return analyser.report()
+
+    def _markdown(self, report):
+        return render.render_markdown(report, rules.evaluate(report),
+                                      {"generated_at": "2026-12-05 12:00:00"})
+
+    def test_injected_chars_keep_true_length_after_clip(self):
+        huge = "<system-reminder>" + ("技能清单条目。\n" * 1400) + "</system-reminder>"
+        self.assertGreater(len(huge), 6000)
+        report = self._report([
+            {"type": "session", "time": 1000, "data": {"id": "s"}},
+            {"type": "user/message", "time": 1001,
+             "data": {"source": {"kind": "skill-catalog"},
+                      "content": [{"type": "text", "text": huge}]}},
+        ])
+        row = report["users"][0]
+        self.assertEqual(row["kind"], "injected")
+        self.assertEqual(row["chars"], len(huge))          # 字数按原文，不按截断后的正文
+        self.assertLessEqual(len(row["text"]), 6000)       # 正文仍然截断控体积
+        self.assertEqual(report["injected_chars"], len(huge))
+        total = sum(item["chars"] for item in report["users"] if item["kind"] == "injected")
+        self.assertEqual(total, report["injected_chars"])   # 逐条加总 == 合计
+        md = self._markdown(report)
+        self.assertIn("%d †" % len(huge), md)
+        self.assertIn("字数为原文实测长度", md)
+
+    def test_per_row_injected_chars_sum_equals_total(self):
+        small = "<system-reminder>L20 注入</system-reminder>"
+        middle = "x" * 7000
+        report = self._report([
+            {"type": "session", "time": 1000, "data": {"id": "s"}},
+            {"type": "user/message", "time": 1001,
+             "data": {"source": {"kind": "runtime-context"},
+                      "content": [{"type": "text", "text": small}]}},
+            {"type": "user/message", "time": 1002,
+             "data": {"source": {"kind": "skill-catalog"},
+                      "content": [{"type": "text", "text": middle}]}},
+            {"type": "user/message", "time": 1003,
+             "data": {"source": {"kind": "user"},
+                      "content": [{"type": "text", "text": "只读，不许改原始数据"}]}},
+        ])
+        injected = [item for item in report["users"] if item["kind"] == "injected"]
+        self.assertEqual([item["chars"] for item in injected], [len(small), len(middle)])
+        self.assertEqual(sum(item["chars"] for item in injected),
+                         report["injected_chars"])
+
+    def test_single_tool_surface_is_named_as_harness_constraint(self):
+        events = [{"type": "session", "time": 1000, "data": {"id": "s"}},
+                  {"type": "turn/start", "time": 1001, "data": {"turn": 1}}]
+        for step in range(1, 5):
+            events.append({"type": "step/start", "time": 1000 + step,
+                           "data": {"turn": 1, "step": step}})
+            events.append({"type": "tool/call", "time": 1000 + step,
+                           "data": {"name": "run_code", "arguments": {"code": "print(1)"},
+                                    "callId": "c%d" % step, "turn": 1, "step": step}})
+            events.append({"type": "tool/result", "time": 1000 + step,
+                           "data": {"callId": "c%d" % step,
+                                    "content": [{"type": "text", "text": "1"}]}})
+        report = self._report(events)
+        self.assertEqual([stat["name"] for stat in report["tools"]], ["run_code"])
+        md = self._markdown(report)
+        self.assertIn("工具暴露面：1 个", md)
+        self.assertIn("不能归因为模型调度失误", md)
+
+    def test_multi_tool_surface_lists_names(self):
+        events = [{"type": "session", "time": 1000, "data": {"id": "s"}}]
+        for step, name in enumerate(["read", "grep"], 1):
+            events.append({"type": "tool/call", "time": 1000 + step,
+                           "data": {"name": name, "arguments": {"path": "a"},
+                                    "callId": "c%d" % step, "turn": 1, "step": step}})
+        report = self._report(events)
+        md = self._markdown(report)
+        self.assertIn("工具暴露面：2 个", md)
+        self.assertIn("`read`", md)
+        self.assertIn("`grep`", md)
+
+
 if __name__ == "__main__":
     unittest.main()

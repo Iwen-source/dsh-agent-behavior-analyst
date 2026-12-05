@@ -23,7 +23,8 @@ import json
 import re
 from collections import Counter, defaultdict
 
-from .model import TYPE_KEYS, event_meta, fingerprint, norm_error, text_of_content
+from .model import (KEEP_TEXT_CHARS, TYPE_KEYS, event_meta, fingerprint, norm_error,
+                    text_of_content)
 from .redact import clip, redact, redact_credentials
 from .rules import DEFAULTS
 
@@ -621,8 +622,11 @@ class DshAnalyser:
         self.user_kinds[kind] += 1
         if kind == "injected":
             self.injected_chars += len(text)
-        self.users.append({"line": line, "seq": seq, "turn": None, "text": text[:6000], "kind": kind,
-                           "_position": self.counts["events"]})
+        # text 截到 6000 只为控制报告体积；chars 必须记原文长度，
+        # 否则报告里的逐条字数会与 injected_chars 合计对不上（v0.5.8 前的老 bug）。
+        self.users.append({"line": line, "seq": seq, "turn": None,
+                           "text": text[:KEEP_TEXT_CHARS], "kind": kind,
+                           "chars": len(text), "_position": self.counts["events"]})
         if kind == "user":
             self._collect_constraints(text, "user", line, seq)
 
@@ -939,7 +943,7 @@ class DshAnalyser:
                              key=lambda c: c["start_line"] or 0)
 
         users = [{"line": u["line"], "seq": u.get("seq"), "turn": u["turn"],
-                  "chars": len(u["text"]), "kind": u.get("kind", "user"),
+                  "chars": u.get("chars") or len(u["text"]), "kind": u.get("kind", "user"),
                   "text": clip(u["text"], 300)} for u in self.users]
 
         # user repeats: 只看用户真实输入，且忽略过短消息（"继续"/"好" 这类不算重复交代）

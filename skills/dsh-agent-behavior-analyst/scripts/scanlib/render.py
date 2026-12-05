@@ -6,6 +6,7 @@ import json
 import re
 from datetime import datetime
 
+from .model import KEEP_TEXT_CHARS
 from .redact import clip
 
 WIDE = re.compile(r"[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f"
@@ -205,9 +206,21 @@ def _more(total, shown, unit="条"):
 
 
 def _tools(rep, top):
+    names = [stat["name"] for stat in rep["tools"]]
+    if len(names) == 1:
+        surface = ("**工具暴露面：1 个（`%s`）**。单一工具预设下，"
+                   "\"连续同名调用\"\"单调用步骤占比高\"\"扇出偏低\"都是宿主暴露面的结构性结果，"
+                   "不能归因为模型调度失误；只有 PTC 子调用的拆合方式才是模型的选择。"
+                   % names[0])
+    elif names:
+        surface = "**工具暴露面：%d 个**（%s）。并行/扇出类结论须先对照这份清单再下。" % (
+            len(names), "、".join("`%s`" % n for n in names[:6]) + ("等" if len(names) > 6 else ""))
+    else:
+        surface = "**工具暴露面：0 个**（本次日志无顶层工具调用）。"
     rows = [[stat["name"], stat["calls"], stat["errors"], "%s%%" % stat["error_pct"],
              stat["paired"]] for stat in rep["tools"][:top]]
     body = table(["工具", "调用", "失败", "失败率", "有结果"], rows, ["l", "r", "r", "r", "r"])
+    body = surface + "\n\n" + body
     if rep["ptc"]["calls"]:
         body += "\n\nPTC 子调用（不占顶层 tool/call）：\n\n"
         body += table(["子工具", "次数", "失败"],
@@ -371,9 +384,13 @@ def _subagents(rep):
 def _users(rep):
     kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息",
              "attachment": "附件", "notice": "通知"}
+    def _cell_chars(item):
+        chars = item["chars"]
+        return "%d †" % chars if chars > KEEP_TEXT_CHARS else "%d" % chars
+
     rows = [[item["line"], item["turn"] if item.get("turn") is not None else "—",
              kinds.get(item.get("kind") or "user", "?"),
-             item["chars"], clip(item["text"], 160)]
+             _cell_chars(item), clip(item["text"], 160)]
             for item in rep["users"]]
     body = table(["行", "轮", "类型", "字数", "内容摘录"], rows, ["r", "r", "l", "r", "l"])
     counts = rep["counts"]
@@ -381,6 +398,11 @@ def _users(rep):
              "不参与\"用户意图/重复交代\"判断。附件行只是图片/文件元数据，不是指令。"
              % (counts.get("user_messages", 0), counts.get("injected_messages", 0),
                 counts.get("agent_messages", 0), counts.get("attachment_messages", 0)))
+    truncated = [item for item in rep["users"] if item["chars"] > KEEP_TEXT_CHARS]
+    if truncated:
+        body += ("\n\n> 字数为原文实测长度；其中 %d 条超过 %d 字符，正文只保留前 %d 字符用于摘录（记 †），"
+                 "字数仍按原文计，故逐条字数之和等于系统注入合计。"
+                 % (len(truncated), KEEP_TEXT_CHARS, KEEP_TEXT_CHARS))
     if rep.get("user_repeats"):
         body += "\n\n重复交代：\n\n" + table(
             ["首见行", "再次行", "相似度"],

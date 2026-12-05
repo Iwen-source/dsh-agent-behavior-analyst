@@ -2,7 +2,7 @@
   "name": "dsh-agent-behavior-analyst",
   "displayName": "Agent Behavior Analyst",
   "description": "Diagnose AI agent session logs across DSH (DeepSeek Harness), Claude Code, Codex, WorkBuddy, and Antigravity — with evidence-anchored fixes.",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "author": {
     "name": "Iwen-source",
     "url": "https://github.com/Iwen-source"

@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**Agent 行为分析师**（`v0.5.7` Beta · Python ≥ 3.9 · MIT · 201 Tests · DSH desktop 实机验证通过）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**Agent 行为分析师**（`v0.5.8` Beta · Python ≥ 3.9 · MIT · 205 Tests · DSH desktop 实机验证通过（记录见 v0.5.7 小节））— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A cross-client Agent Skill for post-mortem analysis of AI agent session logs across DeepSeek Harness (DSH), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -8,12 +8,12 @@
 
 ## 五端支持矩阵
 
-| 客户端 | 安装方式（建议钉版本 `v0.5.5`） | 原生日志解析（R01–R20） | 默认日志路径 |
+| 客户端 | 安装方式（建议钉版本 `v0.5.8`） | 原生日志解析（R01–R20） | 默认日志路径 |
 | --- | --- | --- | --- |
 | **DeepSeek Harness (DSH)** | 桌面端「添加插件」粘贴带 tag 地址 / `dsh plugin add`（ref 语法未在 DSH 实机验证） | ✅ `dsh-v4` 原生解析 | `<DSH>/sessions/<ws>/<id>/session.v4.jsonl.zstd` |
 | **Claude Code** | `claude plugin marketplace add` / `npx skills add` | ✅ `claude-code` 原生适配器 | `~/.claude/projects/<project>/<sessionId>.jsonl` |
-| **Codex CLI** | `npx skills add` / `git clone --branch v0.5.5` 放入 `~/.codex/skills/` 或 `~/.agents/skills/` | ✅ `codex` 原生适配器 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` |
-| **WorkBuddy** | `git clone --branch v0.5.5` 放入 `~/.workbuddy/skills/` 或项目级 `.workbuddy/skills/` | ✅ `workbuddy` 原生适配器 | `~/.workbuddy/projects/<project>/<sessionId>.jsonl` |
+| **Codex CLI** | `npx skills add` / `git clone --branch v0.5.8` 放入 `~/.codex/skills/` 或 `~/.agents/skills/` | ✅ `codex` 原生适配器 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` |
+| **WorkBuddy** | `git clone --branch v0.5.8` 放入 `~/.workbuddy/skills/` 或项目级 `.workbuddy/skills/` | ✅ `workbuddy` 原生适配器 | `~/.workbuddy/projects/<project>/<sessionId>.jsonl` |
 | **Antigravity (AGY)** | `npx skills add` / `.agents/skills/` / 原生 `plugin.json`（含 `skills` 字段，待 Antigravity 宿主验证） | ✅ `antigravity` 原生适配器 | `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl` |
 
 ---
@@ -24,29 +24,29 @@
 
 > **唯一例外：DSH 原生日志要额外装一个包。** DSH 把会话写成 `session.v4.jsonl.zstd`（多帧 zstd）。自 v0.5.3 起扫描器默认只用纯 Python 的 `zstandard` 解码，不静默回退到外部解压程序，所以请先 `pip install zstandard`（写进装技能的那个解释器）。缺它时扫描器会直接报「无法解码 zstd」，或提示加 `--allow-external-decompressors` 走 node/zstd/7z。`.jsonl` / `.json` / `.gz` 等其余格式不受影响。
 
-> 建议**钉住发布 tag（如 `v0.5.7`）或指定 commit SHA**，不要长期跟随 `main` HEAD。
+> 建议**钉住发布 tag（如 `v0.5.8`）或指定 commit SHA**，不要长期跟随 `main` HEAD。
 
 ```bash
 # 方式一：DeepSeek Harness（DSH）插件安装器 / CLI
 #   桌面端「添加插件」里粘贴带 tag 的 Git 地址；或命令行（该写法未在 DSH 实机验证，以 DSH 实际语法为准）：
-dsh plugin --profile web add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.7
+dsh plugin --profile web add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.8
 #   若 DSH 安装器不支持 #tag / ref 语法，请先按无 ref 地址安装，再进入 DSH 克隆后的插件目录手动钉版本（未在 DSH 实机验证）：
-#   git fetch --tags && git checkout v0.5.7
+#   git fetch --tags && git checkout v0.5.8
 
-# 方式二：npx skills 安装（Claude Code / Codex / Antigravity / Cursor / Cline 等通用；#tag 语法未在实机验证，不支持时请用 git clone --branch v0.5.7 手动复制）
-npx skills add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.7
+# 方式二：npx skills 安装（Claude Code / Codex / Antigravity / Cursor / Cline 等通用；#tag 语法未在实机验证，不支持时请用 git clone --branch v0.5.8 手动复制）
+npx skills add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.8
 
 # 方式三：Claude Code / WorkBuddy 插件市场（.claude-plugin/marketplace.json + plugin.json；#tag 语法未在实机验证）
-claude plugin marketplace add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.7
+claude plugin marketplace add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.8
 claude plugin install dsh-agent-behavior-analyst@iwen-skills
 
 # 方式四：Antigravity 原生插件（仓库根已提供 plugin.json + skills/，skills 字段待 Antigravity 宿主验证）
-git clone --branch v0.5.7 --depth 1 https://github.com/Iwen-source/dsh-agent-behavior-analyst.git ~/.gemini/config/plugins/dsh-agent-behavior-analyst
+git clone --branch v0.5.8 --depth 1 https://github.com/Iwen-source/dsh-agent-behavior-analyst.git ~/.gemini/config/plugins/dsh-agent-behavior-analyst
 ```
 
-> DSH 的插件安装器只认声明了 `dsh.bundle` 的包。本仓库根目录的 `package.json` + `cordis.patch.yml` + `dsh/index.js` 就是这层适配：它只读取随包的 `SKILL.md` 并注册成 DSH 技能，不起子进程、不联网、不写文件。`apply()` **无条件调用 `ctx.skills.register()`**，同名去重交给 DSH 自己（同一层 first-wins，重复注册只打 `warn` 并返回空 disposer）。这里刻意不预探测同名技能：DSH 的 `SkillRegistry` 只有 `registerProvider / register / list / get / snapshot`，**没有 `has()`，而 `get()` 与 `list()` 都是 async**，拿它们的返回值做真值判断会永远命中（`Promise` 恒为真），结果就是插件装好了但技能永远不注册——v0.5.5 与 v0.5.6 真机上正是这个症状。
+> DSH 的插件安装器只认声明了 `dsh.bundle` 的包。本仓库根目录的 `package.json` + `cordis.patch.yml` + `dsh/index.js` 就是这层适配：它只读取随包的 `SKILL.md` 并注册成 DSH 技能，不起子进程、不联网、不写文件。`apply()` **无条件调用 `ctx.skills.register()`**，同名去重交给 DSH 自己（同一层 first-wins，重复注册只打 `warn` 并返回空 disposer）。这里刻意不预探测同名技能：DSH 的 `SkillRegistry` 只有 `registerProvider / register / list / get / snapshot`，**没有 `has()`，而 `get()` 与 `list()` 都是 async**，拿它们的返回值做真值判断会永远命中（`Promise` 恒为真），结果就是插件装好了但技能永远不注册——v0.5.8 与 v0.5.6 真机上正是这个症状。
 
-也支持手动 `git clone --branch v0.5.7 --depth 1` 后，将仓库中的 `skills/dsh-agent-behavior-analyst/` 目录复制到以下任一技能目录（脚本定位与当前工作目录 CWD 无关）：
+也支持手动 `git clone --branch v0.5.8 --depth 1` 后，将仓库中的 `skills/dsh-agent-behavior-analyst/` 目录复制到以下任一技能目录（脚本定位与当前工作目录 CWD 无关）：
 
 - 项目级：`./.agents/skills/`、`./.claude/skills/`、`./.workbuddy/skills/`
 - 用户全局：`~/.agents/skills/`、`~/.claude/skills/`、`~/.codex/skills/`、`~/.workbuddy/skills/`、`~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/`、`~/.dsh/skills/`
@@ -78,11 +78,13 @@ Windows 11 · DSH `0.2.2-rc.5` · node `24.21.0` · pnpm `11.28.5`，desktop pro
 - 冷启动后同一会话里 DSH 主动重发目录（`available skill catalog changed…`），技能数 **28 → 29**，本技能落在字母序第 3 位
 - 注入的描述与 `node_modules/dsh-agent-behavior-analyst/.../SKILL.md` 的 frontmatter 逐字一致 → 注册的是插件版本，不是遗留的手工副本
 
+> `v0.5.8` 只改度量与呈现（注入字数不再被 6000 截断污染、报告新增「工具暴露面」一行），装机流程与 v0.5.7 完全相同；以上记录仍是 **v0.5.7** 的实测结果，v0.5.8 的装机验证在完成前不写进本文档。
+
 ### 升级与卸载
 
 `cordis.patch.yml` 声明了 `id: dsh-agent-behavior-analyst`。DSH 的 profile patch 若重复插入同一 `id` 会导致插件 loader 崩溃，因此升级前请务必先移除旧版：
 
-1. **升级前移除旧插件**：先在 DSH 桌面端插件管理中卸载旧版（或通过 DSH 对应移除命令操作，具体命令以 DSH 当前版本为准，**未在 DSH 实机验证**），再安装新版本 tag（如 `v0.5.7`）。
+1. **升级前移除旧插件**：先在 DSH 桌面端插件管理中卸载旧版（或通过 DSH 对应移除命令操作，具体命令以 DSH 当前版本为准，**未在 DSH 实机验证**），再安装新版本 tag（如 `v0.5.8`）。
 2. **确认 profile patch 中只有一行本插件 `id`**：在 DSH 数据目录下的 profile patch 配置文件中（常见位于 `~/.dsh/` 或 `$DSH_HOME/` 下对应 profile 的 patch YAML，具体文件名以 DSH 版本为准，**未在 DSH 实机验证**），搜索 `dsh-agent-behavior-analyst`，确认 `id: dsh-agent-behavior-analyst` 仅出现一次。
 3. **DSH 无法启动时的恢复步骤**（基于 `cordis.patch.yml` 机制推导，**未在 DSH 实机验证**）：
    - 定位上述 DSH profile patch 文件；

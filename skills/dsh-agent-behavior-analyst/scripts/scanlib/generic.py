@@ -11,7 +11,7 @@ import json
 import re
 from collections import Counter, defaultdict
 
-from .model import canonical, fingerprint, leaves, norm_error
+from .model import KEEP_TEXT_CHARS, canonical, fingerprint, leaves, norm_error
 from .redact import clip, redact, redact_credentials
 
 TOOL_KEYS = ("tool", "tool_name", "toolname", "function", "function_name", "action", "command", "cmd")
@@ -121,7 +121,9 @@ def analyse_generic(events, top=12, *, mask_credentials=False):
                           "hard": hard, "soft": soft,
                           "size": len(str(text or ""))})
         elif role in USER_ROLES and text:
-            user_turns.append({"line": line, "text": str(text)[:6000]})
+            # 与 dsh 适配器同规矩：截断只为控制体积，chars 记原文长度。
+            user_turns.append({"line": line, "text": str(text)[:KEEP_TEXT_CHARS],
+                               "chars": len(str(text))})
 
         try:
             size = len(json.dumps(event, ensure_ascii=False))
@@ -169,7 +171,8 @@ def analyse_generic(events, top=12, *, mask_credentials=False):
             clusters.append({"count": count, "error": clip(norm, 220)})
 
     sizes = sorted(item["chars"] for item in token_growth)
-    users = [{"line": user["line"], "turn": None, "chars": len(user["text"]),
+    users = [{"line": user["line"], "turn": None,
+              "chars": user.get("chars") or len(user["text"]),
               "text": clip(user["text"], 300)} for user in user_turns]
 
     repeats = []

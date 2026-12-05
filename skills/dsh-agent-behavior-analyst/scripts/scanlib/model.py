@@ -9,6 +9,10 @@ from itertools import chain
 
 TYPE_KEYS = {"type", "event_type", "eventtype", "event", "kind", "phase", "event_name"}
 TOOL_KEYS = {"tool", "tool_name", "toolname", "function_name", "functionname", "recipient_name"}
+
+# 报告里正文只留前 N 个字符（控体积），但字数一律按原文长度统计。
+# 两处口径必须同一个常量，否则逐条字数与合计会互相打脸（v0.5.8 修）。
+KEEP_TEXT_CHARS = 6000
 ARG_KEYS = {"arguments", "args", "input", "params", "tool_input"}
 ROLE_KEYS = {"role", "author", "sender", "from"}
 BODY_KEYS = {"content", "text", "message", "value"}
