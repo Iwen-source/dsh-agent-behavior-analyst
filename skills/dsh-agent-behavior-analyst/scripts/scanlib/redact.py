@@ -17,11 +17,15 @@ _REDACTED = "[REDACTED]"
 
 CREDENTIAL_REDACTIONS = [
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}"), "sk-[REDACTED]"),
+    (re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_\-]{12,}"), "[REDACTED]"),
     # JWT：header.payload 就足以还原身份，签名可以缺失或很短
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]*)?"), "[JWT]"),
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{12,}"), r"\1 [REDACTED]"),
+    (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n\"']{6,}"), r"\1[REDACTED]"),
     (re.compile(rf"(?i)(\b(?:{_CREDENTIAL_NAME})\b\s*[:=]\s*)"
                 r"""(?:(?:Bearer|Basic)\s+[^\s"',;]+|["']?[^\s"',;]{6,})"""),
+     r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\baws[a-z0-9_-]*[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9/+=]{32,64}(?=[\"' \t\r\n,;|&)}\]]|$)"),
      r"\1[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[AWS_KEY]"),
     (re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*"),

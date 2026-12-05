@@ -40,6 +40,13 @@ ZSTD_HELP = (
     "也可以先手工解压：zstd -d -c session.v4.jsonl.zstd > session.jsonl"
 )
 
+ZSTD_PYTHON_ONLY_HELP = (
+    "无法解码 zstd：默认仅使用纯 Python 的 zstandard 库，不回退调用外部解压程序。\n"
+    "请安装 zstandard：pip install zstandard\n"
+    "若确需回退调用系统 PATH 中的外部解压器（node / zstd / 7z），请显式传入 --allow-external-decompressors；\n"
+    "也可以先手工解压：zstd -d -c session.v4.jsonl.zstd > session.jsonl"
+)
+
 NODE_ZSTD_SCRIPT = r"""
 const fs = require('node:fs');
 const zlib = require('node:zlib');
@@ -148,15 +155,63 @@ def _zstd_via_zstandard(raw: bytes):
         return None
 
 
+def _norm_path(path: Path) -> Path:
+    return Path(os.path.normcase(os.path.realpath(path)))
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _untrusted_user_roots() -> tuple[Path, ...]:
+    roots = []
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        roots.append(_norm_path(Path(local_app)))
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        roots.append(_norm_path(Path(appdata) / "Python"))
+    virtual_env = os.environ.get("VIRTUAL_ENV")
+    if virtual_env:
+        roots.append(_norm_path(Path(virtual_env) / "Scripts"))
+        roots.append(_norm_path(Path(virtual_env) / "bin"))
+    try:
+        import site
+        user_base = site.getuserbase()
+        if user_base:
+            roots.append(_norm_path(Path(user_base) / "bin"))
+            roots.append(_norm_path(Path(user_base) / "Scripts"))
+    except Exception:
+        pass
+    with suppress(RuntimeError):
+        roots.append(_norm_path(Path.home() / ".local" / "bin"))
+    return tuple(roots)
+
+
+def _is_untrusted_decompressor_dir(directory: Path) -> bool:
+    norm = _norm_path(directory)
+    for root in _untrusted_user_roots():
+        if _is_within(norm, root):
+            return True
+    if norm.name.lower() in ("scripts", "bin") and os.path.isfile(str(norm.parent / "pyvenv.cfg")):
+        return True
+    return False
+
+
 def _decompressor_paths(program: str):
-    """Resolve decompressor binaries from absolute PATH entries outside the working directory."""
+    """Resolve decompressor binaries from absolute PATH entries outside CWD and user-writable dirs."""
     names = (program + ".exe",) if os.name == "nt" else (program, program + ".exe")
-    current_directory = Path(os.path.realpath(os.curdir))
+    current_directory = _norm_path(Path(os.curdir))
     directories = []
     for entry in os.get_exec_path():
         directory = Path(entry)
-        if directory.is_absolute() and Path(os.path.realpath(directory)) != current_directory:
-            directories.append(directory)
+        if not directory.is_absolute():
+            continue
+        if _norm_path(directory) == current_directory:
+            continue
+        if _is_untrusted_decompressor_dir(directory):
+            continue
+        directories.append(directory)
     for name in names:
         for directory in directories:
             candidate = directory / name
@@ -259,7 +314,7 @@ def _zstd_via_cli(raw: bytes):
     return None
 
 
-def decompress_zstd(raw: bytes):
+def decompress_zstd(raw: bytes, *, allow_external_decompressors: bool = False):
     """Decode multi-frame zstd bytes. Returns (bytes, decoder_name)."""
     if not raw.startswith(ZSTD_MAGIC):
         if len(raw) > MAX_INFLATE_BYTES:
@@ -268,15 +323,16 @@ def decompress_zstd(raw: bytes):
     compressed_limit = MAX_INFLATE_BYTES // 2
     if len(raw) > compressed_limit:
         raise _size_error(compressed_limit)
-    for name, fn in (("zstandard", _zstd_via_zstandard),
-                     ("node:zlib", _zstd_via_node),
-                     ("zstd-cli", _zstd_via_cli)):
+    decoders = [("zstandard", _zstd_via_zstandard)]
+    if allow_external_decompressors:
+        decoders.extend((("node:zlib", _zstd_via_node), ("zstd-cli", _zstd_via_cli)))
+    for name, fn in decoders:
         out = fn(raw)
         if out is not None:
             if len(out) > MAX_INFLATE_BYTES:
                 raise _size_error(MAX_INFLATE_BYTES, output=True)
             return out, name
-    raise ReaderError(ZSTD_HELP)
+    raise ReaderError(ZSTD_HELP if allow_external_decompressors else ZSTD_PYTHON_ONLY_HELP)
 
 
 def _detect_encoding(path: Path) -> str:
@@ -306,7 +362,7 @@ def _decoded_stream(raw):
 
 
 @contextmanager
-def open_text(src: str):
+def open_text(src: str, *, allow_external_decompressors: bool = False):
     """Yield (text_stream, meta) for a path, '-' (stdin) or a directory entry."""
     if src == "-":
         stream = getattr(sys.stdin, "buffer", sys.stdin)
@@ -347,7 +403,7 @@ def open_text(src: str):
         elif os.fstat(fh.fileno()).st_size > MAX_INFLATE_BYTES:
             raise _size_error(MAX_INFLATE_BYTES)
     if read_as_zstd:
-        data, decoder = decompress_zstd(raw)
+        data, decoder = decompress_zstd(raw, allow_external_decompressors=allow_external_decompressors)
         del raw
         handle, enc = _decoded_stream(data)
         del data

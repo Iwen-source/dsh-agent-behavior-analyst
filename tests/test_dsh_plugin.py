@@ -62,6 +62,11 @@ class DshPluginManifestTests(unittest.TestCase):
         self.assertIn("!**/__pycache__", files)
         self.assertIn("!**/*.pyc", files)
 
+    def test_skill_md_excludes_cwd_dot_candidate(self):
+        text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r'(?m)^\s*"\."(?:;\s*do|,)?\s*$')
+        self.assertIn("只允许执行来自上述安装根的扫描器", text)
+
 
 class DshPluginRuntimeTests(unittest.TestCase):
     SCRIPT = (

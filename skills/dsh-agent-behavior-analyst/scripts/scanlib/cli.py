@@ -93,7 +93,8 @@ def resolve_dir_source(path):
     raise ScanError("目录里没有会话文件可自动读取（用 --list 看目录，或指定到 session.v4.jsonl.zstd）")
 
 
-def scan(src, top=12, thresholds=None, children=None, link=False, *, mask_credentials=False):
+def scan(src, top=12, thresholds=None, children=None, link=False, *,
+         mask_credentials=False, allow_external_decompressors=False):
     """Analyse one source. Returns (report, evaluation, meta)."""
     link_source = src
     if src != "-" and Path(src).is_dir():
@@ -106,7 +107,7 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *, mask_creden
     thresholds = merged
     started = time.time()
     meta = {"path": "<stdin>" if src == "-" else str(src), "bytes": 0}
-    with open_text(src) as (handle, info):
+    with open_text(src, allow_external_decompressors=allow_external_decompressors) as (handle, info):
         meta.update({k: v for k, v in info.items() if k != "source"})
         meta["syntax"] = None
         meta["bad_lines"] = 0
@@ -140,7 +141,9 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *, mask_creden
                 "不包含 session id 与 workspace 语义。")
         else:
             try:
-                children = link_children(link_source, report)
+                children = link_children(
+                    link_source, report,
+                    allow_external_decompressors=allow_external_decompressors)
                 report["children"] = children
                 report["delegation"]["children_linked"] = len(children)
                 total = round(sum(float(row.get("duration_s") or 0) for row in children), 1)
@@ -177,19 +180,33 @@ def mask_paths(text):
     """把文本里的绝对路径整体替换成 <path>，用于确实要对外分享的报告。
 
     报告里的路径通常包在反引号里（表格单元格、证据锚点），也可能裸在句子里。
-    先处理反引号内的，再处理不带空格的裸路径——带空格的 Windows 路径只能靠反引号识别，
-    这也是报告模板坚持给路径加反引号的原因。
+    先保护 scheme://host URL，再处理反引号内的路径与不带空格的裸路径——
+    带空格的 Windows 路径只能靠反引号识别，这也是报告模板坚持给路径加反引号的原因。
     """
+    urls = []
+
+    def _stash_url(match):
+        value = match.group(0)
+        if value.lower().startswith("file://"):
+            return value
+        token = "\x00__URL_%d__\x00" % len(urls)
+        urls.append(value)
+        return token
+
     def _quoted(match):
         inner = match.group(2)
         if re.match(r"(?:[A-Za-z]:[\\/]|\\\\|/)", inner):
             return "<path>"
         return match.group(0)
 
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`;,|)<>\]]+", _stash_url, text)
     text = re.sub(r"""(?P<quote>[`"'])([^`"'\n]+)(?P=quote)""", _quoted, text)
     text = re.sub(r"[A-Za-z]:[\\/][^\s\"'`;,|)]+", "<path>", text)
     text = re.sub(r"\\\\[^\s\"'`;,|)]+", "<path>", text)
-    return re.sub(r"/(?:home|Users|mnt|opt|srv|var|tmp)/[^\s\"'`;,|)]+", "<path>", text)
+    text = re.sub(r"/(?:home|Users|mnt|opt|srv|var|tmp)/[^\s\"'`;,|)]+", "<path>", text)
+    for index, url in enumerate(urls):
+        text = text.replace("\x00__URL_%d__\x00" % index, url)
+    return text
 
 
 def mask_path(value, keep=2):
@@ -204,11 +221,11 @@ def mask_path(value, keep=2):
     return head + "...\\" + "\\".join(parts[-keep:])
 
 
-def check(src, mask=False, *, redact_paths=False):
+def check(src, mask=False, *, redact_paths=False, allow_external_decompressors=False):
     """Integrity self-check: what the reader saw and what is missing."""
     if str(src) != "-" and Path(src).is_dir():
         raise ScanError("--check 只接受单个日志文件；目录请用 --list 先看各会话概况")
-    report, evaluation, meta = scan(src, top=0)
+    report, evaluation, meta = scan(src, top=0, allow_external_decompressors=allow_external_decompressors)
     integrity = report.get("integrity") or {}
     displayed_path = meta["path"]
     if str(src) != "-":
@@ -317,9 +334,10 @@ def _display_name(path):
     return path.name
 
 
-def quick_row(path):
+def quick_row(path, *, allow_external_decompressors=False):
     try:
-        report, _evaluation, meta = scan(str(path), top=1)
+        report, _evaluation, meta = scan(
+            str(path), top=1, allow_external_decompressors=allow_external_decompressors)
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         code, reason = _diagnostic_error(exc)
         return {"name": _display_name(path), "error": "[%s] %s" % (code, reason)}
@@ -344,13 +362,13 @@ def quick_row(path):
     }
 
 
-def list_sessions(target):
+def list_sessions(target, *, allow_external_decompressors=False):
     files = collect_files(target)
     rows = []
     broken = []
     started = time.time()
     for path in files:
-        row = quick_row(path)
+        row = quick_row(path, allow_external_decompressors=allow_external_decompressors)
         if row.get("error"):
             broken.append(row)
         else:
@@ -380,10 +398,10 @@ CHILD_WINDOW_MS = 300_000   # 父子会话时间相邻性：±5 分钟
 HEAD_EVENTS = 8
 
 
-def _head_meta(path):
+def _head_meta(path, *, allow_external_decompressors=False):
     """只读前几条事件：session 头（含 parentSession/origin）与 subagent/descriptor。"""
     try:
-        with open_text(str(path)) as (handle, _info):
+        with open_text(str(path), allow_external_decompressors=allow_external_decompressors) as (handle, _info):
             head, descriptor = {}, None
             for index, event in enumerate(iter_events(handle, {})):
                 etype, data, _seq, _ts = event_meta(event)
@@ -404,13 +422,13 @@ def _head_meta(path):
         return {}
 
 
-def _child_stats(path):
+def _child_stats(path, *, allow_external_decompressors=False):
     """子会话的轻量指标：轮次、工具调用、失败、耗时。不建整份报告，避免为关联付全量扫描成本。"""
     turns = calls = errors = 0
     first_ts = last_ts = None
     call_ids = set()
     try:
-        with open_text(str(path)) as (handle, _info):
+        with open_text(str(path), allow_external_decompressors=allow_external_decompressors) as (handle, _info):
             for event in iter_events(handle, {}):
                 etype, data, _seq, ts = event_meta(event)
                 if ts:
@@ -435,7 +453,7 @@ def _child_stats(path):
             "duration_s": duration}
 
 
-def link_children(path, report):
+def link_children(path, report, *, allow_external_decompressors=False):
     """把子代理会话关联到父会话。
 
     优先使用子会话记录的 parentSession。仅在该字段缺失时按标签或时间推断。
@@ -460,7 +478,7 @@ def link_children(path, report):
                 break
         if log is None:
             continue
-        head = _head_meta(log)
+        head = _head_meta(log, allow_external_decompressors=allow_external_decompressors)
         if not head.get("descriptor"):
             continue
         recorded_parent = head.get("parent")
@@ -495,7 +513,7 @@ def link_children(path, report):
             "matched": matched,
             "delta_s": None if delta is None else round(delta / 1000.0, 1),
         }
-        row.update(_child_stats(log))
+        row.update(_child_stats(log, allow_external_decompressors=allow_external_decompressors))
         children.append(row)
     children.sort(key=lambda row: row.get("created_at") or 0)
     return children
@@ -584,8 +602,54 @@ def build_parser():
                         help="遮盖报告和终端提示里的路径（对外分享时用）")
     parser.add_argument("--no-timestamp", action="store_true",
                         help="报告里不写扫描时间/耗时，便于两次运行做 diff")
+    parser.add_argument("--allow-external-decompressors", action="store_true",
+                        help="允许回退调用系统 PATH 中的外部 zstd 解压器（node/zstd/7z），默认关闭")
+    parser.add_argument("--allow-outside-session-roots", action="store_true",
+                        help="允许读取五个受支持客户端默认会话目录之外的路径，默认关闭")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     return parser
+
+
+def _norm_fs_path(path):
+    return Path(os.path.normcase(os.path.realpath(str(path))))
+
+
+def default_session_roots():
+    """返回五个受支持客户端（DSH / Claude Code / Codex / WorkBuddy / Antigravity）的默认会话根路径。"""
+    home = Path.home()
+    candidates = [
+        home / ".dsh" / "sessions",
+        home / ".claude" / "projects",
+        home / ".codex" / "sessions",
+        home / ".workbuddy" / "projects",
+        home / ".gemini" / "antigravity" / "brain",
+    ]
+    for env_key, subdir in (
+        ("DSH_HOME", "sessions"),
+        ("CLAUDE_CONFIG_DIR", "projects"),
+        ("CODEX_HOME", "sessions"),
+        ("WORKBUDDY_HOME", "projects"),
+    ):
+        value = os.environ.get(env_key)
+        if value:
+            candidates.append(Path(value) / subdir)
+    roots = []
+    seen = set()
+    for item in candidates:
+        norm = _norm_fs_path(item)
+        if norm not in seen:
+            seen.add(norm)
+            roots.append(norm)
+    return tuple(roots)
+
+
+def is_within_session_roots(src, roots=None):
+    """检查路径（解析符号链接后）是否落在任一受支持客户端的默认会话根下。"""
+    if str(src) == "-":
+        return True
+    target = _norm_fs_path(src)
+    allowed = default_session_roots() if roots is None else tuple(_norm_fs_path(r) for r in roots)
+    return any(target == root or root in target.parents for root in allowed)
 
 
 def _positive_int(text):
@@ -613,6 +677,16 @@ def main(argv=None):
         parser.error(_MISSING_SOURCE)
     if args.format == "json" and (args.list or args.check):
         parser.error(_JSON_MODE)
+    if (args.source != "-"
+            and not args.allow_outside_session_roots
+            and not is_within_session_roots(args.source)):
+        sys.stderr.write(
+            "出错 [PATH_POLICY]：路径不在五个受支持客户端的默认会话目录"
+            "（~/.dsh/sessions、~/.claude/projects、~/.codex/sessions、"
+            "~/.workbuddy/projects、~/.gemini/antigravity/brain 及对应环境变量根目录）内，已拒绝读取。"
+            "若确需分析外部路径，请显式传入 --allow-outside-session-roots。\n"
+        )
+        return 2
 
     def clean_text(text):
         text = redact_str(text)
@@ -632,10 +706,13 @@ def main(argv=None):
         thresholds.update({k: v for k, v in config.items() if k in DEFAULTS})
 
         if args.list:
-            text = "# 多会话体检\n\n" + list_sessions(args.source)
+            text = "# 多会话体检\n\n" + list_sessions(
+                args.source, allow_external_decompressors=args.allow_external_decompressors)
             code = 0
         elif args.check:
-            body, problems = check(args.source, mask=True, redact_paths=args.redact_paths)
+            body, problems = check(
+                args.source, mask=True, redact_paths=args.redact_paths,
+                allow_external_decompressors=args.allow_external_decompressors)
             text = "# 日志完整性自检\n\n" + body
             if problems:
                 text += "\n\n**问题**\n\n" + "\n".join("- " + problem for problem in problems)
@@ -644,10 +721,12 @@ def main(argv=None):
                 text += "\n\n无阻断性问题。"
                 code = 0
         else:
-            report, evaluation, meta = scan(args.source, top=top,
-                                            thresholds=thresholds,
-                                            link=args.link_subagents,
-                                            mask_credentials=True)
+            report, evaluation, meta = scan(
+                args.source, top=top,
+                thresholds=thresholds,
+                link=args.link_subagents,
+                mask_credentials=True,
+                allow_external_decompressors=args.allow_external_decompressors)
             report, evaluation, meta = redact((report, evaluation, meta), clean_text=clean_report_text)
             if json_report:
                 text = render_json(report, evaluation, meta)

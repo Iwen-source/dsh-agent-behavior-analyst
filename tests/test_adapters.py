@@ -148,7 +148,7 @@ class ClaudeCodeAndWorkBuddyAdapterTests(unittest.TestCase):
             finding_ids = {f["id"] for f in evaluation["findings"]}
             self.assertIn("R02", finding_ids)
             out_md = Path(tmp) / "report.md"
-            self.assertEqual(cli.main([str(path), "--out", str(out_md)]), 0)
+            self.assertEqual(cli.main([str(path), "--allow-outside-session-roots", "--out", str(out_md)]), 0)
             md = out_md.read_text(encoding="utf-8")
             self.assertNotIn("sk-abcdefghijklmnop", md)
             self.assertIn("claude-code", md)

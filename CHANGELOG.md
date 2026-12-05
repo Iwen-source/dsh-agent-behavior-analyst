@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.5.3 — 2026-12-05
+
+### Security
+- **移除 `SKILL.md` 当前目录（`.`）扫描器兜底**：从 Bash 与 PowerShell 技能目录定位循环中删除 `"."` 候选，防止恶意仓库通过放置 `scripts/dsh_log_scan.py` 劫持执行；信任边界一节明确仅允许执行宿主注入或固定安装根下的扫描器。
+- **默认禁止回退外部解压器并收紧 PATH 信任**：新增 `--allow-external-decompressors`（默认关闭）。关闭时 zstd 仅走纯 Python `zstandard` 路径，缺失时给出 `pip install zstandard` 安装指引而不执行外部程序；开启时在“绝对 PATH + 排除 CWD”基础上额外跳过用户可写目录（`%LOCALAPPDATA%`、`%APPDATA%\Python`、venv `Scripts`/`bin`、`pip --user` `bin`）。
+- **补齐三类高危脱敏漏口**：`scanlib/redact.py` 新增 `Cookie:`/`Set-Cookie:` 头值、`sk_live_`/`sk_test_`/`rk_live_`/`rk_test_` 前缀密钥及无 `AKIA` 前缀的 `AWS*=` 裸 AWS Secret 脱敏规则，且不误伤普通文本与路径。
+- **默认会话根路径白名单**：新增 `--allow-outside-session-roots`（默认关闭），默认仅允许读取五端受支持客户端默认会话根下的路径，越界直接以退出码 `2` 拒绝并提示显式放行方式；同步更新 `SKILL.md`。
+
+### Fixed
+- **修复 `--redact-paths` 撕坏 URL**：`scanlib/cli.py:mask_paths` 先保护非 `file://` 的 `scheme://host` URL 再替换绝对路径，确保 `https://example.com/docs` 原样保留，同时继续遮盖 Windows 与反引号路径。
+
+### Tests
+- **回归测试（183 → 194）**：新增 11 条安全回归测试，覆盖 `SKILL.md` 兜底检查、外部解压器默认阻断与用户可写目录过滤、三类新脱敏规则的 Markdown/JSON 双格式断言、URL 保护与会话根路径白名单策略。
+
 ## v0.5.2 — 2026-12-05
 
 ### Fixed

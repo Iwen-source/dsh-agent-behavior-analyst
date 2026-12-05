@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**Agent 行为分析师**（`v0.5.2` Beta · Python ≥ 3.9 · MIT · 183 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**Agent 行为分析师**（`v0.5.3` Beta · Python ≥ 3.9 · MIT · 194 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A cross-client Agent Skill for post-mortem analysis of AI agent session logs across DeepSeek Harness (DSH), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -268,10 +268,10 @@ dsh-agent-behavior-analyst/
     │   ├── real-58events.golden.json    # 真实会话计数/结论快照（不含原始日志）
     │   └── synthetic-user-prompts.json  # R20 锚点（按真实测量值重造，不含真实原文）
     ├── test_adapters.py                 # 五端日志适配器与插件清单回归测试（5 条）
-    ├── test_dsh_plugin.py               # DSH 插件清单与适配层守卫（5 条）
+    ├── test_dsh_plugin.py               # DSH 插件清单与适配层守卫（6 条）
     ├── test_evidence_integrity.py       # 锚点与证据完整性测试（9 条）
-    ├── test_reader_security.py          # 读取边界与外部解压器安全测试（11 条）
-    └── test_scan.py                     # 主回归测试（153 条；五文件合计 183 条回归测试）
+    ├── test_reader_security.py          # 读取边界与外部解压器安全测试（14 条）
+    └── test_scan.py                     # 主回归测试（160 条；五文件合计 194 条回归测试）
 ```
 
 ---
@@ -279,7 +279,7 @@ dsh-agent-behavior-analyst/
 ## 开发与测试
 
 ```bash
-# 运行全部 183 条回归测试（纯标准库 unittest 或 pytest 均可）
+# 运行全部 194 条回归测试（纯标准库 unittest 或 pytest 均可）
 python -B -m unittest discover -s tests -v
 pytest tests/ -q
 

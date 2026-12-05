@@ -13,6 +13,7 @@ import ast
 import gzip
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -35,10 +36,15 @@ def scan(path, top=12):
     return cli.scan(str(path), top=top)
 
 
-def run_cli(*args, stdin=None, timeout=120):
-    cmd = [sys.executable, "-B", str(SCRIPTS / "dsh_log_scan.py")] + [str(a) for a in args]
+def run_cli(*args, stdin=None, timeout=120, allow_outside=True, env=None):
+    str_args = [str(a) for a in args]
+    if (allow_outside
+            and "--allow-outside-session-roots" not in str_args
+            and "--version" not in str_args):
+        str_args = ["--allow-outside-session-roots"] + str_args
+    cmd = [sys.executable, "-B", str(SCRIPTS / "dsh_log_scan.py")] + str_args
     return subprocess.run(cmd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=timeout, encoding="utf-8", errors="replace")
+                          timeout=timeout, encoding="utf-8", errors="replace", env=env)
 
 
 class ReaderTests(unittest.TestCase):
@@ -95,7 +101,7 @@ class ReaderTests(unittest.TestCase):
                         self.skipTest("node 的 zstd 不可用：%s" % done.stderr[:200])
                     raw = out.read_bytes()
                     self.assertGreater(raw.count(reader.ZSTD_MAGIC), 1, "fixture 必须是多帧")
-                    with reader.open_text(str(out)) as (handle, info):
+                    with reader.open_text(str(out), allow_external_decompressors=True) as (handle, info):
                         self.assertEqual(handle.read(), expected)
                     self.assertEqual(info["mode"], "zstd")
 
@@ -113,7 +119,7 @@ class ReaderTests(unittest.TestCase):
             if done.returncode != 0 or not done.stdout:
                 self.skipTest("node 的 zstd 不可用：%s" % done.stderr[:200])
             target.write_bytes(done.stdout)
-            with reader.open_text(str(target)) as (handle, info):
+            with reader.open_text(str(target), allow_external_decompressors=True) as (handle, info):
                 self.assertEqual(handle.read(), "")
             self.assertEqual(info["mode"], "zstd")
 
@@ -847,6 +853,9 @@ class RedactTests(unittest.TestCase):
         ("13812345678", "13812345678"),
         ("Authorization: Bearer abc", "Bearer abc"),
         ("https://hooks.slack.com/services/T000/B000/XXXX", "hooks.slack.com"),
+        ("Cookie: session=SECRETCOOKIE123456", "SECRETCOOKIE123456"),
+        ("X-Key: sk_live_51ABCDEFGHIJKLMNOP", "sk_live_51ABCDEFGHIJKLMNOP"),
+        ("AWSKEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
     ]
 
     def test_secrets_are_masked(self):
@@ -855,6 +864,49 @@ class RedactTests(unittest.TestCase):
                 masked = redact.redact_str(raw)
                 self.assertNotIn(needle, masked)
                 self.assertIn("[", masked)
+
+    def test_new_redaction_rules_do_not_corrupt_normal_text(self):
+        safe = (
+            "Please check cookie jar, aws_region=us-east-1, "
+            "sk_test short word, and skills/dsh-agent-behavior-analyst/scripts/scanlib"
+        )
+        self.assertEqual(redact.redact_str(safe), safe)
+
+    def test_cookie_stripe_and_aws_secret_redacted_in_markdown_and_json(self):
+        secrets = (
+            ("Cookie: session=SECRETCOOKIE123456", "SECRETCOOKIE123456"),
+            ("X-Key: sk_live_51ABCDEFGHIJKLMNOP", "sk_live_51ABCDEFGHIJKLMNOP"),
+            ("AWSKEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        )
+        payload = "\n".join([
+            json.dumps({"type": "session", "seq": 1, "time": 1000,
+                        "data": {"version": 4, "id": "s-redact", "cwd": "D:\\x"}}),
+            json.dumps({"type": "user/message", "seq": 2, "time": 1001,
+                        "data": {"content": [{"type": "text",
+                                              "text": " ".join(raw for raw, _ in secrets)}]}}),
+            json.dumps({"type": "tool/call", "seq": 3, "time": 1002,
+                        "data": {"callId": "c1", "name": "bash",
+                                 "arguments": {"command": "curl -H 'Cookie: session=SECRETCOOKIE123456' "
+                                                          "-H 'X-Key: sk_live_51ABCDEFGHIJKLMNOP' "
+                                                          "AWSKEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}}}),
+            json.dumps({"type": "tool/result", "seq": 4, "time": 1003,
+                        "data": {"message": {"toolCallId": "c1", "isError": True,
+                                             "content": "failed with Cookie: session=SECRETCOOKIE123456 "
+                                                        "X-Key: sk_live_51ABCDEFGHIJKLMNOP "
+                                                        "AWSKEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}}}),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.v4.jsonl"
+            log.write_text(payload + "\n", encoding="utf-8")
+            report, evaluation, meta = cli.scan(str(log), mask_credentials=True)
+            report, evaluation, meta = redact.redact((report, evaluation, meta))
+            md = render.render_markdown(report, evaluation, meta, no_timestamp=True)
+            js = render.render_json(report, evaluation, meta)
+        for label, out in (("markdown", md), ("json", js)):
+            with self.subTest(format=label):
+                self.assertIn("[REDACTED]", out)
+                for _raw, needle in secrets:
+                    self.assertNotIn(needle, out)
 
     def test_paths_keep_structure(self):
         text = redact.redact_str(r"open C:\Users\alice\secrets.txt and /home/bob/.ssh/id_rsa")
@@ -880,6 +932,50 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(len(clipped), 11)
         self.assertTrue(clipped.endswith("…"))
         self.assertEqual(redact.clip("short", 10), "short")
+
+    def test_mask_paths_preserves_urls_while_redacting_paths(self):
+        sample = (
+            "see https://example.com/docs and `http://api.example.com/v1/users` "
+            "plus C:\\Users\\alice\\secret.txt and `D:\\My Repo\\logs\\a.jsonl`"
+        )
+        masked = cli.mask_paths(sample)
+        self.assertIn("https://example.com/docs", masked)
+        self.assertIn("`http://api.example.com/v1/users`", masked)
+        self.assertNotIn("http<path>", masked)
+        self.assertNotIn("C:\\Users\\alice\\secret.txt", masked)
+        self.assertNotIn("D:\\My Repo\\logs\\a.jsonl", masked)
+        self.assertGreaterEqual(masked.count("<path>"), 2)
+
+
+class SessionRootPolicyTests(unittest.TestCase):
+    def test_outside_session_roots_rejected_with_exit_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "outside.jsonl"
+            target.write_text('{"role": "user", "content": "hi"}\n', encoding="utf-8")
+            done = run_cli(target, allow_outside=False)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("--allow-outside-session-roots", done.stderr)
+
+    def test_outside_session_roots_allowed_with_explicit_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "outside.jsonl"
+            target.write_text('{"role": "user", "content": "hi"}\n', encoding="utf-8")
+            done = run_cli(target, "--allow-outside-session-roots", allow_outside=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_inside_session_root_allowed_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_file = Path(tmp) / "sessions" / "ws" / "s1" / "session.v4.jsonl"
+            session_file.parent.mkdir(parents=True)
+            session_file.write_text(SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+            env = dict(os.environ)
+            env["DSH_HOME"] = tmp
+            done = run_cli(session_file, allow_outside=False, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_stdin_allowed_without_outside_flag(self):
+        done = run_cli("-", stdin='{"role": "user", "content": "hi"}\n', allow_outside=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
 
 class FixtureTests(unittest.TestCase):

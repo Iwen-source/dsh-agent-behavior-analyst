@@ -128,3 +128,51 @@ class DecompressorLookupTests(unittest.TestCase):
             patches.enter_context(patch.object(Path, "is_file", return_value=True))
             patches.enter_context(patch.object(reader.os, "access", return_value=False))
             self.assertIsNone(next(reader._decompressor_paths("zstd"), None))
+
+    def test_zstd_default_blocks_external_decompressors_and_guides_install(self):
+        with ExitStack() as patches:
+            patches.enter_context(patch.object(reader, "_zstd_via_zstandard", return_value=None))
+            via_node = patches.enter_context(patch.object(reader, "_zstd_via_node", return_value=b"ok"))
+            via_cli = patches.enter_context(patch.object(reader, "_zstd_via_cli", return_value=b"ok"))
+            with self.assertRaisesRegex(reader.ReaderError, "pip install zstandard"):
+                reader.decompress_zstd(reader.ZSTD_MAGIC + b"body")
+            via_node.assert_not_called()
+            via_cli.assert_not_called()
+
+    def test_zstd_allows_external_decompressors_when_opted_in(self):
+        with ExitStack() as patches:
+            patches.enter_context(patch.object(reader, "_zstd_via_zstandard", return_value=None))
+            via_node = patches.enter_context(patch.object(reader, "_zstd_via_node", return_value=b"decoded"))
+            data, name = reader.decompress_zstd(
+                reader.ZSTD_MAGIC + b"body", allow_external_decompressors=True)
+            self.assertEqual(data, b"decoded")
+            self.assertEqual(name, "node:zlib")
+            via_node.assert_called_once()
+
+    def test_skips_user_writable_decompressor_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_app = root / "LocalAppData"
+            local_bin = local_app / "Programs" / "node"
+            appdata = root / "RoamingAppData"
+            appdata_py = appdata / "Python" / "Python311" / "Scripts"
+            venv_dir = root / "myvenv"
+            venv_scripts = venv_dir / "Scripts"
+            user_base = root / "pip_user"
+            user_bin = user_base / "bin"
+            trusted = root / "SystemTools"
+            for folder in (local_bin, appdata_py, venv_scripts, user_bin, trusted):
+                folder.mkdir(parents=True)
+            (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            exe_name = "node.exe" if os.name == "nt" else "node"
+            for folder in (local_bin, appdata_py, venv_scripts, user_bin, trusted):
+                (folder / exe_name).write_bytes(b"stub")
+            entries = [str(local_bin), str(appdata_py), str(venv_scripts), str(user_bin), str(trusted)]
+            env = {"LOCALAPPDATA": str(local_app), "APPDATA": str(appdata), "VIRTUAL_ENV": str(venv_dir)}
+            with ExitStack() as patches:
+                patches.enter_context(patch.dict(os.environ, env, clear=False))
+                patches.enter_context(patch("site.getuserbase", return_value=str(user_base)))
+                patches.enter_context(patch.object(reader.os, "get_exec_path", return_value=entries))
+                patches.enter_context(patch.object(reader.os, "access", return_value=True))
+                found = next(reader._decompressor_paths("node"), None)
+            self.assertEqual(found, str(trusted / exe_name))
