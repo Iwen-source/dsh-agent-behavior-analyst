@@ -605,7 +605,7 @@ def build_parser():
     parser.add_argument("--allow-external-decompressors", action="store_true",
                         help="允许回退调用系统 PATH 中的外部 zstd 解压器（node/zstd/7z），默认关闭")
     parser.add_argument("--allow-outside-session-roots", action="store_true",
-                        help="允许读取五个受支持客户端默认会话目录之外的路径，默认关闭")
+                        help="允许在五个受支持客户端默认会话目录之外执行目录枚举/子代理关联，默认关闭")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     return parser
 
@@ -652,6 +652,42 @@ def is_within_session_roots(src, roots=None):
     return any(target == root or root in target.parents for root in allowed)
 
 
+def _check_path_policy(source, *, is_list=False, is_link=False, allow_outside=False):
+    """执行路径白名单策略：仅拦截会话根外的自动枚举，放行显式单文件并给出 stderr 提示。"""
+    if str(source) == "-" or allow_outside:
+        return None, None
+    path = Path(source)
+    try:
+        is_dir = path.is_dir()
+    except OSError:
+        is_dir = False
+
+    if is_list or is_dir:
+        if not is_within_session_roots(source):
+            return 2, (
+                "出错 [PATH_POLICY]：目录枚举目标不在五个受支持客户端的默认会话目录"
+                "（~/.dsh/sessions、~/.claude/projects、~/.codex/sessions、"
+                "~/.workbuddy/projects、~/.gemini/antigravity/brain 及对应环境变量根目录）内，已拒绝枚举。"
+                "若确需枚举外部目录，请显式传入 --allow-outside-session-roots。\n"
+            )
+        return None, None
+
+    if is_link:
+        workspace = _norm_fs_path(source).parent.parent
+        if not is_within_session_roots(source) or not is_within_session_roots(workspace):
+            return 2, (
+                "出错 [PATH_POLICY]：--link-subagents 需要遍历的 workspace 不在五个受支持客户端的默认会话目录"
+                "（~/.dsh/sessions、~/.claude/projects、~/.codex/sessions、"
+                "~/.workbuddy/projects、~/.gemini/antigravity/brain 及对应环境变量根目录）内，已拒绝枚举。"
+                "若确需在外部目录关联子代理，请显式传入 --allow-outside-session-roots。\n"
+            )
+        return None, None
+
+    if not is_within_session_roots(source):
+        return None, "提示：该路径不在默认会话根下，请确认来源。\n"
+    return None, None
+
+
 def _positive_int(text):
     try:
         value = int(text)
@@ -677,16 +713,16 @@ def main(argv=None):
         parser.error(_MISSING_SOURCE)
     if args.format == "json" and (args.list or args.check):
         parser.error(_JSON_MODE)
-    if (args.source != "-"
-            and not args.allow_outside_session_roots
-            and not is_within_session_roots(args.source)):
-        sys.stderr.write(
-            "出错 [PATH_POLICY]：路径不在五个受支持客户端的默认会话目录"
-            "（~/.dsh/sessions、~/.claude/projects、~/.codex/sessions、"
-            "~/.workbuddy/projects、~/.gemini/antigravity/brain 及对应环境变量根目录）内，已拒绝读取。"
-            "若确需分析外部路径，请显式传入 --allow-outside-session-roots。\n"
-        )
-        return 2
+    policy_code, policy_msg = _check_path_policy(
+        args.source,
+        is_list=args.list,
+        is_link=args.link_subagents,
+        allow_outside=args.allow_outside_session_roots,
+    )
+    if policy_msg:
+        sys.stderr.write(policy_msg)
+    if policy_code is not None:
+        return policy_code
 
     def clean_text(text):
         text = redact_str(text)

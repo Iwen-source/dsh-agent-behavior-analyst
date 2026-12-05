@@ -36,13 +36,8 @@ def scan(path, top=12):
     return cli.scan(str(path), top=top)
 
 
-def run_cli(*args, stdin=None, timeout=120, allow_outside=True, env=None):
-    str_args = [str(a) for a in args]
-    if (allow_outside
-            and "--allow-outside-session-roots" not in str_args
-            and "--version" not in str_args):
-        str_args = ["--allow-outside-session-roots"] + str_args
-    cmd = [sys.executable, "-B", str(SCRIPTS / "dsh_log_scan.py")] + str_args
+def run_cli(*args, stdin=None, timeout=120, env=None):
+    cmd = [sys.executable, "-B", str(SCRIPTS / "dsh_log_scan.py")] + [str(a) for a in args]
     return subprocess.run(cmd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout, encoding="utf-8", errors="replace", env=env)
 
@@ -728,7 +723,7 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             shutil.copy(SAMPLE, Path(tmp) / "one.jsonl")
             shutil.copy(SAMPLE, Path(tmp) / "two.jsonl")
-            done = run_cli(tmp, "--list")
+            done = run_cli(tmp, "--list", "--allow-outside-session-roots")
             self.assertEqual(done.returncode, 0)
             text = done.stdout
             self.assertIn("病灶分", text)
@@ -832,7 +827,7 @@ class GenericTests(unittest.TestCase):
             path.write_text("User: 帮我检查一下配置文件\nAssistant: 好的，我先看一下。\n", encoding="utf-8")
             report, evaluation, meta = cli.scan(str(path), link=True)
             markdown = render.render_markdown(report, evaluation, meta)
-            proc = run_cli(str(path), "--link-subagents")
+            proc = run_cli(str(path), "--link-subagents", "--allow-outside-session-roots")
         self.assertEqual(report["format"], "generic")
         note = (report.get("delegation") or {}).get("link_note", "")
         self.assertIn("跳过", note)
@@ -948,34 +943,74 @@ class RedactTests(unittest.TestCase):
 
 
 class SessionRootPolicyTests(unittest.TestCase):
-    def test_outside_session_roots_rejected_with_exit_2(self):
+    def test_explicit_single_file_outside_roots_allowed_with_stderr_notice(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "outside.jsonl"
             target.write_text('{"role": "user", "content": "hi"}\n', encoding="utf-8")
-            done = run_cli(target, allow_outside=False)
+            done = run_cli(target)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("该路径不在默认会话根下，请确认来源", done.stderr)
+
+    def test_list_outside_session_roots_rejected_with_exit_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "session.v4.jsonl"
+            target.write_text(SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+            done = run_cli(tmp, "--list")
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("--allow-outside-session-roots", done.stderr)
 
-    def test_outside_session_roots_allowed_with_explicit_flag(self):
+    def test_link_subagents_outside_session_roots_rejected_with_exit_2(self):
         with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "outside.jsonl"
-            target.write_text('{"role": "user", "content": "hi"}\n', encoding="utf-8")
-            done = run_cli(target, "--allow-outside-session-roots", allow_outside=False)
-        self.assertEqual(done.returncode, 0, done.stderr)
+            target = Path(tmp) / "ws" / "s1" / "session.v4.jsonl"
+            target.parent.mkdir(parents=True)
+            target.write_text(SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+            done = run_cli(target, "--link-subagents")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("--allow-outside-session-roots", done.stderr)
 
-    def test_inside_session_root_allowed_by_default(self):
+    def test_directory_scan_outside_session_roots_rejected_with_exit_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "session.v4.jsonl"
+            target.write_text(SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+            done = run_cli(tmp)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("--allow-outside-session-roots", done.stderr)
+
+    def test_enumeration_outside_roots_allowed_with_explicit_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "ws" / "s1" / "session.v4.jsonl"
+            target.parent.mkdir(parents=True)
+            target.write_text(SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+            for args in (
+                (tmp, "--list", "--allow-outside-session-roots"),
+                (target, "--link-subagents", "--allow-outside-session-roots"),
+                (target.parent, "--allow-outside-session-roots"),
+            ):
+                with self.subTest(args=args):
+                    done = run_cli(*args)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_inside_session_root_allowed_without_notice(self):
         with tempfile.TemporaryDirectory() as tmp:
             session_file = Path(tmp) / "sessions" / "ws" / "s1" / "session.v4.jsonl"
             session_file.parent.mkdir(parents=True)
             session_file.write_text(SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
             env = dict(os.environ)
             env["DSH_HOME"] = tmp
-            done = run_cli(session_file, allow_outside=False, env=env)
-        self.assertEqual(done.returncode, 0, done.stderr)
+            for args in (
+                (session_file,),
+                (session_file, "--link-subagents"),
+                (Path(tmp) / "sessions", "--list"),
+            ):
+                with self.subTest(args=args):
+                    done = run_cli(*args, env=env)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertNotIn("该路径不在默认会话根下", done.stderr)
 
     def test_stdin_allowed_without_outside_flag(self):
-        done = run_cli("-", stdin='{"role": "user", "content": "hi"}\n', allow_outside=False)
+        done = run_cli("-", stdin='{"role": "user", "content": "hi"}\n')
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("该路径不在默认会话根下", done.stderr)
 
 
 class FixtureTests(unittest.TestCase):

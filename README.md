@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**Agent 行为分析师**（`v0.5.3` Beta · Python ≥ 3.9 · MIT · 194 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**Agent 行为分析师**（`v0.5.4` Beta · Python ≥ 3.9 · MIT · 197 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A cross-client Agent Skill for post-mortem analysis of AI agent session logs across DeepSeek Harness (DSH), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -112,8 +112,8 @@ dsh-log-scan session.v4.jsonl.zstd --check --redact-paths
 dsh-log-scan session.jsonl --format json --out report.json
 dsh-log-scan session.jsonl --config skills/dsh-agent-behavior-analyst/examples/thresholds.json
 
-# 5) 子代理是独立会话文件：父会话要评估第五维就加关联
-dsh-log-scan "sessions/.../parent/session.v4.jsonl.zstd" --link-subagents
+# 5) 子代理是独立会话文件：父会话要评估第五维就加关联（会话根外需加 --allow-outside-session-roots）
+dsh-log-scan "~/.dsh/sessions/<workspace>/parent/session.v4.jsonl.zstd" --link-subagents
 
 # 6) 从管道读
 type conversation.txt | dsh-log-scan -
@@ -121,6 +121,14 @@ type conversation.txt | dsh-log-scan -
 # 7) 两次运行做 diff 时去掉时间戳
 dsh-log-scan session.jsonl --no-timestamp --out a.md
 ```
+
+### 路径安全策略（默认白名单）
+
+为防止日志正文中的提示词注入诱导 Agent 递归扫描任意目录，扫描器对**自动枚举类操作**启用默认会话根白名单（DSH `~/.dsh/sessions`、Claude Code `~/.claude/projects`、Codex `~/.codex/sessions`、WorkBuddy `~/.workbuddy/projects`、Antigravity `~/.gemini/antigravity/brain` 及对应环境变量根目录）：
+
+- **默认放行**：五个默认会话根内的所有操作、`stdin`（`-`），以及用户**显式指定的单个文件路径**（若该单文件在会话根外，会在 `stderr` 提示“该路径不在默认会话根下，请确认来源”，不影响退出码）。
+- **默认拒绝（退出码 2）**：目标不在会话根内的 `--list`、`--link-subagents`（含其遍历的 `workspace`）以及直接传入目录进行递归/候选扫描。
+- **显式放行**：确需在默认会话根外执行上述枚举操作时，传入 `--allow-outside-session-roots`。
 
 所有阈值只有一个来源（`skills/dsh-agent-behavior-analyst/scripts/scanlib/rules.py` 的 `DEFAULTS`）；报告里的"信号总表"也读同一份阈值，不会出现"规则关了、信号还在报"的情况。
 
@@ -271,7 +279,7 @@ dsh-agent-behavior-analyst/
     ├── test_dsh_plugin.py               # DSH 插件清单与适配层守卫（6 条）
     ├── test_evidence_integrity.py       # 锚点与证据完整性测试（9 条）
     ├── test_reader_security.py          # 读取边界与外部解压器安全测试（14 条）
-    └── test_scan.py                     # 主回归测试（160 条；五文件合计 194 条回归测试）
+    └── test_scan.py                     # 主回归测试（163 条；五文件合计 197 条回归测试）
 ```
 
 ---
@@ -279,7 +287,7 @@ dsh-agent-behavior-analyst/
 ## 开发与测试
 
 ```bash
-# 运行全部 194 条回归测试（纯标准库 unittest 或 pytest 均可）
+# 运行全部 197 条回归测试（纯标准库 unittest 或 pytest 均可）
 python -B -m unittest discover -s tests -v
 pytest tests/ -q
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.4 — 2026-12-05
+
+### Fixed
+- **收窄路径白名单策略，修复 v0.5.3 显式单文件回归**：`scanlib/cli.py` 将默认会话根白名单从“拦截一切会话根外读取”收窄为“仅拦截自动枚举类操作”（`--list`、`--link-subagents` 遍历 workspace、直接传入目录扫描）；用户显式指定的单个文件路径照常读取，若位于会话根外则在 `stderr` 输出“该路径不在默认会话根下，请确认来源”提示，不影响退出码，恢复 CI 冒烟与样例自检可用性。
+- **同步文档与示例**：`README.md` 新增「路径安全策略（默认白名单）」小节并修正 `--link-subagents` 示例路径；`SKILL.md` 同步更新信任边界、参数说明及 `examples/sample_session.v4.jsonl` 说明。
+
+### Tests
+- **回归测试（194 → 197）**：`tests/test_scan.py` 的 `SessionRootPolicyTests` 覆盖显式单文件越界放行 + `stderr` 提示、`--list` / `--link-subagents` / 目录扫描越界 `exit 2` 阻断、`--allow-outside-session-roots` 放行与会话根内无提示放行。
+
 ## v0.5.3 — 2026-12-05
 
 ### Security
