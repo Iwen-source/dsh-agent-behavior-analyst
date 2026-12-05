@@ -65,19 +65,39 @@ export function loadSkill(skillDir = SKILL_DIR) {
 export const name = 'dsh-agent-behavior-analyst'
 export const inject = ['skills']
 
-const registeredRegistries = new WeakSet()
+const registeredByPlugin = new WeakMap()
+
+function logError(ctx, message) {
+  if (typeof ctx?.logger?.error === 'function') {
+    ctx.logger.error(message)
+  } else {
+    ctx?.logger?.warn?.(message)
+  }
+}
 
 function hasRegisteredSkill(registry, skillName) {
   if (typeof registry.has === 'function') {
-    return Boolean(registry.has(skillName))
+    try {
+      if (registry.has(skillName)) return true
+    } catch {
+      return false
+    }
   }
   if (typeof registry.get === 'function') {
-    return Boolean(registry.get(skillName))
+    try {
+      if (registry.get(skillName)) return true
+    } catch {
+      return false
+    }
   }
   if (typeof registry.list === 'function') {
-    const items = registry.list()
-    if (Array.isArray(items)) {
-      return items.some((item) => item === skillName || item?.name === skillName)
+    try {
+      const items = registry.list()
+      if (Array.isArray(items)) {
+        return items.some((item) => item === skillName || item?.name === skillName)
+      }
+    } catch {
+      return false
     }
   }
   return false
@@ -85,15 +105,11 @@ function hasRegisteredSkill(registry, skillName) {
 
 export function apply(ctx) {
   if (!ctx?.skills || typeof ctx.skills.register !== 'function') {
-    const msg = '[dsh-agent-behavior-analyst] 宿主无 skills 注册表：技能未注册，请检查 DSH 版本'
-    if (typeof ctx?.logger?.error === 'function') {
-      ctx.logger.error(msg)
-    } else {
-      ctx?.logger?.warn?.(msg)
-    }
+    logError(ctx, '[dsh-agent-behavior-analyst] 宿主无 skills 注册表：技能未注册，请检查 DSH 版本')
     return
   }
-  if (hasRegisteredSkill(ctx.skills, name) || registeredRegistries.has(ctx.skills)) {
+  const owned = registeredByPlugin.get(ctx.skills)
+  if (owned?.has(name)) {
     ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 技能已存在，跳过重复注册')
     return
   }
@@ -101,18 +117,47 @@ export function apply(ctx) {
   try {
     skill = loadSkill()
   } catch (error) {
-    const msg = `[dsh-agent-behavior-analyst] 无法读取 SKILL.md（${error.message}）：技能未注册，请检查 DSH 版本`
-    if (typeof ctx.logger?.error === 'function') {
-      ctx.logger.error(msg)
-    } else {
-      ctx.logger?.warn?.(msg)
-    }
+    logError(ctx, `[dsh-agent-behavior-analyst] 无法读取 SKILL.md（${error.message}）：技能未注册，请检查 DSH 版本`)
     return
   }
-  if (skill.name !== name && hasRegisteredSkill(ctx.skills, skill.name)) {
+  if (owned?.has(skill.name)) {
     ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 技能已存在，跳过重复注册')
     return
   }
-  ctx.skills.register(skill)
-  registeredRegistries.add(ctx.skills)
+  const externalExists = hasRegisteredSkill(ctx.skills, skill.name)
+  if (externalExists) {
+    if (typeof ctx.skills.unregister === 'function') {
+      try {
+        ctx.skills.unregister(skill.name)
+      } catch {
+        // 摘除失败时继续尝试覆盖注册，由下方 register try/catch 兜底
+      }
+    } else if (typeof ctx.skills.delete === 'function') {
+      try {
+        ctx.skills.delete(skill.name)
+      } catch {
+        // 摘除失败时继续尝试覆盖注册，由下方 register try/catch 兜底
+      }
+    }
+  }
+  try {
+    ctx.skills.register(skill)
+  } catch {
+    logError(
+      ctx,
+      '[dsh-agent-behavior-analyst] 同名技能已存在且无法覆盖，请移走手工安装的同名技能目录（通常是 <宿主技能根>/dsh-agent-behavior-analyst）'
+    )
+    return
+  }
+  let set = owned
+  if (!set) {
+    set = new Set()
+    registeredByPlugin.set(ctx.skills, set)
+  }
+  set.add(skill.name)
+  if (externalExists) {
+    ctx.logger?.warn?.(
+      '[dsh-agent-behavior-analyst] 检测到同名技能来自其他来源，已用插件版本覆盖；若版本不符，请移走手工安装的同名技能目录'
+    )
+  }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.6 — 2026-12-05
+
+### Fixed
+- **修复同名技能被旧副本静默顶住的缺陷**：`dsh/index.js` 改用 `WeakMap` 记录本插件在各 registry 实例上自行注册的技能名，仅跳过本插件重复 `apply()`；当同名技能来自其他来源（如手工安装的旧副本）时不再静默跳过，改为先尝试 `unregister`/`delete` 后覆盖注册并输出 `warn` 告警；若宿主 `register()` 抛错拒绝覆盖，降级为 `error` 级提示而不中断装载。
+- **加固探测方法异常隔离**：`hasRegisteredSkill()` 中 `has` / `get` / `list` 三个分支均独立 `try/catch`，异常返回 `false` 不外抛。
+
+### Tests & Docs
+- **回归测试（198 → 203）**：`tests/test_dsh_plugin.py` 新增 5 条独立场景用例，覆盖同 `ctx` 重复 `apply`、外部同名覆盖、仅含 `has` 的 registry 覆盖、`register` 抛错降级 `error` 及 `has`/`get`/`list` 抛错容错。
+- `README.md` 在「安装后验证」补充手工安装同名技能目录的冲突提示，并同步版本号至 `v0.5.6`。
+
 ## v0.5.5 — 2026-12-05
 
 ### Fixed
