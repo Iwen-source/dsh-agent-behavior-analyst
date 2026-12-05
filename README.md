@@ -1,6 +1,6 @@
 # DSH Agent Behavior Analyst
 
-**Agent 行为分析师**（`v0.5.7` Beta · Python ≥ 3.9 · MIT · 201 Tests）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
+**Agent 行为分析师**（`v0.5.7` Beta · Python ≥ 3.9 · MIT · 201 Tests · DSH desktop 实机验证通过）— 一个面向 **DSH（DeepSeek Harness）、Claude Code、Codex CLI、WorkBuddy、Antigravity** 五端通用的 AI Agent 会话日志复盘技能：自动识别五端原生会话日志（以及通用 JSONL / 纯文本对话），定位目标漂移、无效重试、工具低效、上下文衰退、约束失效与子代理委派浪费，并给出带日志锚点（行号 / 事件序号）的 Prompt 补丁、Workflow 修正与配置调整。
 
 > A cross-client Agent Skill for post-mortem analysis of AI agent session logs across DeepSeek Harness (DSH), Claude Code, Codex, WorkBuddy, and Antigravity — producing evidence-anchored diagnoses and copy-pasteable prompt patches.
 
@@ -54,11 +54,13 @@ git clone --branch v0.5.7 --depth 1 https://github.com/Iwen-source/dsh-agent-beh
 ### 安装后验证
 
 1. **先看插件是否装配**：DSH 桌面端「插件」列表里应能看到 `dsh-agent-behavior-analyst` 且为启用状态。命令行可核对 profile 的依赖落盘情况：`<DSH_HOME>/profiles/<profile>/package.json` 的 `dependencies` 里应有带 tag 的本包，`node_modules/<包名>/package.json` 的 `version` 应等于该 tag 去掉 `v`。（`dsh profile <name> dump-config` 对桌面 profile 不可用——它会报 `profile "desktop" is managed exclusively by the Electron application`，这是设计如此，不是故障。）
-2. **再看技能是否真进了会话上下文**（唯一可靠判据，别只看插件列表）：新建一个会话，随便发一句话，然后从该会话日志里读注入清单：
+2. **再看技能是否真进了会话上下文**（唯一可靠判据，别只看插件列表）：新建一个会话发一句话，然后跑仓库自带脚本：
    ```bash
-   python -c "import sys,zstandard,re,json;raw=zstandard.ZstdDecompressor().stream_reader(open(sys.argv[1],'rb')).read().decode('utf-8','replace');print(re.findall(r'- \`([^\`]+)\`',re.search(r'available_skills(.{0,6000})',raw,re.S).group(1)))" "<DSH_HOME>/sessions/<工作区目录>/<会话目录>/session.v4.jsonl.zstd"
+   # DSH_HOME 未设置时默认读 ~/.dsh/sessions；取最近 3 个会话里最后一个技能目录注入块
+   python tools/check_skill_registration.py --since-minutes 30
+   # 预期：技能数 N · 含 dsh-agent-behavior-analyst：是  →  判定：通过
    ```
-   列表里出现 `dsh-agent-behavior-analyst` 才算注册成功。插件被加载、`apply()` 被调用、`register()` 被调用，**都不等于**它进了技能目录。
+   原理：DSH 每次请求都会把 `<available_skills>` 写进 `session.v4.jsonl.zstd`，那是模型**当时真正收到**的上下文。目录发生变化时它会重发整份清单（带一句 `available skill catalog changed`），所以脚本只看**最后一块**——读第一块会拿到会话开头那份过期清单。插件被加载、`apply()` 被调用、`register()` 被调用，**都不等于**它进了技能目录。
 3. **CLI 版本核对**（若已执行 `pip install -e .`）：
    ```bash
    dsh-log-scan --version
@@ -66,7 +68,15 @@ git clone --branch v0.5.7 --depth 1 https://github.com/Iwen-source/dsh-agent-beh
    ```
    未安装 CLI 时可直接运行 `python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py --version`（预期输出 `dsh-log-scan 0.5.7`）。
 
-> **同名旧副本提示**：若曾手工将本技能复制到宿主技能目录（如 `<宿主技能根>/dsh-agent-behavior-analyst`），建议先移出旧目录再启用插件，避免新旧副本并存导致版本不一致。DSH 的技能分层是 project > runtime > user，**同名时高优先级那一份赢**，插件是 runtime 层，赢不过项目/手工目录里那份——这种情况插件侧无法覆盖，只能移走旧目录。
+> **同名旧副本提示**：若曾手工将本技能复制到宿主技能根（如 `<宿主技能根>/dsh-agent-behavior-analyst`），建议先移出旧目录再启用插件，避免新旧副本并存导致版本不一致。DSH 的技能分层是 project > runtime > user，**同名时高优先级那一份赢**，插件是 runtime 层，赢不过项目/手工目录里那份——这种情况插件侧无法覆盖，只能移走旧目录。
+
+#### 实机验证记录（v0.5.7，2026-12-05）
+
+Windows 11 · DSH `0.2.2-rc.5` · node `24.21.0` · pnpm `11.28.5`，desktop profile：
+
+- `dsh plugin --profile desktop add "…git#v0.5.7"` → `EXIT=0`，`0.5.5 → 0.5.7`
+- 冷启动后同一会话里 DSH 主动重发目录（`available skill catalog changed…`），技能数 **28 → 29**，本技能落在字母序第 3 位
+- 注入的描述与 `node_modules/dsh-agent-behavior-analyst/.../SKILL.md` 的 frontmatter 逐字一致 → 注册的是插件版本，不是遗留的手工副本
 
 ### 升级与卸载
 

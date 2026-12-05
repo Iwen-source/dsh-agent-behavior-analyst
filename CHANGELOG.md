@@ -14,8 +14,13 @@
 - `README.md`「安装后验证」改为可证伪的硬判据：从会话日志里解出 `available_skills` 注入清单，确认 `dsh-agent-behavior-analyst` 在列表里；并注明桌面 profile 的 `dump-config` 被 Electron 独占属正常现象。补充技能分层（project > runtime > user）导致手工副本赢过插件的说明。
 - `README.md` 与 `SKILL.md` 开头补运行前提：DSH 原生 `.zstd` 日志需要 `pip install zstandard`。
 
+### 实机验证（2026-12-05 21:07，Windows 11 / DSH 0.2.2-rc.5 / node 24.21.0 / pnpm 11.28.5）
+- 安装：`dsh plugin --profile desktop add "...git#v0.5.7"` → `EXIT=0`，`0.5.5 → 0.5.7`，`✓ Lockfile passes supply-chain policies (212 entries)`；`dependencies` 与 `node_modules` 均为 `#v0.5.7`。冷启动后生效。
+- 注册：同一会话里 DSH 主动重发技能目录（`available skill catalog changed. This complete catalog replaces every earlier available-skills list in this session`），条目数 **28 → 29**，`dsh-agent-behavior-analyst` 落在字母序第 3 位（`diagnose-windows-sandbox-acl` 与 `dsh-diff-approval-annotate` 之间）。
+- 内容归属：注入的描述文本与 `node_modules/dsh-agent-behavior-analyst/skills/dsh-agent-behavior-analyst/SKILL.md` 的 frontmatter 逐字一致，确认注册的是插件版本而非手工副本（手工副本已于同日移入 `skills-archive`）。
+
 ### Known limits
-- **v0.5.7 尚未在 DSH 真机装成**：本机 desktop profile 的依赖树暂时装不下任何新包——`dsh-bailian-coupon@0.1.2`（lockfile 锁定版本在 npmmirror 上不存在）与 7 个 2026-12-05 新发布、未过 `minimumReleaseAge` 的 `dsh-mobile-*` 包同时触发供应链策略拒绝。这是宿主 profile 侧的依赖债，与本插件无关，需要在策略窗口之外重装。
+- 宿主侧供应链策略会周期性挡住 `dsh plugin add`：DSH 自动更新把某插件升到当天刚发布的版本后，`minimumReleaseAge` 会拒绝整棵依赖树的校验，需要等新版本"年龄"过窗口或在 profile 的 `pnpm-workspace.yaml` 里补豁免。本次验证为此补了 7 行豁免（`dsh-mobile-plugin@0.5.163` 与 6 个 `dsh-mobile-tailcat-*@1.1.9`，均为本地已装版本）。与本插件无关，但会复发。
 
 ## v0.5.6 — 2026-12-05
 
