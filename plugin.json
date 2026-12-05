@@ -2,7 +2,7 @@
   "name": "dsh-agent-behavior-analyst",
   "displayName": "Agent Behavior Analyst",
   "description": "Diagnose AI agent session logs across DSH (DeepSeek Harness), Claude Code, Codex, WorkBuddy, and Antigravity — with evidence-anchored fixes.",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "author": {
     "name": "Iwen-source",
     "url": "https://github.com/Iwen-source"
@@ -16,5 +16,8 @@
     "复盘我最近一次 Agent 会话日志，找出无效重试和 token 浪费点",
     "分析这段 Claude Code / Codex / Antigravity 日志为什么中途跑偏",
     "检查这份会话记录并给我可直接粘贴的 Prompt 补丁和验收标准"
+  ],
+  "skills": [
+    "./skills/dsh-agent-behavior-analyst"
   ]
 }

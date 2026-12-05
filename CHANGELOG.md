@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.5 — 2026-12-05
+
+### Fixed
+- **DSH 插件装载层幂等保护与可感知失败提示**：`dsh/index.js` 的 `apply()` 在注册前检测技能是否已存在（兼容 `has`/`get`/`list` 与同实例重复调用），已存在时跳过重复注册并输出 `warn`；当宿主缺少 `skills` 注册表或读取 `SKILL.md` 失败时，改为 `error` 级别日志并明确提示「技能未注册，请检查 DSH 版本」，与重复注册日志文案区分。
+- **补齐根目录 `plugin.json` 的 `skills` 字段**：新增 `"skills": ["./skills/dsh-agent-behavior-analyst"]`（待 Antigravity 宿主验证），其余字段保持不变。
+
+### Docs & Tests
+- **安装钉版与运维文档**：`README.md` 将安装命令改为钉 `v0.5.5` tag（并补充 DSH 不支持 ref 语法时的手动 `checkout` 替代步骤与“未在 DSH 实机验证”标注），新增「安装后验证」与「升级与卸载」小节。
+- **回归测试（197 → 198）**：`tests/test_dsh_plugin.py` 扩展 `test_apply_registers_skill_from_skill_md` 覆盖幂等跳过 `warn` 与无注册表 `error` 提示，新增 `test_root_plugin_json_declares_skills`。
+
 ## v0.5.4 — 2026-12-05
 
 ### Fixed

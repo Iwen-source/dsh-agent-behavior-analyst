@@ -67,15 +67,31 @@ class DshPluginManifestTests(unittest.TestCase):
         self.assertNotRegex(text, r'(?m)^\s*"\."(?:;\s*do|,)?\s*$')
         self.assertIn("只允许执行来自上述安装根的扫描器", text)
 
+    def test_root_plugin_json_declares_skills(self):
+        plugin_json = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin_json.get("skills"), ["./skills/dsh-agent-behavior-analyst"])
+
 
 class DshPluginRuntimeTests(unittest.TestCase):
     SCRIPT = (
         "import { apply } from './dsh/index.js'\n"
         "const got = []\n"
-        "apply({ skills: { register: (s) => { got.push(s); return () => {} } } })\n"
-        "const warned = []\n"
-        "apply({ logger: { warn: (m) => warned.push(m) } })\n"
-        "process.stdout.write(JSON.stringify({ got, warned }))\n"
+        "const dupWarn = []\n"
+        "const registry = { register: (s) => { got.push(s); return () => {} } }\n"
+        "apply({ skills: registry, logger: { warn: (m) => dupWarn.push(m) } })\n"
+        "apply({ skills: registry, logger: { warn: (m) => dupWarn.push(m) } })\n"
+        "const preExistingCalls = []\n"
+        "const preExistingWarn = []\n"
+        "apply({\n"
+        "  skills: { has: () => true, register: (s) => preExistingCalls.push(s) },\n"
+        "  logger: { warn: (m) => preExistingWarn.push(m) },\n"
+        "})\n"
+        "const missingErrors = []\n"
+        "const missingWarns = []\n"
+        "apply({ logger: { error: (m) => missingErrors.push(m), warn: (m) => missingWarns.push(m) } })\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  got, dupWarn, preExistingCalls, preExistingWarn, missingErrors, missingWarns\n"
+        "}))\n"
     )
 
     def test_apply_registers_skill_from_skill_md(self):
@@ -93,7 +109,16 @@ class DshPluginRuntimeTests(unittest.TestCase):
         self.assertFalse(skill["content"].lstrip().startswith("---"), "frontmatter 必须被剥掉")
         self.assertNotIn("'${CLAUDE_SKILL_DIR}'", skill["content"], "技能目录占位符必须被替换成真实路径")
         self.assertIn("scripts/dsh_log_scan.py", skill["content"])
-        self.assertEqual(len(out["warned"]), 1, "宿主没有 skills 注册表时只告警、不崩溃")
+        # 幂等保护：重复注册跳过并 warn
+        self.assertEqual(len(out["dupWarn"]), 1)
+        self.assertIn("已存在", out["dupWarn"][0])
+        self.assertEqual(len(out["preExistingCalls"]), 0)
+        self.assertEqual(len(out["preExistingWarn"]), 1)
+        # 无 skills 注册表：必须 error 级别并明确提示未注册，文案与重复注册不同
+        self.assertEqual(len(out["missingErrors"]), 1)
+        self.assertEqual(len(out["missingWarns"]), 0)
+        self.assertIn("技能未注册，请检查 DSH 版本", out["missingErrors"][0])
+        self.assertNotEqual(out["missingErrors"][0], out["dupWarn"][0])
 
 
 if __name__ == "__main__":

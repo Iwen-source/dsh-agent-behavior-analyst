@@ -65,17 +65,54 @@ export function loadSkill(skillDir = SKILL_DIR) {
 export const name = 'dsh-agent-behavior-analyst'
 export const inject = ['skills']
 
+const registeredRegistries = new WeakSet()
+
+function hasRegisteredSkill(registry, skillName) {
+  if (typeof registry.has === 'function') {
+    return Boolean(registry.has(skillName))
+  }
+  if (typeof registry.get === 'function') {
+    return Boolean(registry.get(skillName))
+  }
+  if (typeof registry.list === 'function') {
+    const items = registry.list()
+    if (Array.isArray(items)) {
+      return items.some((item) => item === skillName || item?.name === skillName)
+    }
+  }
+  return false
+}
+
 export function apply(ctx) {
-  if (!ctx.skills || typeof ctx.skills.register !== 'function') {
-    ctx.logger?.warn?.('[dsh-agent-behavior-analyst] host has no skills registry; skill not registered')
+  if (!ctx?.skills || typeof ctx.skills.register !== 'function') {
+    const msg = '[dsh-agent-behavior-analyst] 宿主无 skills 注册表：技能未注册，请检查 DSH 版本'
+    if (typeof ctx?.logger?.error === 'function') {
+      ctx.logger.error(msg)
+    } else {
+      ctx?.logger?.warn?.(msg)
+    }
+    return
+  }
+  if (hasRegisteredSkill(ctx.skills, name) || registeredRegistries.has(ctx.skills)) {
+    ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 技能已存在，跳过重复注册')
     return
   }
   let skill
   try {
     skill = loadSkill()
   } catch (error) {
-    ctx.logger?.warn?.(`[dsh-agent-behavior-analyst] could not read SKILL.md: ${error.message}`)
+    const msg = `[dsh-agent-behavior-analyst] 无法读取 SKILL.md（${error.message}）：技能未注册，请检查 DSH 版本`
+    if (typeof ctx.logger?.error === 'function') {
+      ctx.logger.error(msg)
+    } else {
+      ctx.logger?.warn?.(msg)
+    }
+    return
+  }
+  if (skill.name !== name && hasRegisteredSkill(ctx.skills, skill.name)) {
+    ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 技能已存在，跳过重复注册')
     return
   }
   ctx.skills.register(skill)
+  registeredRegistries.add(ctx.skills)
 }
