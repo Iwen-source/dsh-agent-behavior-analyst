@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.7 — 2026-12-05
+
+### Fixed
+- **技能在真机上从未注册成功的真因**：`dsh/index.js` 的 `hasRegisteredSkill()` 把宿主注册表当成"有同步 `has()`"来用。实际 `@deepseek-ai/dsh-skill` 的 `SkillRegistry` 只有 `registerProvider / register / list / get / snapshot`：**没有 `has()`**，而 `list()` 与 `get()` 都是 `async`。于是探测落到 `get()` 分支，`Boolean(Promise)` 恒为真，每次 `apply()` 都被判成"技能已存在"并跳过注册——插件装好了、`apply()` 也确实被调用了，技能却永远进不了会话的技能目录（v0.5.5、v0.5.6 同此症状）。
+- **改为无条件注册**：`apply()` 不再探测宿主状态，直接 `ctx.skills.register()`；同名去重交给 DSH 自己（同一层 first-wins，重复注册只打 `warn` 并返回空 disposer，不抛错）。自管幂等只防"同一 registry 被 apply 两次"，用 `WeakMap` 记录。
+- **删掉对不存在 API 的依赖**：移除 `unregister()` / `delete()` 覆盖逻辑——`SkillRegistry` 没有这两个方法，v0.5.6 的"覆盖外部同名技能"从一开始就无从实现。
+
+### Tests
+- **回归测试（203 → 201）**：删除 4 条基于虚构 API（`has`/`get` 同步返回、`unregister`/`delete` 可覆盖）的用例，改为按真实 API 形状构造 registry。新增 `test_apply_registers_against_real_dsh_registry_shape`，断言注册发生且**从未调用 `has`/`get`/`list`**；该用例对 v0.5.6 的 `index.js` 为 FAIL（实测 `probed = ['get:dsh-agent-behavior-analyst']`），对 v0.5.7 为 PASS。
+
+### Docs
+- `README.md`「安装后验证」改为可证伪的硬判据：从会话日志里解出 `available_skills` 注入清单，确认 `dsh-agent-behavior-analyst` 在列表里；并注明桌面 profile 的 `dump-config` 被 Electron 独占属正常现象。补充技能分层（project > runtime > user）导致手工副本赢过插件的说明。
+- `README.md` 与 `SKILL.md` 开头补运行前提：DSH 原生 `.zstd` 日志需要 `pip install zstandard`。
+
+### Known limits
+- **v0.5.7 尚未在 DSH 真机装成**：本机 desktop profile 的依赖树暂时装不下任何新包——`dsh-bailian-coupon@0.1.2`（lockfile 锁定版本在 npmmirror 上不存在）与 7 个 2026-12-05 新发布、未过 `minimumReleaseAge` 的 `dsh-mobile-*` 包同时触发供应链策略拒绝。这是宿主 profile 侧的依赖债，与本插件无关，需要在策略窗口之外重装。
+
 ## v0.5.6 — 2026-12-05
 
 ### Fixed

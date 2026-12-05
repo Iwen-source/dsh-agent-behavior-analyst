@@ -103,15 +103,47 @@ class DshPluginRuntimeTests(unittest.TestCase):
         self.assertEqual(len(out["missingWarns"]), 0)
         self.assertIn("技能未注册，请检查 DSH 版本", out["missingErrors"][0])
 
-    def test_same_ctx_repeated_apply_skips_duplicate_registration(self):
+    def test_apply_registers_against_real_dsh_registry_shape(self):
+        """按 @deepseek-ai/dsh-skill 的真实 API 形状回归。
+
+        SkillRegistry 只有 registerProvider / register / list / get / snapshot：
+        没有 has()，list() 与 get() 都是 async。之前的实现拿 get() 的返回值做
+        真值判断，拿到的是 Promise（恒真），于是每次都被判成「已存在」并跳过
+        注册 —— 表现为插件装好了、技能却不在会话的技能目录里。
+        """
+        out = self._run_node(
+            "import { apply } from './dsh/index.js'\n"
+            "const registered = []\n"
+            "const probed = []\n"
+            "const registry = {\n"
+            "  registerProvider: () => { probed.push('registerProvider') },\n"
+            "  register: (s) => { registered.push(s); return () => {} },\n"
+            "  list: async () => { probed.push('list'); return [{ name: 'dsh-agent-behavior-analyst', source: 'user' }] },\n"
+            "  get: async (n) => { probed.push('get:' + n); return { name: n, source: 'user', content: 'old copy' } },\n"
+            "  snapshot: async () => ({ skills: [], complete: true }),\n"
+            "}\n"
+            "apply({ skills: registry, logger: { warn: () => {}, error: () => {} } })\n"
+            "process.stdout.write(JSON.stringify({\n"
+            "  count: registered.length,\n"
+            "  name: registered[0]?.name,\n"
+            "  source: registered[0]?.source,\n"
+            "  hasOwnScanner: String(registered[0]?.content || '').includes('scripts/dsh_log_scan.py'),\n"
+            "  probed,\n"
+            "}))\n"
+        )
+        self.assertEqual(out["count"], 1, "真实 API 形状下必须注册，不能因为 get() 返回 Promise 就跳过")
+        self.assertEqual(out["name"], "dsh-agent-behavior-analyst")
+        self.assertEqual(out["source"], "custom")
+        self.assertTrue(out["hasOwnScanner"])
+        self.assertEqual(out["probed"], [], "注册前不得探测 has/get/list（get 是 async，判断必然出错）")
+
+    def test_same_registry_repeated_apply_registers_once(self):
         out = self._run_node(
             "import { apply } from './dsh/index.js'\n"
             "let calls = 0\n"
             "const warns = []\n"
-            "const ctx = {\n"
-            "  skills: { register: () => { calls += 1 } },\n"
-            "  logger: { warn: (m) => warns.push(m) },\n"
-            "}\n"
+            "const registry = { register: () => { calls += 1; return () => {} } }\n"
+            "const ctx = { skills: registry, logger: { warn: (m) => warns.push(m) } }\n"
             "apply(ctx)\n"
             "apply(ctx)\n"
             "process.stdout.write(JSON.stringify({ calls, warns }))\n"
@@ -120,73 +152,13 @@ class DshPluginRuntimeTests(unittest.TestCase):
         self.assertEqual(len(out["warns"]), 1)
         self.assertIn("跳过重复注册", out["warns"][0])
 
-    def test_external_same_name_skill_is_overwritten_with_warning(self):
-        out = self._run_node(
-            "import { apply } from './dsh/index.js'\n"
-            "const store = new Map([['dsh-agent-behavior-analyst', { name: 'dsh-agent-behavior-analyst', source: 'manual-old' }]])\n"
-            "let registerCalls = 0\n"
-            "let deleteCalls = 0\n"
-            "const warns = []\n"
-            "const ctx = {\n"
-            "  skills: {\n"
-            "    has: (k) => store.has(k),\n"
-            "    get: (k) => store.get(k),\n"
-            "    delete: (k) => { deleteCalls += 1; return store.delete(k) },\n"
-            "    register: (s) => { registerCalls += 1; store.set(s.name, s) },\n"
-            "  },\n"
-            "  logger: { warn: (m) => warns.push(m) },\n"
-            "}\n"
-            "apply(ctx)\n"
-            "const finalSkill = store.get('dsh-agent-behavior-analyst')\n"
-            "process.stdout.write(JSON.stringify({\n"
-            "  registerCalls, deleteCalls, warns,\n"
-            "  finalSource: finalSkill?.source,\n"
-            "  hasScannerRef: String(finalSkill?.content || '').includes('scripts/dsh_log_scan.py'),\n"
-            "}))\n"
-        )
-        self.assertEqual(out["registerCalls"], 1)
-        self.assertEqual(out["deleteCalls"], 1)
-        self.assertEqual(len(out["warns"]), 1)
-        self.assertIn("覆盖", out["warns"][0])
-        self.assertEqual(out["finalSource"], "custom")
-        self.assertTrue(out["hasScannerRef"])
-
-    def test_has_only_registry_overwrites_external_same_name_skill(self):
-        out = self._run_node(
-            "import { apply } from './dsh/index.js'\n"
-            "const store = { 'dsh-agent-behavior-analyst': { name: 'dsh-agent-behavior-analyst', source: 'manual-old' } }\n"
-            "let registerCalls = 0\n"
-            "const warns = []\n"
-            "const ctx = {\n"
-            "  skills: {\n"
-            "    has: (k) => Object.prototype.hasOwnProperty.call(store, k),\n"
-            "    register: (s) => { registerCalls += 1; store[s.name] = s },\n"
-            "  },\n"
-            "  logger: { warn: (m) => warns.push(m) },\n"
-            "}\n"
-            "apply(ctx)\n"
-            "const finalSkill = store['dsh-agent-behavior-analyst']\n"
-            "process.stdout.write(JSON.stringify({\n"
-            "  registerCalls, warns, finalSource: finalSkill?.source,\n"
-            "  hasScannerRef: String(finalSkill?.content || '').includes('scripts/dsh_log_scan.py'),\n"
-            "}))\n"
-        )
-        self.assertEqual(out["registerCalls"], 1)
-        self.assertEqual(len(out["warns"]), 1)
-        self.assertIn("覆盖", out["warns"][0])
-        self.assertEqual(out["finalSource"], "custom")
-        self.assertTrue(out["hasScannerRef"])
-
     def test_register_throwing_error_logs_error_without_raising(self):
         out = self._run_node(
             "import { apply } from './dsh/index.js'\n"
             "const errors = []\n"
             "const warns = []\n"
             "const ctx = {\n"
-            "  skills: {\n"
-            "    has: () => true,\n"
-            "    register: () => { throw new Error('duplicate skill name') },\n"
-            "  },\n"
+            "  skills: { register: () => { throw new Error('duplicate skill name') } },\n"
             "  logger: { error: (m) => errors.push(m), warn: (m) => warns.push(m) },\n"
             "}\n"
             "let threw = false\n"
@@ -195,29 +167,8 @@ class DshPluginRuntimeTests(unittest.TestCase):
         )
         self.assertFalse(out["threw"])
         self.assertEqual(len(out["errors"]), 1)
-        self.assertIn("无法覆盖", out["errors"][0])
+        self.assertIn("技能注册失败", out["errors"][0])
         self.assertEqual(len(out["warns"]), 0)
-
-    def test_probing_methods_throwing_do_not_block_registration(self):
-        out = self._run_node(
-            "import { apply } from './dsh/index.js'\n"
-            "const results = {}\n"
-            "for (const method of ['has', 'get', 'list']) {\n"
-            "  const registered = []\n"
-            "  const skills = {\n"
-            "    [method]: () => { throw new Error(method + ' failed') },\n"
-            "    register: (s) => registered.push(s.name),\n"
-            "  }\n"
-            "  let threw = false\n"
-            "  try { apply({ skills, logger: { warn: () => {}, error: () => {} } }) } catch { threw = true }\n"
-            "  results[method] = { threw, registered }\n"
-            "}\n"
-            "process.stdout.write(JSON.stringify(results))\n"
-        )
-        for method in ("has", "get", "list"):
-            with self.subTest(method=method):
-                self.assertFalse(out[method]["threw"])
-                self.assertEqual(out[method]["registered"], ["dsh-agent-behavior-analyst"])
 
 
 if __name__ == "__main__":

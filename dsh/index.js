@@ -65,7 +65,20 @@ export function loadSkill(skillDir = SKILL_DIR) {
 export const name = 'dsh-agent-behavior-analyst'
 export const inject = ['skills']
 
-const registeredByPlugin = new WeakMap()
+// DSH 的技能注册表（@deepseek-ai/dsh-skill 的 SkillRegistry）只暴露
+// registerProvider / register / list / get / snapshot 五个方法：
+//   * 没有 has()，任何 `typeof registry.has === 'function'` 的探测都会落空；
+//   * list() 与 get() 都是 async，返回的是 Promise —— 永远是真值。
+// 因此「先探测同名技能是否存在，再决定要不要注册」这条路走不通：探测必然
+// 命中、注册必然被跳过，技能永远不会出现在会话的技能目录里（v0.5.5 / v0.5.6
+// 在真机上就是这个症状）。
+//
+// 现在的策略：
+//   1. 无条件调用 register()。同名去重由 DSH 自己做 —— 同一层里同名技能是
+//      first-wins，重复 register 只会打一条 warn 并返回空 disposer，不会抛错；
+//   2. 自管的幂等只防「同一个 ctx 被 apply 两次」，用 WeakMap 记住本插件在
+//      哪个 registry 上注册过什么名字，不读宿主的任何状态。
+const registeredByName = new WeakMap()
 
 function logError(ctx, message) {
   if (typeof ctx?.logger?.error === 'function') {
@@ -75,42 +88,23 @@ function logError(ctx, message) {
   }
 }
 
-function hasRegisteredSkill(registry, skillName) {
-  if (typeof registry.has === 'function') {
-    try {
-      if (registry.has(skillName)) return true
-    } catch {
-      return false
-    }
+function alreadyRegistered(registry, skillName) {
+  const owned = registeredByName.get(registry)
+  return owned !== undefined && owned.has(skillName)
+}
+
+function remember(registry, skillName) {
+  const owned = registeredByName.get(registry)
+  if (owned !== undefined) {
+    owned.add(skillName)
+    return
   }
-  if (typeof registry.get === 'function') {
-    try {
-      if (registry.get(skillName)) return true
-    } catch {
-      return false
-    }
-  }
-  if (typeof registry.list === 'function') {
-    try {
-      const items = registry.list()
-      if (Array.isArray(items)) {
-        return items.some((item) => item === skillName || item?.name === skillName)
-      }
-    } catch {
-      return false
-    }
-  }
-  return false
+  registeredByName.set(registry, new Set([skillName]))
 }
 
 export function apply(ctx) {
   if (!ctx?.skills || typeof ctx.skills.register !== 'function') {
     logError(ctx, '[dsh-agent-behavior-analyst] 宿主无 skills 注册表：技能未注册，请检查 DSH 版本')
-    return
-  }
-  const owned = registeredByPlugin.get(ctx.skills)
-  if (owned?.has(name)) {
-    ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 技能已存在，跳过重复注册')
     return
   }
   let skill
@@ -120,44 +114,19 @@ export function apply(ctx) {
     logError(ctx, `[dsh-agent-behavior-analyst] 无法读取 SKILL.md（${error.message}）：技能未注册，请检查 DSH 版本`)
     return
   }
-  if (owned?.has(skill.name)) {
-    ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 技能已存在，跳过重复注册')
+  if (alreadyRegistered(ctx.skills, name) || alreadyRegistered(ctx.skills, skill.name)) {
+    ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 本次加载已注册过该技能，跳过重复注册')
     return
-  }
-  const externalExists = hasRegisteredSkill(ctx.skills, skill.name)
-  if (externalExists) {
-    if (typeof ctx.skills.unregister === 'function') {
-      try {
-        ctx.skills.unregister(skill.name)
-      } catch {
-        // 摘除失败时继续尝试覆盖注册，由下方 register try/catch 兜底
-      }
-    } else if (typeof ctx.skills.delete === 'function') {
-      try {
-        ctx.skills.delete(skill.name)
-      } catch {
-        // 摘除失败时继续尝试覆盖注册，由下方 register try/catch 兜底
-      }
-    }
   }
   try {
     ctx.skills.register(skill)
-  } catch {
+  } catch (error) {
     logError(
       ctx,
-      '[dsh-agent-behavior-analyst] 同名技能已存在且无法覆盖，请移走手工安装的同名技能目录（通常是 <宿主技能根>/dsh-agent-behavior-analyst）'
+      `[dsh-agent-behavior-analyst] 技能注册失败（${error.message}）：请检查 DSH 版本，或移走技能根下手工安装的同名目录`
     )
     return
   }
-  let set = owned
-  if (!set) {
-    set = new Set()
-    registeredByPlugin.set(ctx.skills, set)
-  }
-  set.add(skill.name)
-  if (externalExists) {
-    ctx.logger?.warn?.(
-      '[dsh-agent-behavior-analyst] 检测到同名技能来自其他来源，已用插件版本覆盖；若版本不符，请移走手工安装的同名技能目录'
-    )
-  }
+  remember(ctx.skills, name)
+  remember(ctx.skills, skill.name)
 }
