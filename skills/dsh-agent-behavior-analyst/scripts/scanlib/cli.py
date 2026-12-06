@@ -610,8 +610,23 @@ def build_parser():
     return parser
 
 
+def _strip_win_extended_prefix(text):
+    """Strip Windows \\\\?\\ extended-length prefix so path comparisons stay canonical."""
+    if os.name != "nt":
+        return text
+    if text.startswith("\\\\?\\"):
+        rest = text[4:]
+        if rest[:4].upper() == "UNC\\":
+            return "\\\\" + rest[4:]
+        if len(rest) >= 2 and rest[0].isalpha() and rest[1] == ":":
+            return rest
+    return text
+
+
 def _norm_fs_path(path):
-    return Path(os.path.normcase(os.path.realpath(str(path))))
+    raw = _strip_win_extended_prefix(str(path))
+    resolved = _strip_win_extended_prefix(os.path.realpath(raw))
+    return Path(os.path.normcase(resolved))
 
 
 def default_session_roots():
@@ -670,11 +685,19 @@ def _check_path_policy(source, *, is_list=False, is_link=False, allow_outside=Fa
                 "~/.workbuddy/projects、~/.gemini/antigravity/brain 及对应环境变量根目录）内，已拒绝枚举。"
                 "若确需枚举外部目录，请显式传入 --allow-outside-session-roots。\n"
             )
-        return None, None
+        if not is_link:
+            return None, None
 
     if is_link:
-        workspace = _norm_fs_path(source).parent.parent
-        if not is_within_session_roots(source) or not is_within_session_roots(workspace):
+        resolved_source = _norm_fs_path(source)
+        abs_source = Path(os.path.abspath(_strip_win_extended_prefix(str(source))))
+        if is_dir:
+            workspaces = (resolved_source.parent, _norm_fs_path(abs_source.parent))
+        else:
+            workspaces = (resolved_source.parent.parent, _norm_fs_path(abs_source.parent.parent))
+        if not is_within_session_roots(resolved_source) or any(
+            not is_within_session_roots(ws) for ws in workspaces
+        ):
             return 2, (
                 "出错 [PATH_POLICY]：--link-subagents 需要遍历的 workspace 不在五个受支持客户端的默认会话目录"
                 "（~/.dsh/sessions、~/.claude/projects、~/.codex/sessions、"
@@ -716,7 +739,7 @@ def main(argv=None):
     policy_code, policy_msg = _check_path_policy(
         args.source,
         is_list=args.list,
-        is_link=args.link_subagents,
+        is_link=args.link_subagents and not args.list and not args.check,
         allow_outside=args.allow_outside_session_roots,
     )
     if policy_msg:
