@@ -532,5 +532,126 @@ class TestD26ThresholdsParityAndNoDeadKeys(unittest.TestCase):
         self.assertEqual(dead, [], f"Dead threshold keys found: {dead}")
 
 
+class TestD28RuleNegativeAndBoundaryCoverage(unittest.TestCase):
+    """D-28: negative & boundary coverage for all 14 previously uncovered rules."""
+
+    def setUp(self):
+        self.th = dict(rules.DEFAULTS)
+
+    def test_r01_below_medium_threshold_negative(self):
+        rep = rules._normalise({
+            "format": "dsh-v4",
+            "counts": {"tool_calls": 20, "paired": 20, "tool_errors": 1},
+            "tools_all": [{"name": "read", "calls": 20, "paired": 20, "errors": 1}],
+        })
+        self.assertIsNone(rules.r01(rep, self.th))
+
+    def test_r02_non_hard_or_single_failure_negative(self):
+        rep = rules._normalise({
+            "loops": [
+                {"name": "bash", "count": 3, "errors": 2, "all_failed": False,
+                 "first_line": 2, "last_line": 6, "args": "{}"},
+                {"name": "read", "count": 1, "errors": 1, "all_failed": True,
+                 "first_line": 8, "last_line": 8, "args": "{}"},
+            ],
+        })
+        self.assertIsNone(rules.r02(rep, self.th))
+
+    def test_r03_below_soft_threshold_or_all_failed_negative(self):
+        rep = rules._normalise({
+            "read_repeats": [
+                {"name": "read", "count": 2, "errors": 0, "all_failed": False,
+                 "first_line": 2, "args": "a.py"},
+                {"name": "read", "count": 3, "errors": 3, "all_failed": True,
+                 "first_line": 5, "args": "missing.py"},
+            ],
+        })
+        self.assertIsNone(rules.r03(rep, self.th))
+
+    def test_r05_no_rejected_approvals_negative(self):
+        rep = rules._normalise({
+            "approval_rejected": 0,
+            "approvals": [{"line": 3, "tool": "shell", "outcome": "allowed-once", "reason": "ok"}],
+        })
+        self.assertIsNone(rules.r05(rep, self.th))
+
+    def test_r06_below_threshold_negative_and_no_window_skipped(self):
+        rep_low = rules._normalise({"usage": {"peak_pct": 59.9, "prompt_max": 59900, "context_window": 100000}})
+        self.assertIsNone(rules.r06(rep_low, self.th))
+        rep_no_win = rules._normalise({"usage": {"peak_pct": None}})
+        res_skip = rules.r06(rep_no_win, self.th)
+        self.assertIsNotNone(res_skip)
+        self.assertTrue(res_skip.get("skipped"))
+
+    def test_r07_few_healthy_compactions_negative(self):
+        self.assertIsNone(rules.r07(rules._normalise({"compactions": []}), self.th))
+        rep = rules._normalise({
+            "compactions": [
+                {"id": "1", "summary_chars": 250, "start_line": 10, "end_line": 12, "summary_line": 11},
+                {"id": "2", "summary_chars": 300, "start_line": 20, "end_line": 22, "summary_line": 21},
+            ],
+        })
+        self.assertIsNone(rules.r07(rep, self.th))
+
+    def test_r08_few_samples_or_healthy_cache_hit_negative(self):
+        rep_few = rules._normalise({"usage": {"samples": 4, "hit_pct": 10.0, "cache_read_total": 100}})
+        self.assertIsNone(rules.r08(rep_few, self.th))
+        rep_ok = rules._normalise({"usage": {"samples": 5, "hit_pct": 50.0, "cache_read_total": 5000}})
+        self.assertIsNone(rules.r08(rep_ok, self.th))
+
+    def test_r09_below_retry_threshold_negative(self):
+        rep = rules._normalise({
+            "retries": [
+                {"line": 2, "code": "429", "message": "rate limit"},
+                {"line": 3, "code": "429", "message": "rate limit"},
+            ],
+        })
+        self.assertIsNone(rules.r09(rep, self.th))
+
+    def test_r10_completed_jobs_only_negative(self):
+        rep = rules._normalise({
+            "jobs": [{"line": 4, "kind": "shell", "label": "pytest", "status": "completed"}],
+            "job_failed": [],
+        })
+        self.assertIsNone(rules.r10(rep, self.th))
+
+    def test_r11_no_user_repeats_negative(self):
+        rep = rules._normalise({"user_repeats": []})
+        self.assertIsNone(rules.r11(rep, self.th))
+
+    def test_r12_below_overload_negative_and_dispersed_medium(self):
+        eleven = [{"line": i + 1, "source": "user", "text": f"必须遵守规则 {i}"} for i in range(11)]
+        self.assertIsNone(rules.r12(rules._normalise({"constraints": eleven}), self.th))
+        twelve = [{"line": i + 1, "source": "user", "text": f"必须遵守规则 {i}"} for i in range(12)]
+        finding = rules.r12(rules._normalise({"constraints": twelve}), self.th)
+        self.assertIsNotNone(finding)
+        self.assertEqual(finding["severity"], "medium")
+        self.assertEqual(finding["title"], "约束密度过高")
+
+    def test_r15_below_p95_threshold_negative(self):
+        rep = rules._normalise({"counts": {"result_bytes_p95": 19999, "result_bytes_median": 500}})
+        self.assertIsNone(rules.r15(rep, self.th))
+
+    def test_r17_clean_session_e2e_negative(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d28-r17-clean", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            {"type": "tool/call", "seq": 2, "time": BASE + 1100,
+             "data": {"callId": "c1", "name": "read", "turn": 1, "step": 1, "arguments": {"path": "a.py"}}},
+            {"type": "tool/result", "seq": 3, "time": BASE + 1200,
+             "data": {"message": {"toolCallId": "c1", "isError": False, "content": "ok"}}},
+            {"type": "turn/end", "seq": 4, "time": BASE + 2000,
+             "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d28_clean.jsonl", events)
+            _, ev, _ = cli.scan(str(log))
+        self.assertNotIn("R17", {f["id"] for f in ev["findings"]})
+
+    def test_r18_adequate_session_negative(self):
+        rep = rules._normalise({"adequacy": {"verdict": "ok", "events": 25, "tool_calls": 5, "turns": 2}})
+        self.assertIsNone(rules.r18(rep, self.th))
+
+
 if __name__ == "__main__":
     unittest.main()
