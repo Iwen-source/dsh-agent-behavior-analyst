@@ -77,6 +77,35 @@ class ReaderError(RuntimeError):
     """A read or decoder failure with a fixed diagnostic safe to show in the CLI."""
 
 
+ADS_PATH_ERROR_MESSAGE = "不支持 Windows NTFS 备用数据流（ADS）路径。"
+
+
+def is_windows_ads_path(path_value: str | os.PathLike[str]) -> bool:
+    """Return True when ``path_value`` targets a Windows NTFS Alternate Data Stream."""
+    if os.name != "nt":
+        return False
+    raw = os.fspath(path_value)
+    if not isinstance(raw, str) or not raw or raw == "-":
+        return False
+    body = raw
+    upper = body.upper()
+    for prefix in ("\\\\?\\UNC\\", "//?/UNC/", "\\\\?\\", "//?/", "\\\\.\\", "//./"):
+        if upper.startswith(prefix):
+            body = body[len(prefix):]
+            if prefix.endswith("UNC\\") or prefix.endswith("UNC/"):
+                return ":" in body
+            break
+    if len(body) >= 2 and body[0].isascii() and body[0].isalpha() and body[1] == ":":
+        return ":" in body[2:]
+    return ":" in body
+
+
+def reject_windows_ads_path(path_value: str | os.PathLike[str]) -> None:
+    """Raise ``ReaderError`` if ``path_value`` references a Windows NTFS ADS."""
+    if is_windows_ads_path(path_value):
+        raise ReaderError(ADS_PATH_ERROR_MESSAGE)
+
+
 def _size_error(limit, *, output=False):
     if output:
         return ReaderError("解压后超过 %d MB，请先手工解压再扫描" % (limit // (1 << 20)))
@@ -569,6 +598,7 @@ def open_text(src: str, *, allow_external_decompressors: bool = False):
             handle.close()
         return
 
+    reject_windows_ads_path(src)
     path = Path(src)
     if not path.is_file():
         if not path.exists():

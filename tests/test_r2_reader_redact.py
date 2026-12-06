@@ -402,5 +402,71 @@ class RedactionHardeningTests(unittest.TestCase):
         self.assertEqual(cleaned["deepseek_api_key"], "[REDACTED]")
 
 
+class WindowsAdsBlockingTests(unittest.TestCase):
+    """D-21 (SEC-08): reject Windows NTFS Alternate Data Stream paths."""
+
+    def test_is_windows_ads_path_matrix(self):
+        with patch.object(reader.os, "name", "nt"):
+            for bad in (
+                r"C:\tmp\session.jsonl:hidden_ads",
+                r"D:/tmp/dummy.zst:plain",
+                r"D:\tmp\dummy.gz:stream",
+                r"C:\tmp\session.jsonl::$DATA",
+                r"\\?\C:\tmp\session.jsonl:ads",
+                r"\\?\UNC\server\share\session.jsonl:ads",
+                r"\\server\share\session.jsonl:ads",
+                "file.jsonl:ads",
+                ":stream",
+                r"C:\dir:stream\file.jsonl",
+            ):
+                with self.subTest(ads=bad):
+                    self.assertTrue(reader.is_windows_ads_path(bad))
+            for ok in (
+                r"C:\tmp\session.jsonl",
+                r"D:/tmp/session.jsonl.gz",
+                r"C:relative.jsonl",
+                r"\\?\C:\tmp\session.jsonl",
+                r"\\?\UNC\server\share\session.jsonl",
+                r"\\server\share\session.jsonl",
+                "session.jsonl",
+                "-",
+            ):
+                with self.subTest(normal=ok):
+                    self.assertFalse(reader.is_windows_ads_path(ok))
+
+        with patch.object(reader.os, "name", "posix"):
+            self.assertFalse(reader.is_windows_ads_path("/tmp/2026-01-01T12:00:00.jsonl"))
+
+    @unittest.skipUnless(os.name == "nt", "NTFS ADS test requires Windows")
+    def test_open_text_and_cli_reject_real_ntfs_ads_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jsonl_host = root / "normal.jsonl"
+            jsonl_host.write_text('{"type":"session","version":4,"id":"MAIN"}\n', encoding="utf-8")
+            jsonl_ads = f"{jsonl_host}:hidden_ads"
+            Path(jsonl_ads).write_text('{"type":"session","version":4,"id":"SECRET_ADS"}\n', encoding="utf-8")
+
+            zst_host = root / "dummy.zst"
+            zst_host.write_bytes(b"not zstd")
+            zst_ads = f"{zst_host}:plain"
+            Path(zst_ads).write_text('{"type":"session","version":4,"id":"ZST_ADS"}\n', encoding="utf-8")
+
+            gz_host = root / "dummy.gz"
+            gz_host.write_bytes(gzip.compress(b'{"type":"session","version":4,"id":"MAIN_GZ"}\n'))
+            gz_ads = f"{gz_host}:stream"
+            Path(gz_ads).write_bytes(gzip.compress(b'{"type":"session","version":4,"id":"GZ_ADS"}\n'))
+
+            for ads_path in (jsonl_ads, zst_ads, gz_ads):
+                with self.subTest(path=ads_path):
+                    with self.assertRaisesRegex(reader.ReaderError, "ADS"):
+                        with reader.open_text(ads_path):
+                            pass
+
+            res = _run_cli(jsonl_ads)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("出错 [READ]", res.stderr)
+            self.assertNotIn("SECRET_ADS", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
