@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-behavior-analyst",
-  "version": "0.5.10",
+  "version": "0.5.11",
   "description": "Cross-client Agent Skill + DSH plugin: diagnose AI agent session logs (DSH / Claude Code / Codex / WorkBuddy / Antigravity / generic JSONL) for goal drift, wasted retries, tool inefficiency, context decay and constraint loss, with evidence-anchored fixes.",
   "type": "module",
   "main": "dsh/index.js",

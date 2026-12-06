@@ -686,6 +686,8 @@ RULES = (r01, r02, r03, r04, r05, r06, r07, r08, r09, r10,
          r11, r12, r13, r14, r15, r16, r17, r18, r19, r20)
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+# 规则总账用的固定 ID 全集：不依赖运行时命中了谁，保证"通过 / 跳过"可核对。
+RULE_IDS = tuple("R%02d" % i for i in range(1, 21))
 
 # 报告里可能缺席的键：规则必须能容忍半成品（例如 --top 0 或第三方构造的 rep）。
 _ZERO_COUNTS = {
@@ -754,11 +756,17 @@ def evaluate(rep, thresholds=None):
     dims = {}
     for finding in findings:
         dims[finding["dimension"]] = dims.get(finding["dimension"], 0) + 1
+    covered = {f["id"] for f in findings} | {s["id"] for s in skipped}
     summary = {
         "findings": len(findings), "by_severity": counts,
         "by_dimension": sorted(dims.items(), key=lambda pair: -pair[1]),
         "adequate": (rep.get("adequacy") or {}).get("verdict") == "ok",
         "thresholds": th,
+        # 总账：20 条规则里命中多少、因数据不足跳过多少、静默通过多少。
+        # 没有这三个数，"五维都查过了"就只能靠嘴说。
+        "evaluated": len(RULES),
+        "passed": len(RULES) - len(findings) - len(skipped) - len(rule_errors),
+        "passed_ids": sorted(rid for rid in RULE_IDS if rid not in covered),
     }
     return {"findings": findings, "skipped": skipped, "rule_errors": rule_errors, "summary": summary}
 
