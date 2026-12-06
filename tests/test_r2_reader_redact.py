@@ -314,6 +314,38 @@ class DecompressorWhitelistTests(unittest.TestCase):
             found = next(reader._decompressor_paths("node"), None)
         self.assertEqual(found, str(exe))
 
+    def test_posix_stat_oserror_is_fail_closed(self):
+        """SEC-RL1-N1: POSIX stat OSError must return False (fail-closed)."""
+        target = Path("/usr/bin")
+        norm = reader._norm_path(target)
+        with patch.object(reader, "_norm_path", return_value=norm), \
+             patch.object(reader, "_is_untrusted_decompressor_dir", return_value=False), \
+             patch.object(reader, "_trusted_decompressor_roots", return_value=(norm,)), \
+             patch.object(reader.os, "stat", side_effect=OSError("stat failed")), \
+             patch.object(reader.os, "name", "posix"):
+            self.assertFalse(reader._is_trusted_decompressor_dir(target))
+
+    def test_has_zstd_decoder_false_without_zstandard_or_trusted_external(self):
+        with patch.object(reader.importlib, "import_module", side_effect=ImportError("no zstandard")), \
+             patch.object(reader, "_decompressor_paths", return_value=iter(())):
+            self.assertFalse(reader.has_zstd_decoder(allow_external_decompressors=False))
+            self.assertFalse(reader.has_zstd_decoder(allow_external_decompressors=True))
+
+    def test_empty_zstd_bytes_from_decoder_is_valid_without_zstandard_pkg(self):
+        with patch.object(reader, "_zstd_via_zstandard", return_value=None), \
+             patch.object(reader, "_zstd_via_node", return_value=b""):
+            out, dec = reader.decompress_zstd(reader.ZSTD_MAGIC + b"\x20\x00\x01\x00\x00", allow_external_decompressors=True)
+            self.assertEqual(out, b"")
+            self.assertEqual(dec, "node:zlib")
+        with patch.object(reader, "_zstd_via_zstandard_buffer", return_value=None), \
+             patch.object(reader, "_zstd_via_node", return_value=b""):
+            buf, dec = reader._decompress_zstd_buffer(
+                reader.ZSTD_MAGIC + b"\x20\x00\x01\x00\x00", allow_external_decompressors=True
+            )
+            self.assertEqual(buf.getvalue(), b"")
+            self.assertEqual(dec, "node:zlib")
+            buf.close()
+
 
 class RedactionHardeningTests(unittest.TestCase):
     """D-05 (S-03): cover all 19 redaction bypass categories without false positives."""
@@ -337,6 +369,9 @@ class RedactionHardeningTests(unittest.TestCase):
         ("ENV_PREFIX_DB_PASS", "DB_PASSWORD=SuperSecretDbPass!2026", "SuperSecretDbPass"),
         ("JSON_PREFIX_KEY", '{"deepseek_api_key": "customTokenValueWithoutPrefix999"}', "customTokenValueWithoutPrefix999"),
         ("ZERO_WIDTH_SK", "sk-\u200ba1b2c3d4e5f60718293a4b5c6d7e8f90", "a1b2c3d4e5f60718"),
+        ("SOFT_HYPHEN_SK", "sk-\u00ada1b2c3d4e5f60718293a4b5c6d7e8f90", "a1b2c3d4e5f60718"),
+        ("QUOTED_COOKIE_DOUBLE", 'Cookie: "session_id=abcdef1234567890"', "abcdef1234567890"),
+        ("QUOTED_COOKIE_SINGLE", "Set-Cookie: 'sid=secret9876543210; HttpOnly'", "secret9876543210"),
     ]
 
     def test_all_s03_bypass_samples_are_redacted(self):

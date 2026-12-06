@@ -69,6 +69,8 @@ class ReaderTests(unittest.TestCase):
 
     def test_multiframe_zstd(self):
         """DSH 的 session.v4.jsonl.zstd 是多帧拼接，必须整段可读。"""
+        if not reader.has_zstd_decoder(allow_external_decompressors=True):
+            self.skipTest("缺少可用的 zstd 解压后端（未安装 zstandard 且无受信系统目录中的外部解压器）")
         node = shutil.which("node")
         if not node:
             self.skipTest("需要 node 才能造多帧 zstd fixture")
@@ -102,6 +104,8 @@ class ReaderTests(unittest.TestCase):
 
     def test_empty_zstd_stream_is_not_a_decode_failure(self):
         """合法的空帧解压出 0 字节，不能被当成所有解码器都失败。"""
+        if not reader.has_zstd_decoder(allow_external_decompressors=True):
+            self.skipTest("缺少可用的 zstd 解压后端（未安装 zstandard 且无受信系统目录中的外部解压器）")
         node = shutil.which("node")
         if not node:
             self.skipTest("需要 node 才能造空 zstd fixture")

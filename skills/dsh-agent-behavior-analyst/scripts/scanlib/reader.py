@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import codecs
 import gzip
+import importlib
 import io
 import os
 import stat
@@ -287,13 +288,27 @@ def _is_trusted_decompressor_dir(directory: Path) -> bool:
         try:
             st = os.stat(norm)
         except OSError:
-            pass
-        else:
-            if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
-                return False
-            if st.st_uid != 0:
-                return False
+            return False
+        if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
+            return False
+        if st.st_uid != 0:
+            return False
     return True
+
+
+def has_zstd_decoder(*, allow_external_decompressors: bool = False) -> bool:
+    """Return whether a usable zstd decoder backend is available in this environment."""
+    try:
+        importlib.import_module("zstandard")
+    except (ImportError, OSError):
+        pass
+    else:
+        return True
+    if allow_external_decompressors:
+        for program in ("node", "zstd", "7z"):
+            if next(_decompressor_paths(program), None):
+                return True
+    return False
 
 
 def _decompressor_paths(program: str):

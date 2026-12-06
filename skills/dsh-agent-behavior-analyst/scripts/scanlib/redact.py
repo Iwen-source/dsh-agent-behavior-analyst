@@ -17,8 +17,8 @@ _QUOTED_CREDENTIAL = re.compile(
     re.IGNORECASE,
 )
 _ZERO_WIDTH_ADJACENT_ASCII = re.compile(
-    r"(?<=[A-Za-z0-9_\-./+=:])[\u200b-\u200d\u2060\ufeff]+|"
-    r"[\u200b-\u200d\u2060\ufeff]+(?=[A-Za-z0-9_\-./+=:])"
+    r"(?<=[A-Za-z0-9_\-./+=:])[\u00ad\u200b-\u200d\u2060\ufeff]+|"
+    r"[\u00ad\u200b-\u200d\u2060\ufeff]+(?=[A-Za-z0-9_\-./+=:])"
 )
 _REDACTED = "[REDACTED]"
 
@@ -28,6 +28,8 @@ CREDENTIAL_REDACTIONS = [
     # JWT：header.payload 就足以还原身份，签名可以缺失或很短
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]*)?"), "[JWT]"),
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-+/=]{12,}"), r"\1 [REDACTED]"),
+    (re.compile(r'(?i)(\b(?:set-)?cookie\s*:\s*)"[^"\r\n]{6,}"'), r'\1"[REDACTED]"'),
+    (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)'[^'\r\n]{6,}'"), r"\1'[REDACTED]'"),
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n\"']{6,}"), r"\1[REDACTED]"),
     (re.compile(rf"(?i)(\b(?:{_CREDENTIAL_NAME})\b\s*[:=]\s*)"
                 r"""(?:(?:Bearer|Basic)\s+[^\s"',;]+|["']?[^\s"',;]{6,})"""),
