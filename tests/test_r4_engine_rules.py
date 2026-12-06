@@ -507,5 +507,30 @@ class TestD15MutuallyExclusiveMessageCounts(unittest.TestCase):
         self.assertEqual(rep["injected_chars"], 0)
 
 
+class TestD26ThresholdsParityAndNoDeadKeys(unittest.TestCase):
+    """D-26: examples/thresholds.json keys == rules.DEFAULTS keys and zero dead keys."""
+
+    def test_thresholds_json_matches_defaults_keys_and_values(self):
+        cfg_path = Path(REPO_ROOT) / "skills" / "dsh-agent-behavior-analyst" / "examples" / "thresholds.json"
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_keys = {k: v for k, v in data.items() if not k.startswith("_")}
+        self.assertEqual(set(cfg_keys.keys()), set(rules.DEFAULTS.keys()))
+        self.assertEqual(cfg_keys, rules.DEFAULTS)
+        self.assertNotIn("spawn_prompt_min_hits", rules.DEFAULTS)
+        self.assertIn("goal_drift_min_users", cfg_keys)
+        self.assertIn("goal_drift_hits", cfg_keys)
+
+    def test_every_default_threshold_key_is_referenced_in_scanlib(self):
+        scanlib_dir = Path(SCRIPTS_DIR) / "scanlib"
+        sources = {p.name: p.read_text(encoding="utf-8") for p in scanlib_dir.glob("*.py")}
+        dead = []
+        for key in rules.DEFAULTS:
+            # Count occurrences outside its own definition line in rules.DEFAULTS
+            total_hits = sum(src.count(f'"{key}"') + src.count(f"'{key}'") for src in sources.values())
+            if total_hits <= 1:
+                dead.append(key)
+        self.assertEqual(dead, [], f"Dead threshold keys found: {dead}")
+
+
 if __name__ == "__main__":
     unittest.main()

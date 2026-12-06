@@ -20,5 +20,6 @@
   "idle_gap_ms": 300000,
   "compaction_many": 3,
   "compaction_summary_min": 200,
-  "spawn_prompt_min_hits": 2
+  "goal_drift_min_users": 4,
+  "goal_drift_hits": 2
 }

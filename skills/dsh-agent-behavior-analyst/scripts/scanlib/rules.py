@@ -34,7 +34,6 @@ DEFAULTS = {
     "idle_gap_ms": 300000,
     "compaction_many": 3,
     "compaction_summary_min": 200,
-    "spawn_prompt_min_hits": 2,
     "goal_drift_min_users": 4,   # 用户消息太少时"后段"没有意义
     "goal_drift_hits": 2,        # 显式纠偏语出现几次才认
 }
