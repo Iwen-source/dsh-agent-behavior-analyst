@@ -788,7 +788,8 @@ def main(argv=None):
                 allow_external_decompressors=args.allow_external_decompressors)
             report, evaluation, meta = redact((report, evaluation, meta), clean_text=clean_report_text)
             if json_report:
-                text = render_json(report, evaluation, meta)
+                text = render_json(report, evaluation, meta,
+                                   no_timestamp=args.no_timestamp)
             else:
                 text = render_markdown(report, evaluation, meta,
                                        no_timestamp=args.no_timestamp)

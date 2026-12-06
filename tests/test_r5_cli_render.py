@@ -490,5 +490,49 @@ class TestD09RenderSlicing(unittest.TestCase):
         self.assertNotIn("仅显示前", md)
 
 
+class TestD11JsonNoTimestamp(unittest.TestCase):
+    """D-11 (CORE-05): --format json --no-timestamp omits generated_at and elapsed_s."""
+
+    def test_render_json_no_timestamp_omits_nondeterministic_meta_fields(self):
+        rep = {"format": "dsh-v4", "counts": {"events": 1}}
+        evaluation = {"findings": [], "skipped": [], "summary": {"evaluated": 0, "passed": 0}}
+        meta = {
+            "path": "sample.jsonl",
+            "bytes": 42,
+            "top": 12,
+            "generated_at": "2026-12-06 14:00:00",
+            "elapsed_s": 0.123,
+        }
+        raw = render.render_json(rep, evaluation, meta, no_timestamp=True)
+        parsed = json.loads(raw)
+        self.assertNotIn("generated_at", parsed["meta"])
+        self.assertNotIn("elapsed_s", parsed["meta"])
+        self.assertEqual(parsed["meta"]["path"], "sample.jsonl")
+        # Caller dict is not mutated
+        self.assertIn("generated_at", meta)
+        self.assertIn("elapsed_s", meta)
+
+    def test_cli_json_no_timestamp_is_byte_identical_across_runs(self):
+        sample = ROOT / "skills" / "dsh-agent-behavior-analyst" / "examples" / "sample_session.v4.jsonl"
+        with mock.patch("scanlib.cli.time.strftime", side_effect=["2026-01-01 00:00:01", "2026-01-01 00:00:05"]):
+            with mock.patch("scanlib.cli.time.time", side_effect=[100.0, 100.123, 200.0, 200.987]):
+                rc1, out1, err1 = _run_main([str(sample), "--format", "json", "--no-timestamp"])
+                rc2, out2, err2 = _run_main([str(sample), "--format", "json", "--no-timestamp"])
+        self.assertEqual(rc1, 0, msg=err1)
+        self.assertEqual(rc2, 0, msg=err2)
+        self.assertEqual(out1, out2)
+        parsed = json.loads(out1)
+        self.assertNotIn("generated_at", parsed["meta"])
+        self.assertNotIn("elapsed_s", parsed["meta"])
+
+    def test_cli_json_default_keeps_timestamp_fields(self):
+        sample = ROOT / "skills" / "dsh-agent-behavior-analyst" / "examples" / "sample_session.v4.jsonl"
+        rc, out, err = _run_main([str(sample), "--format", "json"])
+        self.assertEqual(rc, 0, msg=err)
+        parsed = json.loads(out)
+        self.assertIn("generated_at", parsed["meta"])
+        self.assertIn("elapsed_s", parsed["meta"])
+
+
 if __name__ == "__main__":
     unittest.main()

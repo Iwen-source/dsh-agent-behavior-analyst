@@ -633,7 +633,10 @@ def render_markdown(rep, evaluation, meta, no_timestamp=False):
     return "\n".join(out).rstrip() + "\n"
 
 
-def render_json(rep, evaluation, meta):
+def render_json(rep, evaluation, meta, no_timestamp=False):
+    if no_timestamp:
+        meta = {key: value for key, value in meta.items()
+                if key not in ("generated_at", "elapsed_s")}
     payload = {
         "tool": "dsh-agent-behavior-analyst",
         "schema": "report/v3",
