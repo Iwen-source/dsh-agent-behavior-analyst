@@ -12,6 +12,7 @@
 
 ### Known limits
 - 工具式压缩的起止行取该次调用自身，无法还原「被折叠的消息区间」；`R19` 的压缩覆盖判据仍只适用于原生 `compaction/*` 事件日志。
+- **声明层不幂等（v0.5.10 装机演练新发现）**：`remove` → `add` 同一 tag 后文件层逐位一致（29 个文件、SHA256 相同、`bundles` 25），但依赖声明被 pnpm 规范化为 `git+https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.10`，与原 `github:Iwen-source/…#v0.5.10` 形态不同。只能表述为「文件层幂等」。
 
 ## v0.5.9 — 2026-12-05
 

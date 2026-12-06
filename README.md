@@ -94,6 +94,7 @@ Windows 11 · DSH desktop profile：
 1. **DSH 运行时会还原 `node_modules`**：在 DSH 进程存活期间手动改动插件目录或执行安装/卸载，状态会被宿主进程覆写或竞争。
 2. **卸载 / 重装前必须确认 DSH 进程数为 0**：先彻底退出 DSH（如 Windows 下 `Get-Process -Name "DeepSeek Harness"` 进程数为 0），再执行 `dsh plugin --profile desktop remove` / `add`。
 3. **重装属元数据幂等（非磁盘态零漂移）**：重复安装同一 tag 后，`package.json` 依赖项、`bundles` 计数、`cordis.patch.yml` 与各文件 SHA256 保持一致，但磁盘文件会被重写、`mtime` 会变化，不得表述为「磁盘态零漂移」。
+4. **声明层不幂等**：`remove` 之后再 `add` 同一 tag，文件层仍逐位一致（29 个文件、SHA256 相同），但依赖声明会被 pnpm 规范化——`github:Iwen-source/dsh-agent-behavior-analyst#v0.5.10` 变成 `git+https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.10`（2026-12-06 实测）。tag 仍钉死，功能等价，所以只能说「文件层幂等」，不能说「重装完全一致」。卸载时 pnpm 还会提示 store 从 `C:\…\pnpm\store\v11` 换到 `D:\.pnpm-store\v11`（跨盘无法硬链接），属既有现象。
 
 常规操作步骤：
 
