@@ -10,6 +10,7 @@ stdin are read within byte limits before exposing a seekable text stream.
 
 from __future__ import annotations
 
+import codecs
 import gzip
 import io
 import os
@@ -109,14 +110,20 @@ class _LimitedStream:
         return chunk
 
 
-def _read_limited(source, limit, *, output=False, deadline=None):
+def _read_limited_buffer(source, limit, *, output=False, deadline=None) -> io.BytesIO:
     reader = _LimitedStream(source, limit, output=output, deadline=deadline)
     result = io.BytesIO()
     while True:
         chunk = reader.read(READ_CHUNK_BYTES)
         if not chunk:
-            return result.getvalue()
+            result.seek(0)
+            return result
         result.write(chunk)
+
+
+def _read_limited(source, limit, *, output=False, deadline=None):
+    buf = _read_limited_buffer(source, limit, output=output, deadline=deadline)
+    return buf.getvalue()
 
 
 def decode_bytes(raw: bytes):
@@ -156,7 +163,7 @@ def _verify_zstd_frames_complete(dctx, raw: bytes, *, deadline=None) -> bool:
     view = memoryview(raw)
     pos = 0
     total = len(view)
-    step = 1024
+    step = 64
     while pos < total:
         if deadline is not None:
             _time_left(deadline)
@@ -181,7 +188,7 @@ def _verify_zstd_frames_complete(dctx, raw: bytes, *, deadline=None) -> bool:
     return True
 
 
-def _zstd_via_zstandard(raw: bytes):
+def _zstd_via_zstandard_buffer(raw: bytes):
     try:
         import zstandard as zstd  # type: ignore
     except (ImportError, OSError):
@@ -191,12 +198,23 @@ def _zstd_via_zstandard(raw: bytes):
         dctx = zstd.ZstdDecompressor()
         source = _LimitedStream(io.BytesIO(raw), MAX_INFLATE_BYTES // 2, deadline=deadline)
         with dctx.stream_reader(source, read_across_frames=True, closefd=False) as stream:
-            out = _read_limited(stream, MAX_INFLATE_BYTES, output=True, deadline=deadline)
+            buf = _read_limited_buffer(stream, MAX_INFLATE_BYTES, output=True, deadline=deadline)
         if not _verify_zstd_frames_complete(dctx, raw, deadline=deadline):
+            buf.close()
             raise ReaderError(ZSTD_CORRUPT_MESSAGE)
-        return out
+        return buf
     except zstd.ZstdError as exc:
         raise ReaderError(ZSTD_CORRUPT_MESSAGE) from exc
+
+
+def _zstd_via_zstandard(raw: bytes):
+    buf = _zstd_via_zstandard_buffer(raw)
+    if buf is None:
+        return None
+    try:
+        return buf.getvalue()
+    finally:
+        buf.close()
 
 
 def _norm_path(path: Path) -> Path:
@@ -400,9 +418,90 @@ def _detect_encoding(path: Path) -> str:
             return "gb18030"
 
 
+def _decompress_zstd_buffer(raw: bytes, *, allow_external_decompressors: bool = False):
+    """Decode multi-frame zstd bytes into a seekable BytesIO without extra copies."""
+    if not raw.startswith(ZSTD_MAGIC):
+        if len(raw) > MAX_INFLATE_BYTES:
+            raise _size_error(MAX_INFLATE_BYTES)
+        return io.BytesIO(raw), "plain"
+    compressed_limit = MAX_INFLATE_BYTES // 2
+    if len(raw) > compressed_limit:
+        raise _size_error(compressed_limit)
+    buf = _zstd_via_zstandard_buffer(raw)
+    if buf is not None:
+        if buf.getbuffer().nbytes > MAX_INFLATE_BYTES:
+            buf.close()
+            raise _size_error(MAX_INFLATE_BYTES, output=True)
+        return buf, "zstandard"
+    if allow_external_decompressors:
+        for name, fn in (("node:zlib", _zstd_via_node), ("zstd-cli", _zstd_via_cli)):
+            out = fn(raw)
+            if out is not None:
+                if len(out) > MAX_INFLATE_BYTES:
+                    raise _size_error(MAX_INFLATE_BYTES, output=True)
+                return io.BytesIO(out), name
+    raise ReaderError(ZSTD_HELP if allow_external_decompressors else ZSTD_PYTHON_ONLY_HELP)
+
+
+def _detect_buffer_encoding(buf: io.BytesIO) -> tuple[str, str, str]:
+    """Detect encoding of a BytesIO stream chunk-by-chunk with O(64KB) memory."""
+    buf.seek(0)
+    head = buf.read(4)
+    buf.seek(0)
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig", "replace", "utf-8-sig"
+    if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
+        return "utf-16", "replace", "utf-16"
+
+    utf8_strict = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        while True:
+            chunk = buf.read(READ_CHUNK_BYTES)
+            if not chunk:
+                utf8_strict.decode(b"", final=True)
+                buf.seek(0)
+                return "utf-8", "strict", "utf-8"
+            utf8_strict.decode(chunk, final=False)
+    except UnicodeDecodeError:
+        pass
+
+    buf.seek(0)
+    utf8_replace = codecs.getincrementaldecoder("utf-8")("replace")
+    bad = 0
+    total_chars = 0
+    while True:
+        chunk = buf.read(READ_CHUNK_BYTES)
+        if not chunk:
+            tail = utf8_replace.decode(b"", final=True)
+            bad += tail.count("\ufffd")
+            total_chars += len(tail)
+            break
+        piece = utf8_replace.decode(chunk, final=False)
+        bad += piece.count("\ufffd")
+        total_chars += len(piece)
+    if bad and bad / max(1, total_chars) < 0.005:
+        buf.seek(0)
+        return "utf-8", "replace", "utf-8/replace"
+
+    buf.seek(0)
+    gb_strict = codecs.getincrementaldecoder("gb18030")("strict")
+    try:
+        while True:
+            chunk = buf.read(READ_CHUNK_BYTES)
+            if not chunk:
+                gb_strict.decode(b"", final=True)
+                buf.seek(0)
+                return "gb18030", "strict", "gb18030"
+            gb_strict.decode(chunk, final=False)
+    except UnicodeDecodeError:
+        buf.seek(0)
+        return "utf-8", "replace", "utf-8/replace"
+
+
 def _decoded_stream(raw):
-    text, encoding = decode_bytes(raw)
-    return io.StringIO(text), encoding
+    buf = raw if isinstance(raw, io.BytesIO) else io.BytesIO(raw)
+    py_enc, py_err, label = _detect_buffer_encoding(buf)
+    return io.TextIOWrapper(buf, encoding=py_enc, errors=py_err, newline=""), label
 
 
 @contextmanager
@@ -412,8 +511,11 @@ def open_text(src: str, *, allow_external_decompressors: bool = False):
         stream = getattr(sys.stdin, "buffer", sys.stdin)
         if stream is None:
             stream = sys.stdin
-        handle, enc = _decoded_stream(_read_limited(stream, MAX_INFLATE_BYTES))
-        yield handle, {"source": "<stdin>", "mode": "stdin", "decoder": enc}
+        handle, enc = _decoded_stream(_read_limited_buffer(stream, MAX_INFLATE_BYTES))
+        try:
+            yield handle, {"source": "<stdin>", "mode": "stdin", "decoder": enc}
+        finally:
+            handle.close()
         return
 
     path = Path(src)
@@ -428,12 +530,14 @@ def open_text(src: str, *, allow_external_decompressors: bool = False):
             with open(path, "rb") as source:
                 compressed = _LimitedStream(source, MAX_INFLATE_BYTES, deadline=deadline)
                 with gzip.GzipFile(fileobj=compressed) as decoder:
-                    raw = _read_limited(decoder, MAX_INFLATE_BYTES, output=True, deadline=deadline)
+                    buf = _read_limited_buffer(decoder, MAX_INFLATE_BYTES, output=True, deadline=deadline)
         except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
             raise ReaderError("gzip 文件损坏或截断，无法解压。") from exc
-        handle, enc = _decoded_stream(raw)
-        del raw
-        yield handle, {"source": str(path), "mode": "gzip", "decoder": enc}
+        handle, enc = _decoded_stream(buf)
+        try:
+            yield handle, {"source": str(path), "mode": "gzip", "decoder": enc}
+        finally:
+            handle.close()
         return
 
     with open(path, "rb") as fh:
@@ -450,13 +554,15 @@ def open_text(src: str, *, allow_external_decompressors: bool = False):
         elif os.fstat(fh.fileno()).st_size > MAX_INFLATE_BYTES:
             raise _size_error(MAX_INFLATE_BYTES)
     if read_as_zstd:
-        data, decoder = decompress_zstd(raw, allow_external_decompressors=allow_external_decompressors)
+        buf, decoder = _decompress_zstd_buffer(raw, allow_external_decompressors=allow_external_decompressors)
         del raw
-        handle, enc = _decoded_stream(data)
-        del data
-        yield handle, {
-            "source": str(path), "mode": "zstd", "decoder": "%s/%s" % (decoder, enc),
-        }
+        handle, enc = _decoded_stream(buf)
+        try:
+            yield handle, {
+                "source": str(path), "mode": "zstd", "decoder": "%s/%s" % (decoder, enc),
+            }
+        finally:
+            handle.close()
         return
 
     enc = _detect_encoding(path)

@@ -1,11 +1,13 @@
 """Regression tests for R2 defects (D-01, D-02, D-05, D-07, D-08)."""
 
+import gc
 import gzip
 import io
 import os
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -170,6 +172,86 @@ class ZstdErrorHandlingTests(unittest.TestCase):
         with patch.dict(sys.modules, {"zstandard": None}):
             with self.assertRaisesRegex(reader.ReaderError, "pip install zstandard"):
                 reader.decompress_zstd(raw)
+
+
+class MemoryAmplificationTests(unittest.TestCase):
+    """D-07 (S-02): decompression must avoid 6x StringIO/BytesIO memory amplification."""
+
+    def test_zstd_decompression_peak_memory_below_2x(self):
+        try:
+            import zstandard as zstd
+        except ImportError:
+            self.skipTest("zstandard not installed")
+        target = 10 * 1024 * 1024  # 10 MiB ASCII
+        pattern = b'{"type":"text","data":{"text":"' + b"A" * 980 + b'"}}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mem10.jsonl.zstd"
+            cctx = zstd.ZstdCompressor(level=3)
+            with open(path, "wb") as out_f:
+                with cctx.stream_writer(out_f, closefd=False) as writer:
+                    written = 0
+                    while written < target:
+                        n = min(len(pattern), target - written)
+                        writer.write(pattern[:n])
+                        written += n
+            gc.collect()
+            tracemalloc.start()
+            try:
+                with reader.open_text(str(path)) as (fh, meta):
+                    head = fh.read(64)
+                    self.assertTrue(head.startswith('{"type":"text"'))
+                    fh.seek(0)
+                    first_line = fh.readline()
+                    self.assertTrue(first_line.endswith("\n"))
+                    self.assertEqual(meta["decoder"], "zstandard/utf-8")
+                _cur, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            amp = peak / target
+            self.assertLess(amp, 2.0, f"zstd peak memory amplification too high: {amp:.2f}x")
+
+    def test_gzip_decompression_peak_memory_below_2x(self):
+        target = 10 * 1024 * 1024  # 10 MiB ASCII
+        pattern = b'{"type":"text","data":{"text":"' + b"B" * 980 + b'"}}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mem10.jsonl.gz"
+            with gzip.open(path, "wb", compresslevel=1) as gz:
+                written = 0
+                while written < target:
+                    n = min(len(pattern), target - written)
+                    gz.write(pattern[:n])
+                    written += n
+            gc.collect()
+            tracemalloc.start()
+            try:
+                with reader.open_text(str(path)) as (fh, meta):
+                    self.assertTrue(fh.read(32).startswith('{"type":"text"'))
+                    fh.seek(0)
+                    self.assertTrue(fh.readline().endswith("\n"))
+                    self.assertEqual(meta["decoder"], "utf-8")
+                _cur, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            amp = peak / target
+            self.assertLess(amp, 2.0, f"gzip peak memory amplification too high: {amp:.2f}x")
+
+    def test_decoded_stream_preserves_encodings_and_crlf(self):
+        cases = [
+            ("utf-8-sig", "\ufeffhello\r\nworld\r\n".encode("utf-8"), "hello\r\nworld\r\n"),
+            ("utf-16", "你好\r\n".encode("utf-16"), "你好\r\n"),
+            ("gb18030", "中文测试\n".encode("gb18030"), "中文测试\n"),
+            ("utf-8/replace", ("a" * 500 + "\n").encode("utf-8") + b"\xff", "a" * 500 + "\n\ufffd"),
+        ]
+        for expected_enc, raw_bytes, expected_text in cases:
+            with self.subTest(encoding=expected_enc):
+                handle, enc = reader._decoded_stream(raw_bytes)
+                try:
+                    self.assertEqual(enc, expected_enc)
+                    self.assertEqual(handle.read(), expected_text)
+                    handle.seek(0)
+                    self.assertEqual(handle.read(), expected_text)
+                finally:
+                    handle.close()
 
 
 if __name__ == "__main__":
