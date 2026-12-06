@@ -15,6 +15,13 @@
 ### Verified
 - 全量 `229 tests, OK (skipped=2)`；安全线九项对抗测试重跑 **9/9 通过**；真实会话 `session-77059be3` 报告输出 `已评估 20 条，命中 3 / 跳过 0 / 通过 17`，三项自洽。
 
+### Fixed（CI 从 v0.5.7 起一直红，本版就地修掉，不另起版本号）
+- **真因不是测试，是 lint**：`ruff check .` 报 4 条（`dsh_log_scan.py` E402、`dsh.py` I001、两个测试文件 W292）。它挂在 `matrix.python == '3.12'` 的步骤里，于是同一条 lint 错误被报成 **windows / macos / ubuntu 三个 job 全失败**，看上去像测试挂了；而 3.9 的 job 不跑 ruff，所以「测试全过、只是规范没过」这个区别在页面上根本看不出来。
+- **`dsh_log_scan.py` 的 `from pathlib import Path` 移到文件头**：`sys.dont_write_bytecode = True` 仍保持在 `from scanlib...` 之前，pyc 防护不受影响。
+- **子进程输出按 UTF-8 解码**：`tests/test_v059_hardening.py`、`tests/test_scan.py` 的 `subprocess.run(..., text=True)` 补 `encoding="utf-8", errors="replace"`。Windows runner 的默认代码页是 cp1252，子进程回显中文时会抛 `UnicodeDecodeError`（CI 日志里那条 charmap 错误），测试虽然判 ok，但输出丢失。
+- **工作流结构**：lint 拆成独立 job（ubuntu + 3.12），不再污染三个测试 job；`push` 新增 `tags: ["v*"]` 触发——打 tag 的那次提交以前**从不跑 CI**，等于「已发布」从未被验证过。
+- **新增 `tools/preflight.py`**：把 CI 每一步搬到本地，缺 ruff 直接判红。这条是为了堵流程漏洞：之前每一轮我本地只跑 `unittest` 就宣称“全绿”，而从没跑过 lint，所以 CI 连红五轮没人发现。
+
 ### Known limits
 - 「摘录信任边界」只做到**整段声明**，未做句子级标记（如在每条摘录前加 `[不可信]` 前缀）。日志正文仍会以原样文本出现在表格单元格与引用块中，读者仍需自行判断。
 - 总账里的「通过」含义是「规则已执行且未达触发条件」，不是「该项行为不存在」；阈值可被 `--config` 调高到让规则永不触发，此时它仍计入「通过」。

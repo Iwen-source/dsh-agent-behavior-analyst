@@ -61,6 +61,8 @@ class TestV059Hardening(unittest.TestCase):
                 [sys.executable, entry, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 check=False,
             )
@@ -70,6 +72,8 @@ class TestV059Hardening(unittest.TestCase):
                 [sys.executable, entry, log_path, "--out", out_md],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 check=False,
             )

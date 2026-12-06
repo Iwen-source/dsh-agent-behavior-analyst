@@ -23,8 +23,7 @@ import json
 import re
 from collections import Counter, defaultdict
 
-from .model import (KEEP_TEXT_CHARS, TYPE_KEYS, event_meta, fingerprint, norm_error,
-                    text_of_content)
+from .model import KEEP_TEXT_CHARS, TYPE_KEYS, event_meta, fingerprint, norm_error, text_of_content
 from .redact import clip, redact, redact_credentials
 from .rules import DEFAULTS
 

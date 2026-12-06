@@ -11,10 +11,10 @@ point at ``scripts/dsh_log_scan.py`` directly.  All logic lives in
 """
 
 import sys
-
-sys.dont_write_bytecode = True
-
 from pathlib import Path
+
+# 关键顺序：这一行必须在 `from scanlib...` 之前执行，否则安装目录会被写入 __pycache__。
+sys.dont_write_bytecode = True
 
 MIN_PYTHON = (3, 9)
 

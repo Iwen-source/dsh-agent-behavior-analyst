@@ -346,15 +346,24 @@ dsh-agent-behavior-analyst/
 
 ## 开发与测试
 
+提交前**必须**跑一遍 preflight——它把 CI 的每一步（单测、编译、样例、ruff）都搬到本地，缺 ruff 直接判红，不许用“测试通过”冒充“可以发布”：
+
 ```bash
-# 运行全部 203 条回归测试（纯标准库 unittest 或 pytest 均可）
+python -B tools/preflight.py          # 全部门禁（含 py3.9 / py3.10 矩阵，需要 uv）
+python -B tools/preflight.py --quick  # 只跑当前解释器
+```
+
+单独跑某一步：
+
+```bash
+# 运行全部 229 条回归测试（纯标准库 unittest 或 pytest 均可）
 python -B -m unittest discover -s tests -v
 pytest tests/ -q
 
 # 样例自检与静态检查
 python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl --check
 python -W error::SyntaxWarning -m compileall -q skills/dsh-agent-behavior-analyst/scripts
-python -m ruff check .                   # 需要先安装 ruff，配置在 pyproject.toml
+python -m ruff check .                   # CI 固定 ruff==0.17.6，配置在 pyproject.toml；本机不装就等于没验
 
 # 在 Python 3.9 上实跑全量验证
 uv python install 3.9

@@ -1837,7 +1837,8 @@ class GoldenFixtureTests(unittest.TestCase):
             if not (ROOT / ".git").exists():
                 self.skipTest("不是 git 工作区，无法判断跟踪状态")
             tracked = subprocess.run(["git", "ls-files", "--error-unmatch", str(real)],
-                                     cwd=str(ROOT), capture_output=True, text=True)
+                                     cwd=str(ROOT), capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace")
             self.assertNotEqual(tracked.returncode, 0,
                                 "真实 prompt 文件被 git 跟踪了，禁止提交")
 
