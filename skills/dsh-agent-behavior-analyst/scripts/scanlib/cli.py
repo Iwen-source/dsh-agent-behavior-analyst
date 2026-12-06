@@ -23,7 +23,7 @@ from .dsh import DshAnalyser
 from .generic import analyse_generic
 from .model import EventInputLimitError, event_meta, iter_events
 from .reader import ReaderError, open_text
-from .redact import redact, redact_str
+from .redact import redact, redact_credentials, redact_str
 from .render import human_bytes, render_json, render_markdown, table
 from .rules import DEFAULTS, evaluate
 
@@ -95,7 +95,7 @@ def resolve_dir_source(path):
 
 
 def scan(src, top=12, thresholds=None, children=None, link=False, *,
-         mask_credentials=False, allow_external_decompressors=False):
+         mask_credentials=True, allow_external_decompressors=False):
     """Analyse one source. Returns (report, evaluation, meta)."""
     link_source = src
     if src != "-" and Path(src).is_dir():
@@ -174,6 +174,10 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *,
     meta["elapsed_s"] = round(time.time() - started, 3)
     meta["generated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     meta["top"] = top
+    if mask_credentials:
+        report, evaluation, meta = redact(
+            (report, evaluation, meta), clean_text=redact_credentials
+        )
     return report, evaluation, meta
 
 
@@ -558,6 +562,7 @@ def _need_number(key, value):
 def load_config(path):
     if not path:
         return {}
+    _reader.reject_windows_ads_path(path)
     try:
         with open(path, "rb") as handle:
             raw = handle.read(CONFIG_LIMIT + 1)

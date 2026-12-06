@@ -900,5 +900,105 @@ class TestD20BidiAndZeroWidthFiltering(unittest.TestCase):
         self.assertIn("okevil", md)
 
 
+class TestD22ScanDefaultRedactionAndConfigAds(unittest.TestCase):
+    """D-22 (SEC-11): cli.scan() masks credentials by default and cli.load_config() rejects ADS."""
+
+    SK_SECRET = "sk-proj-TestSecretKey1234567890abcdef"
+    AKIA_SECRET = "AKIAIOSFODNN7EXAMPLE"
+    JWT_SECRET = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+
+    def _assert_no_secrets(self, payload):
+        dumped = json.dumps(payload, ensure_ascii=False, default=str)
+        self.assertNotIn(self.SK_SECRET, dumped)
+        self.assertNotIn(self.AKIA_SECRET, dumped)
+        self.assertNotIn(self.JWT_SECRET, dumped)
+
+    def test_scan_default_redacts_dsh_jsonl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "dsh_secret.jsonl"
+            events = [
+                {"type": "session", "version": 4, "id": "sess-sec", "createdAt": 1796484000000},
+                {"type": "turn/start", "seq": 1, "time": 1796484001000, "data": {"turn": 1}},
+                {
+                    "type": "user/message",
+                    "seq": 2,
+                    "time": 1796484001100,
+                    "data": {
+                        "role": "user",
+                        "content": f"use {self.SK_SECRET} and {self.AKIA_SECRET} and {self.JWT_SECRET}",
+                    },
+                },
+                {
+                    "type": "tool/call",
+                    "seq": 3,
+                    "time": 1796484001200,
+                    "data": {
+                        "callId": "c1",
+                        "name": "bash",
+                        "arguments": json.dumps({"cmd": f"curl -H 'Authorization: Bearer {self.JWT_SECRET}'"}),
+                    },
+                },
+                {
+                    "type": "tool/result",
+                    "seq": 4,
+                    "time": 1796484001300,
+                    "data": {
+                        "message": {
+                            "toolCallId": "c1",
+                            "isError": True,
+                            "content": f"failed with {self.SK_SECRET} and {self.AKIA_SECRET}",
+                        }
+                    },
+                },
+                {"type": "turn/end", "seq": 5, "time": 1796484002000, "data": {"turn": 1, "reason": {"type": "completed"}}},
+            ]
+            log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            report, evaluation, meta = cli.scan(str(log))
+            self._assert_no_secrets((report, evaluation, meta))
+
+    def test_scan_default_redacts_generic_jsonl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "generic_secret.jsonl"
+            records = [
+                {"role": "user", "content": f"key={self.SK_SECRET} aws={self.AKIA_SECRET}"},
+                {
+                    "tool": "http_get",
+                    "args": {"token": self.JWT_SECRET, "key": self.SK_SECRET},
+                    "error": f"unauthorized: {self.AKIA_SECRET} / {self.JWT_SECRET}",
+                },
+            ]
+            log.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            report, evaluation, meta = cli.scan(str(log))
+            self.assertEqual(report["format"], "generic")
+            self._assert_no_secrets((report, evaluation, meta))
+
+    def test_scan_default_redacts_plain_text_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "plain_secret.log"
+            log.write_text(
+                f"ERROR auth failed key={self.SK_SECRET}\n"
+                f"WARN aws={self.AKIA_SECRET}\n"
+                f"ERROR jwt={self.JWT_SECRET}\n",
+                encoding="utf-8",
+            )
+            report, evaluation, meta = cli.scan(str(log))
+            self.assertEqual(report["format"], "generic")
+            self._assert_no_secrets((report, evaluation, meta))
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS ADS only applies on Windows")
+    def test_load_config_rejects_windows_ads_path_directly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.json"
+            cfg.write_text("{}", encoding="utf-8")
+            ads_cfg = str(cfg) + ":evil"
+            with self.assertRaises(cli.ReaderError) as ctx:
+                cli.load_config(ads_cfg)
+            self.assertIn("ADS", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
