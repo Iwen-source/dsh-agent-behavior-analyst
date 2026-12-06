@@ -179,9 +179,8 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *,
 def mask_paths(text):
     """把文本里的绝对路径整体替换成 <path>，用于确实要对外分享的报告。
 
-    报告里的路径通常包在反引号里（表格单元格、证据锚点），也可能裸在句子里。
-    先保护 scheme://host URL，再处理反引号内的路径与不带空格的裸路径——
-    带空格的 Windows 路径只能靠反引号识别，这也是报告模板坚持给路径加反引号的原因。
+    先保护非 file:// 的 scheme://host URL，再处理引号内路径、file:// URL、
+    Windows 盘符路径（含未加引号空格目录）、UNC 路径及常见 POSIX 绝对路径。
     """
     urls = []
 
@@ -195,15 +194,37 @@ def mask_paths(text):
 
     def _quoted(match):
         inner = match.group(2)
-        if re.match(r"(?:[A-Za-z]:[\\/]|\\\\|/)", inner):
+        if re.match(r"(?i)(?:file://|[A-Za-z]:[\\/]|\\\\|/)", inner):
             return "<path>"
         return match.group(0)
 
     text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`;,|)<>\]]+", _stash_url, text)
     text = re.sub(r"""(?P<quote>[`"'])([^`"'\n]+)(?P=quote)""", _quoted, text)
-    text = re.sub(r"[A-Za-z]:[\\/][^\s\"'`;,|)]+", "<path>", text)
-    text = re.sub(r"\\\\[^\s\"'`;,|)]+", "<path>", text)
-    text = re.sub(r"/(?:home|Users|mnt|opt|srv|var|tmp)/[^\s\"'`;,|)]+", "<path>", text)
+    text = re.sub(
+        r"(?i)\bfile://(?:/?[A-Za-z]:[\\/](?:[^\s\\/\"'`;,|)<>\x00:]+(?: [^\s\\/\"'`;,|)<>\x00:]+)*[\\/])*[^\s\"'`;,|)<>\x00\]]*|[^\s\"'`;,|)<>\x00\]]+)",
+        "<path>",
+        text,
+    )
+    text = re.sub(
+        r"(?<![A-Za-z0-9_])[A-Za-z]:\\(?:[^\s\\\"'`;,|)<>\x00:]+(?: [^\s\\\"'`;,|)<>\x00:]+)*\\)*[^\s\"'`;,|)<>\x00]*",
+        "<path>",
+        text,
+    )
+    text = re.sub(
+        r"(?<![A-Za-z0-9_])[A-Za-z]:/(?:[^\s\\/\"'`;,|)<>\x00:]+(?: [^\s\\/\"'`;,|)<>\x00:]+){0,4}/)*[^\s\"'`;,|)<>\x00]+",
+        "<path>",
+        text,
+    )
+    text = re.sub(
+        r"\\\\[^\s\\/\"'`;,|)<>\x00]+(?:\\(?:[^\s\\\"'`;,|)<>\x00:]+(?: [^\s\\\"'`;,|)<>\x00:]+)*\\)*[^\s\"'`;,|)<>\x00]*)?",
+        "<path>",
+        text,
+    )
+    text = re.sub(
+        r"(?<![A-Za-z0-9_./:-])/(?:home|Users|Volumes|etc|root|mnt|opt|srv|var|tmp|usr|private|Library|Applications|System|proc|sys|run)/[^\s\"'`;,|)<>\x00]+",
+        "<path>",
+        text,
+    )
     for index, url in enumerate(urls):
         text = text.replace("\x00__URL_%d__\x00" % index, url)
     return text
@@ -753,7 +774,7 @@ def main(argv=None):
 
     def clean_report_text(text):
         # A structured field that starts with a path may contain Windows spaces.
-        if args.redact_paths and re.match(r"(?:[A-Za-z]:[\\/]|\\\\|/)", text):
+        if args.redact_paths and re.match(r"(?i)(?:file://|[A-Za-z]:[\\/]|\\\\|/)", text):
             return "<path>"
         return clean_text(text)
 

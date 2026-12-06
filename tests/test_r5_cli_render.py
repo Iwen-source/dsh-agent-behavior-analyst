@@ -534,5 +534,59 @@ class TestD11JsonNoTimestamp(unittest.TestCase):
         self.assertIn("elapsed_s", parsed["meta"])
 
 
+class TestD13MaskPaths(unittest.TestCase):
+    """D-13 (CORE-07 / SEC-10): mask_paths handles spaces, file:// URLs, and POSIX system paths."""
+
+    def test_unquoted_windows_paths_with_spaces(self):
+        self.assertEqual(
+            cli.mask_paths(r"failed to open C:\Program Files\Secret Corp\key.pem now"),
+            "failed to open <path> now",
+        )
+        self.assertEqual(
+            cli.mask_paths(r"打开 D:\My Secret Folder\report.txt 查看结果"),
+            "打开 <path> 查看结果",
+        )
+        self.assertEqual(
+            cli.mask_paths(r"copy C:\Program Files\a.txt to D:\My Docs\b.txt"),
+            "copy <path> to <path>",
+        )
+        self.assertEqual(
+            cli.mask_paths("open C:/Program Files/Secret Corp/key.pem now"),
+            "open <path> now",
+        )
+
+    def test_file_url_replaced_whole_without_mangling(self):
+        self.assertEqual(
+            cli.mask_paths("see file:///C:/Users/alice/secret.txt"),
+            "see <path>",
+        )
+        self.assertEqual(
+            cli.mask_paths("see file:///etc/nginx/secret.conf"),
+            "see <path>",
+        )
+        self.assertEqual(
+            cli.mask_paths("see `file:///C:/My Folder/secret.txt`"),
+            "see <path>",
+        )
+        self.assertNotIn("fil<path>", cli.mask_paths("see file:///C:/Users/alice/secret.txt"))
+
+    def test_posix_system_paths_masked_while_http_urls_preserved(self):
+        self.assertEqual(cli.mask_paths("cannot read /etc/nginx/secret.conf"), "cannot read <path>")
+        self.assertEqual(cli.mask_paths("cannot read /root/.aws/credentials"), "cannot read <path>")
+        self.assertEqual(cli.mask_paths("cannot read /Volumes/CompanyBackup/db.sql"), "cannot read <path>")
+        self.assertEqual(cli.mask_paths(r"read \\fileserver01\finance\q4.xlsx"), "read <path>")
+        self.assertEqual(cli.mask_paths(r"read \\fileserver01\Shared Docs\q4.xlsx"), "read <path>")
+        # Non-file URLs stay intact
+        self.assertEqual(
+            cli.mask_paths("see https://example.com/etc/config and /etc/shadow"),
+            "see https://example.com/etc/config and <path>",
+        )
+        # Adjacent forward-slash Windows + POSIX paths remain distinct
+        self.assertEqual(
+            cli.mask_paths("`D:\\a b\\c.txt` 与 C:/tmp/x.log 与 /home/dev/y.py"),
+            "<path> 与 <path> 与 <path>",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
