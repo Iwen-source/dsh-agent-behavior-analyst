@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, suppress
@@ -380,10 +381,13 @@ def open_text(src: str, *, allow_external_decompressors: bool = False):
 
     if path.suffix.lower() in (".gz", ".gzip"):
         deadline = time.monotonic() + DECOMPRESS_TIMEOUT_SECONDS
-        with open(path, "rb") as source:
-            compressed = _LimitedStream(source, MAX_INFLATE_BYTES, deadline=deadline)
-            with gzip.GzipFile(fileobj=compressed) as decoder:
-                raw = _read_limited(decoder, MAX_INFLATE_BYTES, output=True, deadline=deadline)
+        try:
+            with open(path, "rb") as source:
+                compressed = _LimitedStream(source, MAX_INFLATE_BYTES, deadline=deadline)
+                with gzip.GzipFile(fileobj=compressed) as decoder:
+                    raw = _read_limited(decoder, MAX_INFLATE_BYTES, output=True, deadline=deadline)
+        except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
+            raise ReaderError("gzip 文件损坏或截断，无法解压。") from exc
         handle, enc = _decoded_stream(raw)
         del raw
         yield handle, {"source": str(path), "mode": "gzip", "decoder": enc}
