@@ -15,7 +15,7 @@ SCRIPTS_DIR = os.path.join(REPO_ROOT, "skills", "dsh-agent-behavior-analyst", "s
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
-from scanlib import cli, render  # noqa: E402
+from scanlib import cli, render
 
 
 def _write_session(path, compress_payloads):

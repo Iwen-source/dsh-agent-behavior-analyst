@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL_DIR = ROOT / "skills" / "dsh-agent-behavior-analyst"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
-import scanlib  # noqa: E402
-from scanlib import cli  # noqa: E402
+import scanlib
+from scanlib import cli
 
 
 def _write_jsonl(path, records):

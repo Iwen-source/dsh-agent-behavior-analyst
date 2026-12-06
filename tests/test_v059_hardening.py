@@ -12,8 +12,8 @@ SCRIPTS_DIR = os.path.join(REPO_ROOT, "skills", "dsh-agent-behavior-analyst", "s
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
-from scanlib import __version__, cli, render  # noqa: E402
-from scanlib.model import KEEP_TEXT_CHARS  # noqa: E402
+from scanlib import __version__, cli, render
+from scanlib.model import KEEP_TEXT_CHARS
 
 
 class TestV059Hardening(unittest.TestCase):
