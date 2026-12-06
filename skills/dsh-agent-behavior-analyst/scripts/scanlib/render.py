@@ -17,10 +17,13 @@ WIDE = re.compile(r"[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-
 
 # Escape report values without changing the Markdown used by the renderer itself.
 _MARKDOWN_CONTROL = re.compile(r"[<>&`*~|]|(?<!\w)_|_(?!\w)|(?<=\])[\[(]")
+# Strip BiDi direction override/isolate controls and zero-width characters (Trojan Source).
+_INVISIBLE_AND_BIDI = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
 
 
 def _markdown_text(value):
     line = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", " ".join(str(value).splitlines()))
+    line = _INVISIBLE_AND_BIDI.sub("", line)
     return _MARKDOWN_CONTROL.sub(lambda match: "&#%d;" % ord(match[0]), line)
 
 

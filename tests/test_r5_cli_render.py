@@ -830,5 +830,75 @@ class TestD21WindowsAdsPolicy(unittest.TestCase):
             self.assertIn("[PATH_POLICY]", err_cfg)
 
 
+class TestD20BidiAndZeroWidthFiltering(unittest.TestCase):
+    """D-20 (SEC-07): _markdown_text() strips BiDi override/isolate and zero-width characters."""
+
+    BIDI_AND_ZW_CHARS = (
+        "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",  # BiDi embeddings/overrides
+        "\u2066", "\u2067", "\u2068", "\u2069",            # BiDi isolates
+        "\u200e", "\u200f", "\u061c",                      # LRM, RLM, ALM
+        "\u200b", "\u200c", "\u200d", "\ufeff", "\u2060",  # Zero-width & BOM/WJ
+    )
+
+    def test_markdown_text_strips_all_bidi_and_zero_width_chars(self):
+        payload = "safe_" + "".join(self.BIDI_AND_ZW_CHARS) + "text"
+        cleaned = render._markdown_text(payload)
+        self.assertEqual(cleaned, "safe_text")
+        for ch in self.BIDI_AND_ZW_CHARS:
+            self.assertNotIn(ch, cleaned)
+
+    def test_markdown_text_blocks_zero_width_split_markdown_link(self):
+        # Zero-width char between ] and ( must not bypass Markdown link escaping.
+        cleaned = render._markdown_text("[click]\u200b(https://evil.example)")
+        self.assertNotIn("\u200b", cleaned)
+        self.assertEqual(cleaned, "[click]&#40;https://evil.example)")
+
+    def test_render_markdown_removes_trojan_source_across_report_fields(self):
+        trojan = "ok\u202e\u2066evil\u2069\u200b\ufeff\u061c"
+        rep = {
+            "format": "dsh-v4",
+            "session": {"id": trojan, "created_at": 1796484000000},
+            "model": {"name": trojan, "context_window": 128000},
+            "counts": {
+                "events": 2, "tool_calls": 1, "tool_errors": 0, "error_pct": 0.0,
+                "turns": 1, "steps": 1, "llm_calls": 1, "result_bytes_p95": 10,
+                "user_messages": 1, "injected_messages": 0, "agent_messages": 0,
+                "attachment_messages": 0, "notice_messages": 0, "waiting_gaps": 0,
+            },
+            "ptc": {"calls": 0, "roots": 0, "tools": []},
+            "tools": [{"name": trojan, "calls": 1, "errors": 0, "error_pct": 0.0, "paired": 1}],
+            "tools_all": [{"name": trojan, "calls": 1, "errors": 0, "error_pct": 0.0, "paired": 1}],
+            "loops": [], "usage": {}, "turns": [], "turn_reasons": {trojan: 1},
+            "compactions": [], "approvals": [], "retries": [], "jobs": [],
+            "subagents": [], "delegation": {"link_note": trojan}, "delegation_calls": [],
+            "users": [{"line": 1, "turn": 1, "kind": "user", "chars": len(trojan), "text": trojan}],
+            "constraints": [{"line": 1, "source": "user", "text": trojan}],
+            "serial": {
+                "longest_readonly_window": {}, "readonly_windows": 0,
+                "one_call_steps": 0, "serial_runs": 0, "examples": [],
+            },
+            "error_clusters": [], "signals": [], "event_types": [],
+            "adequacy": {"verdict": "sufficient", "reasons": []}, "integrity": {},
+        }
+        evaluation = {
+            "findings": [{
+                "id": "R1", "severity": "high", "dimension": "d1",
+                "title": trojan, "detail": trojan,
+                "root_cause": {"text": trojan, "confidence": "E1", "hypothesis": False},
+                "impact": trojan,
+                "evidence": [{"anchor": "L1", "quote": trojan}],
+                "patch": {"kind": "prompt", "text": trojan},
+                "verify": trojan,
+            }],
+            "skipped": [],
+            "summary": {"evaluated": 1, "passed": 0},
+        }
+        meta = {"path": trojan, "bytes": 10, "syntax": "jsonl", "decoder": "utf-8", "top": 12}
+        md = render.render_markdown(rep, evaluation, meta, no_timestamp=True)
+        for ch in self.BIDI_AND_ZW_CHARS:
+            self.assertNotIn(ch, md)
+        self.assertIn("okevil", md)
+
+
 if __name__ == "__main__":
     unittest.main()
