@@ -2,7 +2,6 @@
 
 import gc
 import gzip
-import io
 import os
 import subprocess
 import sys
@@ -10,13 +9,13 @@ import tempfile
 import tracemalloc
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "dsh-agent-behavior-analyst" / "scripts"
 CLI = SCRIPTS / "dsh_log_scan.py"
 sys.path.insert(0, str(SCRIPTS))
 
 from scanlib import reader, redact
-from unittest.mock import patch
 
 
 def _run_cli(*args):
