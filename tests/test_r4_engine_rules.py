@@ -442,5 +442,70 @@ class TestD35UnslicedReportListsAndCompressCase(unittest.TestCase):
         self.assertTrue(rep["compactions"][0].get("via_tool"))
 
 
+class TestD15MutuallyExclusiveMessageCounts(unittest.TestCase):
+    """D-15: user/injected/agent/attachment/notice counts must be mutually exclusive."""
+
+    def test_five_user_message_kinds_are_mutually_exclusive_and_sum_to_total(self):
+        injected_text = "<system-reminder>runtime context</system-reminder>"
+        events = [
+            {"type": "session", "version": 4, "id": "d15-all", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            {"type": "user/message", "seq": 2, "time": BASE + 1100,
+             "data": {"source": {"kind": "user"}, "content": "请帮我分析这份日志"}},
+            {"type": "user/message", "seq": 3, "time": BASE + 1200,
+             "data": {"content": injected_text}},
+            {"type": "user/message", "seq": 4, "time": BASE + 1300,
+             "data": {"content": "Agent worker-1 sent a message: done"}},
+            {"type": "user/message", "seq": 5, "time": BASE + 1400,
+             "data": {"content": "<path>C:/tmp/a.png</path><type>image/png</type>"}},
+            {"type": "user/message", "seq": 6, "time": BASE + 1500,
+             "data": {"content": "[model changed: assistant turns above used gpt-6.2]"}},
+            {"type": "turn/end", "seq": 7, "time": BASE + 2000,
+             "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        ]
+        analyser = dsh.DshAnalyser()
+        for idx, ev in enumerate(events, 1):
+            ev["_line"] = idx
+            analyser.feed(ev)
+        rep = analyser.report()
+        c = rep["counts"]
+        self.assertEqual(c["user_messages"], 1)
+        self.assertEqual(c["injected_messages"], 1)
+        self.assertEqual(c["agent_messages"], 1)
+        self.assertEqual(c["attachment_messages"], 1)
+        self.assertEqual(c["notice_messages"], 1)
+        total = (c["user_messages"] + c["injected_messages"] + c["agent_messages"]
+                 + c["attachment_messages"] + c["notice_messages"])
+        self.assertEqual(total, rep["user_count"])
+        self.assertEqual(total, 5)
+        self.assertEqual(rep["injected_chars"], len(injected_text))
+
+    def test_attachment_and_notice_not_double_counted_as_injected(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d15-j4", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            {"type": "user/message", "seq": 2, "time": BASE + 1100,
+             "data": {"content": "帮我看下这个附件"}},
+            {"type": "user/message", "seq": 3, "time": BASE + 1200,
+             "data": {"content": "<path>/tmp/doc.pdf</path><type>application/pdf</type>"}},
+            {"type": "user/message", "seq": 4, "time": BASE + 1300,
+             "data": {"content": "[working directory: /tmp]"}},
+            {"type": "turn/end", "seq": 5, "time": BASE + 2000,
+             "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        ]
+        analyser = dsh.DshAnalyser()
+        for idx, ev in enumerate(events, 1):
+            ev["_line"] = idx
+            analyser.feed(ev)
+        rep = analyser.report()
+        c = rep["counts"]
+        self.assertEqual(c["user_messages"], 1)
+        self.assertEqual(c["injected_messages"], 0)
+        self.assertEqual(c["agent_messages"], 0)
+        self.assertEqual(c["attachment_messages"], 1)
+        self.assertEqual(c["notice_messages"], 1)
+        self.assertEqual(rep["injected_chars"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

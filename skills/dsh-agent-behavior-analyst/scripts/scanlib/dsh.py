@@ -1065,10 +1065,10 @@ class DshAnalyser:
                 "result_bytes_median": _median(sizes), "result_bytes_p95": _p95(sizes),
                 "system_prompt_chars": self._sys_prompt_chars,
                 "user_messages": self.user_kinds.get("user", 0),
-                "injected_messages": sum(v for k, v in self.user_kinds.items()
-                                      if k not in ("user", "agent")),
+                "injected_messages": self.user_kinds.get("injected", 0),
                 "agent_messages": self.user_kinds.get("agent", 0),
                 "attachment_messages": self.user_kinds.get("attachment", 0),
+                "notice_messages": self.user_kinds.get("notice", 0),
                 "waiting_gaps": sum(1 for gap in self.gaps if gap.get("waiting")),
             },
             "event_types": [{"type": k, "count": v} for k, v in types.most_common()],
