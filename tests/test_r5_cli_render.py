@@ -752,5 +752,40 @@ class TestD35ToolsExposureAndTopSlicing(unittest.TestCase):
         self.assertIn("共 4 条，仅显示前 2 条", clusters_body)
 
 
+class TestD15UsersNoticeCount(unittest.TestCase):
+    """D-15 (CORE-09): §13 _users() displays notice_messages cleanly and compatibly."""
+
+    def test_users_displays_mutually_exclusive_notice_messages(self):
+        rep = {
+            "users": [
+                {"line": 1, "turn": 1, "kind": "user", "chars": 5, "text": "hello"},
+                {"line": 2, "turn": 1, "kind": "attachment", "chars": 10, "text": "<path>a.png"},
+                {"line": 3, "turn": 1, "kind": "notice", "chars": 8, "text": "notice 1"},
+            ],
+            "counts": {
+                "user_messages": 1,
+                "injected_messages": 0,
+                "agent_messages": 0,
+                "attachment_messages": 1,
+                "notice_messages": 1,
+            },
+        }
+        body = render._users(rep, top=12)
+        self.assertIn("真实用户输入 1 条；系统注入 0 条、代理消息 0 条、附件 1 条、通知 1 条已单独归类", body)
+
+    def test_users_defaults_notice_messages_to_zero_when_absent(self):
+        rep = {
+            "users": [{"line": 1, "turn": 1, "kind": "user", "chars": 5, "text": "hello"}],
+            "counts": {
+                "user_messages": 1,
+                "injected_messages": 0,
+                "agent_messages": 0,
+                "attachment_messages": 0,
+            },
+        }
+        body = render._users(rep, top=12)
+        self.assertIn("通知 0 条已单独归类", body)
+
+
 if __name__ == "__main__":
     unittest.main()

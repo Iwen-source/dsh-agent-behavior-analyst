@@ -456,10 +456,11 @@ def _users(rep, top=None):
     if top is not None:
         body += _more(len(users), top)
     counts = rep["counts"]
-    body += ("\n\n> 真实用户输入 %d 条；系统注入 %d 条、代理消息 %d 条、附件 %d 条已单独归类，"
+    body += ("\n\n> 真实用户输入 %d 条；系统注入 %d 条、代理消息 %d 条、附件 %d 条、通知 %d 条已单独归类，"
              "不参与\"用户意图/重复交代\"判断。附件行只是图片/文件元数据，不是指令。"
              % (counts.get("user_messages", 0), counts.get("injected_messages", 0),
-                counts.get("agent_messages", 0), counts.get("attachment_messages", 0)))
+                counts.get("agent_messages", 0), counts.get("attachment_messages", 0),
+                counts.get("notice_messages", 0)))
     truncated = [item for item in users if item["chars"] > KEEP_TEXT_CHARS]
     if truncated:
         body += ("\n\n> 字数为原文实测长度；其中 %d 条超过 %d 字符，正文只保留前 %d 字符用于摘录（记 †），"
