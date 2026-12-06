@@ -141,6 +141,46 @@ def decode_bytes(raw: bytes):
         return replaced, "utf-8/replace"
 
 
+ZSTD_CORRUPT_MESSAGE = "zstd 文件损坏或截断，无法解压。"
+
+
+def _verify_zstd_frames_complete(dctx, raw: bytes, *, deadline=None) -> bool:
+    """Confirm every zstd frame in ``raw`` reaches its end-of-frame marker.
+
+    ``zstandard.ZstdDecompressor.stream_reader`` silently returns EOF when a
+    stream is truncated mid-frame. Walking frames with ``decompressobj`` checks
+    ``eof`` without retaining decompressed output.
+    """
+    if not raw or not hasattr(dctx, "decompressobj"):
+        return True
+    view = memoryview(raw)
+    pos = 0
+    total = len(view)
+    step = 1024
+    while pos < total:
+        if deadline is not None:
+            _time_left(deadline)
+        frame_start = pos
+        dobj = dctx.decompressobj()
+        if not isinstance(getattr(dobj, "eof", None), bool):
+            return True  # Mocked decompressor in unit tests.
+        while pos < total and not dobj.eof:
+            if deadline is not None:
+                _time_left(deadline)
+            end = min(pos + step, total)
+            chunk = bytes(view[pos:end])
+            pos = end
+            dobj.decompress(chunk)
+        if not dobj.eof:
+            return False
+        unused = dobj.unused_data
+        if unused:
+            pos -= len(unused)
+        if pos <= frame_start:
+            return False
+    return True
+
+
 def _zstd_via_zstandard(raw: bytes):
     try:
         import zstandard as zstd  # type: ignore
@@ -151,9 +191,12 @@ def _zstd_via_zstandard(raw: bytes):
         dctx = zstd.ZstdDecompressor()
         source = _LimitedStream(io.BytesIO(raw), MAX_INFLATE_BYTES // 2, deadline=deadline)
         with dctx.stream_reader(source, read_across_frames=True, closefd=False) as stream:
-            return _read_limited(stream, MAX_INFLATE_BYTES, output=True, deadline=deadline)
-    except zstd.ZstdError:
-        return None
+            out = _read_limited(stream, MAX_INFLATE_BYTES, output=True, deadline=deadline)
+        if not _verify_zstd_frames_complete(dctx, raw, deadline=deadline):
+            raise ReaderError(ZSTD_CORRUPT_MESSAGE)
+        return out
+    except zstd.ZstdError as exc:
+        raise ReaderError(ZSTD_CORRUPT_MESSAGE) from exc
 
 
 def _norm_path(path: Path) -> Path:
