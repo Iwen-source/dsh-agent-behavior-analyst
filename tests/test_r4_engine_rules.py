@@ -119,5 +119,115 @@ class TestD04RedactBeforeTruncate(unittest.TestCase):
         self.assertEqual(analyser.compactions["cmp1"]["summary_chars"], len(pem_13000))
 
 
+class TestD09TopDoesNotTruncateRuleInputs(unittest.TestCase):
+    """D-09: --top must not truncate lists consumed by rules or §13 user stats."""
+
+    def test_top_1_does_not_hide_r02_r09_r11_r16_or_break_user_chars(self):
+        long_req = "请严格按照接口契约输出完整的 JSON 格式报告并保留全部字段"
+        events = [
+            {"type": "session", "version": 4, "id": "d09-all", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            # 2 injected messages -> §13 char sum must match injected_chars even at top=1
+            {"type": "user/message", "seq": 2, "time": BASE + 1100,
+             "data": {"source": {"kind": "runtime-context"}, "content": "A" * 50}},
+            {"type": "user/message", "seq": 3, "time": BASE + 1200,
+             "data": {"source": {"kind": "runtime-context"}, "content": "B" * 70}},
+            # 3 repeated user messages -> 2 repeats -> R11 high (not downgraded at top=1)
+            {"type": "user/message", "seq": 4, "time": BASE + 1300,
+             "data": {"source": {"kind": "user"}, "content": long_req}},
+            {"type": "user/message", "seq": 5, "time": BASE + 1400,
+             "data": {"source": {"kind": "user"}, "content": long_req}},
+            {"type": "user/message", "seq": 6, "time": BASE + 1500,
+             "data": {"source": {"kind": "user"}, "content": long_req}},
+            # 3 retries -> R09 medium (must not disappear at top=1)
+            {"type": "llm/retry", "seq": 7, "time": BASE + 1600,
+             "data": {"turn": 1, "failure": {"code": "TRANSPORT", "message": "err1"}}},
+            {"type": "llm/retry", "seq": 8, "time": BASE + 1700,
+             "data": {"turn": 1, "failure": {"code": "TRANSPORT", "message": "err2"}}},
+            {"type": "llm/retry", "seq": 9, "time": BASE + 1800,
+             "data": {"turn": 1, "failure": {"code": "TRANSPORT", "message": "err3"}}},
+            # 2 approvals: allowed-once then rejected -> R05 must still have evidence at top=1
+            {"type": "approval/asked", "seq": 10, "time": BASE + 1900,
+             "data": {"id": "ap1", "toolName": "read", "callId": "c0", "reason": "ok"}},
+            {"type": "approval/decided", "seq": 11, "time": BASE + 2000,
+             "data": {"id": "ap1", "toolName": "read", "callId": "c0", "outcome": "allowed-once"}},
+            {"type": "approval/asked", "seq": 12, "time": BASE + 2100,
+             "data": {"id": "ap2", "toolName": "write", "callId": "c9", "reason": "deny"}},
+            {"type": "approval/decided", "seq": 13, "time": BASE + 2200,
+             "data": {"id": "ap2", "toolName": "write", "callId": "c9", "outcome": "rejected"}},
+        ]
+        seq = 14
+        ts = BASE + 3000
+        # 4 successful identical read calls (loop count=4 -> ranks 1st in loops)
+        for i in range(4):
+            events.append({"type": "tool/call", "seq": seq, "time": ts,
+                           "data": {"callId": f"ok{i}", "name": "read", "turn": 1, "step": i + 1,
+                                    "arguments": {"path": "a.txt"}}})
+            seq += 1
+            ts += 100
+            events.append({"type": "tool/result", "seq": seq, "time": ts,
+                           "data": {"message": {"toolCallId": f"ok{i}", "isError": False, "content": "ok"}}})
+            seq += 1
+            ts += 100
+        # 2 failed identical bash calls (loop count=2 -> ranks 2nd in loops; top=1 hid R02!)
+        for i in range(2):
+            events.append({"type": "tool/call", "seq": seq, "time": ts,
+                           "data": {"callId": f"fail{i}", "name": "bash", "turn": 1, "step": 10 + i,
+                                    "arguments": {"cmd": "false"}}})
+            seq += 1
+            ts += 100
+            events.append({"type": "tool/result", "seq": seq, "time": ts,
+                           "data": {"message": {"toolCallId": f"fail{i}", "isError": True, "content": "err"}}})
+            seq += 1
+            ts += 100
+        # 1 resume gap (>1h, ranks 1st in gaps) + 1 idle gap (400s, ranks 2nd -> top=1 hid R16!)
+        ts += 4_000_000
+        events.append({"type": "step/start", "seq": seq, "time": ts, "data": {"turn": 1, "step": 20}})
+        seq += 1
+        ts += 400_000
+        events.append({"type": "step/start", "seq": seq, "time": ts, "data": {"turn": 1, "step": 21}})
+        seq += 1
+        events.append({"type": "turn/end", "seq": seq, "time": ts + 1000,
+                       "data": {"turn": 1, "reason": {"kind": "completed"}}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d09_top1.jsonl", events)
+            rep12, ev12, _ = cli.scan(str(log), top=12)
+            rep1, ev1, _ = cli.scan(str(log), top=1)
+
+        by_id_12 = {f["id"]: f for f in ev12["findings"]}
+        by_id_1 = {f["id"]: f for f in ev1["findings"]}
+        for rid in ("R02", "R05", "R09", "R11", "R16"):
+            self.assertIn(rid, by_id_12, f"baseline missing {rid}")
+            self.assertIn(rid, by_id_1, f"top=1 dropped {rid}")
+            self.assertEqual(by_id_1[rid]["severity"], by_id_12[rid]["severity"], rid)
+        self.assertEqual(by_id_1["R11"]["severity"], "high")
+        self.assertTrue(by_id_1["R05"]["evidence"])
+        injected_sum = sum(u["chars"] for u in rep1["users"] if u["kind"] == "injected")
+        self.assertEqual(injected_sum, rep1["injected_chars"])
+
+    def test_top_2_does_not_hide_r14(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d09-r14", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+        ]
+        for i in range(3):
+            events.append({"type": "tool/call", "seq": 2 + i, "time": BASE + 1100 + i * 100,
+                           "data": {"callId": f"sp{i}", "name": "subagent", "turn": 1, "step": i + 1,
+                                    "arguments": {"prompt": "帮我看一下"}}})
+        events.append({"type": "turn/end", "seq": 10, "time": BASE + 2000,
+                       "data": {"turn": 1, "reason": {"kind": "completed"}}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d09_r14.jsonl", events)
+            _, ev12, _ = cli.scan(str(log), top=12)
+            _, ev2, _ = cli.scan(str(log), top=2)
+
+        ids12 = {f["id"] for f in ev12["findings"]}
+        ids2 = {f["id"] for f in ev2["findings"]}
+        self.assertIn("R14", ids12)
+        self.assertIn("R14", ids2)
+
+
 if __name__ == "__main__":
     unittest.main()
