@@ -82,6 +82,7 @@ for d in \
   "${CODEX_HOME:-$HOME/.codex}/skills/dsh-agent-behavior-analyst" \
   "$HOME/.workbuddy/skills/dsh-agent-behavior-analyst" \
   "$HOME/.gemini/config/skills/dsh-agent-behavior-analyst" \
+  "$HOME/.gemini/config/plugins/dsh-agent-behavior-analyst/skills/dsh-agent-behavior-analyst" \
   "$HOME/.gemini/antigravity/skills/dsh-agent-behavior-analyst" \
   "${DSH_HOME:-$HOME/.dsh}/skills/dsh-agent-behavior-analyst" \
   "$HOME/.dsh/skills/dsh-agent-behavior-analyst"; do
@@ -128,6 +129,7 @@ $SkillDir = @(
   (Join-Path $CodexHome "skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".workbuddy\skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".gemini\config\skills\dsh-agent-behavior-analyst"),
+  (Join-Path $HOME ".gemini\config\plugins\dsh-agent-behavior-analyst\skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".gemini\antigravity\skills\dsh-agent-behavior-analyst"),
   (Join-Path $DshHome "skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".dsh\skills\dsh-agent-behavior-analyst")
@@ -154,7 +156,7 @@ if (-not $PyExe) {
 定位 `$SCANNER` 与 `$PYTHON_BIN`（PowerShell 下用 `& $PyExe @PyArgs -B "$Scanner"`）后，使用以下五种入口（**统一加 `-B` 防止在插件安装目录生成 `__pycache__/*.pyc`**）：
 
 ```bash
-# a) 体检：哪个会话最值得复盘（按病灶分 = 失败 + 重试×2 + 中止×3 排序）
+# a) 体检：哪个会话最值得复盘（按病灶分 = (失败 + 重试×2 + 中止×3) ÷ max(20, min(calls, 200)) 排序）
 "$PYTHON_BIN" -B "$SCANNER" <sessions 目录> --list
 
 # b) 先验日志完整性，再决定信不信报告
@@ -205,7 +207,7 @@ cat log.txt | "$PYTHON_BIN" -B "$SCANNER" -
 扫描器的 `逐条诊断与策略` 由规则引擎生成，每条是：
 
 ```
-### R02 · high · 同参重复调用且全部失败
+### [R02][high] 同参重复调用且全部失败
 - 现象 / 证据（行号+脱敏摘录）/ 建议 / 验证 / 置信
 ```
 
@@ -216,7 +218,7 @@ cat log.txt | "$PYTHON_BIN" -B "$SCANNER" -
 | R01 | 工具失败率 ≥ 8%（≥15% 且样本 ≥20 次升 high） | 工具效率 |
 | R02 | 同参调用 ≥2 次且全部失败（≥3 次升 high） | 无效重试 |
 | R03 | 同一读取 ≥3 次且不是全失败 | 工具效率 |
-| R04 | 中止轮占比 ≥20%（≥10 轮才评） | 目标漂移 |
+| R04 | 中止轮占比 ≥20%（≥10 轮正常评级；<10 轮且中止 ≥2 次报 low） | 目标漂移 |
 | R05 | 审批被拒 ≥1 次 | 提示词失效 |
 | R06 | prompt 峰值占窗 ≥60%（≥85% 升 high） | 上下文健康 |
 | R07 | 压缩 ≥3 次，或摘要 <200 字 | 上下文健康 |
@@ -229,7 +231,7 @@ cat log.txt | "$PYTHON_BIN" -B "$SCANNER" -
 | R14 | 发起型委派缺目标/输出/验收（≥3 次委派才评） | 子代理 |
 | R15 | 工具返回 p95 ≥20000 字符 | 上下文健康 |
 | R16 | 静默 ≥5 分钟（轮次结束/审批后的等待不算） | 工具效率 |
-| R17 | 坏参数 / 缺配对 / 缺事件 | 数据质量 |
+| R17 | 坏行 / 坏参数 / 缺配对 / seq 回退 / 重复结果 | 数据质量 |
 | R18 | 事件 <20 或工具调用 <3 或没有完整轮次 | 数据质量 |
 | R19 | 压缩后的写入调用触及前置否定型约束，且日志有唯一配对的成功结果（E1，复核实际影响）；摘要里约束特征词保留率全 0（E3） | 上下文健康 |
 | R20 | 后段用户消息里首条的目标词**一条不剩**，且出现 ≥2 处显式纠偏（"不是我要的/跑偏了/不放行"）；用户说"这题不做了"算目标变更，跳过 | 目标漂移 |
@@ -402,7 +404,7 @@ cat log.txt | "$PYTHON_BIN" -B "$SCANNER" -
 | 文件 | 用途 |
 |---|---|
 | `scripts/dsh_log_scan.py` | 兼容入口（支持从任意 CWD 通过绝对/已解析路径直接运行，等价于在 `scripts/` 目录下 `python -B -m scanlib`） |
-| `scripts/scanlib/` | 扫描器实现：reader / adapters / model / dsh / generic / rules / render / cli |
+| `scripts/scanlib/` | 扫描器实现：reader / adapters / model / dsh / generic / rules / redact / render / cli |
 | `references/dsh-log-format.md` | DSH v4 事件与字段速查、解码坑、章节映射 |
 | `references/supported-formats.md` | DSH / Claude Code / Codex / WorkBuddy / Antigravity 五端日志路径与映射速查 |
 | `references/diagnosis-playbook.md` | 五维信号表、阈值、误判排除、优先级定级 |

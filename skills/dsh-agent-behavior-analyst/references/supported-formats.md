@@ -44,5 +44,5 @@
 7. `~/.claude/skills/dsh-agent-behavior-analyst`（Claude Code 全局）
 8. `~/.codex/skills/dsh-agent-behavior-analyst`（Codex 全局）
 9. `~/.workbuddy/skills/dsh-agent-behavior-analyst`（WorkBuddy 全局）
-10. `~/.gemini/config/skills/dsh-agent-behavior-analyst` / `~/.gemini/antigravity/skills/dsh-agent-behavior-analyst`（Antigravity 全局）
+10. `~/.gemini/config/skills/dsh-agent-behavior-analyst` / `~/.gemini/config/plugins/dsh-agent-behavior-analyst/skills/dsh-agent-behavior-analyst` / `~/.gemini/antigravity/skills/dsh-agent-behavior-analyst`（Antigravity 全局与原生插件）
 11. `~/.dsh/skills/dsh-agent-behavior-analyst`（DSH 全局）

@@ -20,25 +20,23 @@
 ```
 
 - 一个文件里是**很多个独立 zstd 帧首尾相接**，每帧压一段追加写的 JSONL。
-- `zstd -d` / 大多数流式解码器只解出第一帧就停（Node 的 `createZstdDecompress` 遇第二帧直接 `ZSTD_error_prefix_unknown`）。
-- 正确做法：按 magic `28 B5 2F FD` 切分，逐帧解压，再拼接。
+- 单帧流式解码器遇第二帧会提前停止或报错（如 Node 的 `createZstdDecompress` 报 `ZSTD_error_prefix_unknown`）；手工排查时不要误判为"文件损坏"。
+- 正确做法：使用支持跨帧读取的解码器（`read_across_frames=True`），或按 magic `28 B5 2F FD` 切分后逐帧解压拼接。
 
-三种可用解法（脚本按此顺序自动尝试）：
+扫描器默认**仅使用 Python `zstandard`**（不自动调用外部进程）；仅当显式传入 `--allow-external-decompressors` 时，才按序回退以下外部解压器（且可执行文件仅限受信系统目录，拒绝用户可写目录）：
 
 ```python
-# 1) zstandard（推荐）
+# 1) zstandard（默认且推荐）
 import zstandard as zstd
 data = zstd.ZstdDecompressor().stream_reader(f, read_across_frames=True).read()
 
-# 2) node:zlib（Node 18+，脚本内置切帧逻辑）
+# 2) node:zlib（需显式 --allow-external-decompressors，脚本内置切帧逻辑）
 #    读全量 → 找所有 magic 偏移 → 逐段 zstdDecompressSync → 拼接
 
-# 3) 命令行（zstd 或 7-Zip）
+# 3) 命令行（需显式 --allow-external-decompressors，zstd 或 7-Zip）
 zstd -d -c session.v4.jsonl.zstd > session.jsonl
 7z e -so session.v4.jsonl.zstd > session.jsonl
 ```
-
-> 别用 `zstd -d` 直接判"文件损坏"，它只是只解了第一帧。
 
 ## 3. 事件公共结构
 
@@ -164,7 +162,7 @@ total   = prompt + outputTokens
 | prompt 峰值 | 单次 `inputTokens + cacheReadTokens + cacheWriteTokens` 的最大值 | 只取 `inputTokens`（会低估数倍）；把 `totalTokens` 当 prompt（含输出） |
 | 上下文占用 | 峰值 prompt / `request/context.contextWindow` | 猜窗口大小（1M / 200K / 128K 都可能） |
 | 缓存命中率 | ΣcacheReadTokens / Σprompt | `cacheRead/inputTokens`（能算出 >100%） |
-| 压缩次数 | distinct `compactionId`（`compaction/start`） | 数 `compaction/summary`（可能重试多次） |
+| 压缩次数 | 协议式取 distinct `compactionId`（`compaction/start`）；工具式取 `tool/call` 中 `name=compress` 的有效摘要调用（`arguments.content`） | 数 `compaction/summary`（可能重试多次）或忽略工具式 `compress` |
 
 ## 6. 报告章节 ↔ 事件映射
 
@@ -179,7 +177,7 @@ total   = prompt + outputTokens
 | 无效重试与重复调用 | `tool/call` 指纹（`name + 规范化参数`） | 全失败/部分失败分开看 |
 | 上下文与缓存成本 | `assistant/message.usage` + `request/context.contextWindow` | prompt = input+cacheRead+cacheWrite |
 | 轮次与步骤 | `turn/start`、`turn/end.reason`、`step/start` | 轮次终止原因与单步工具数 |
-| 压缩与裁剪 | `compaction/*`、`compaction/prune` | 含压缩后约束复核（R19） |
+| 压缩与裁剪 | `compaction/*`、`compaction/prune` 及工具式 `tool/call(name=compress)` | 含压缩后约束复核（R19）与工具表次数对账 |
 | 审批与权限 | `approval/asked` + `approval/decided.outcome` | rejected 是硬信号 |
 | 模型重试与中断 | `llm/retry`、`assistant/attempt.stream[].chunk.reason` | error 尝试也要计 |
 | 后台任务 | `job/settled.status` | 只看 failed |
