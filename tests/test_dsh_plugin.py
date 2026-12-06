@@ -79,6 +79,20 @@ class DshPluginManifestTests(unittest.TestCase):
         self.assertRegex(pyproject, r'(?m)^license\s*=\s*"MIT"\s*$')
         self.assertNotIn("License :: OSI Approved", pyproject)
 
+    def test_verify_claims_script_passes(self):
+        done = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools" / "verify_claims.py")],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("manifest versions (6)", done.stdout)
+        self.assertIn("code hygiene", done.stdout)
+
 
 class DshPluginRuntimeTests(unittest.TestCase):
     def _run_node(self, script):

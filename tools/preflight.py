@@ -10,6 +10,7 @@ ruff。这个脚本把 CI 的每一步搬到本地，缺一样就算失败，不
     python -B tools/preflight.py --quick    # 跳过多版本，只跑当前解释器
 """
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -41,10 +42,20 @@ def _run(label, cmd, expect_text=None):
 def _ruff_cmd():
     if shutil.which("ruff"):
         return ["ruff"]
-    probe = subprocess.run([sys.executable, "-m", "ruff", "--version"], cwd=ROOT,
-                           capture_output=True, encoding="utf-8", errors="replace")
-    if probe.returncode == 0:
-        return [sys.executable, "-m", "ruff"]
+    candidates = [[sys.executable, "-m", "ruff"]]
+    if shutil.which("py"):
+        candidates.extend([
+            ["py", "-3.14", "-m", "ruff"],
+            ["py", "-3", "-m", "ruff"],
+        ])
+    for cmd in candidates:
+        try:
+            probe = subprocess.run(cmd + ["--version"], cwd=ROOT,
+                                   capture_output=True, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if probe.returncode == 0:
+            return cmd
     return None
 
 
@@ -61,15 +72,20 @@ def main(argv=None):
                         [sys.executable, "-W", "error::SyntaxWarning", "-m", "compileall", "-q",
                          "skills/dsh-agent-behavior-analyst/scripts"]))
     results.append(_run("sample --check", [sys.executable, "-B", SCAN, SAMPLE, "--check"]))
-    results.append(_run("sample md", [sys.executable, "-B", SCAN, SAMPLE, "--format", "md",
-                                      "--out", os.path.join(tempfile.gettempdir(), "preflight-sample.md")]))
+    sample_md = os.path.join(tempfile.gettempdir(), "preflight-sample.md")
+    try:
+        results.append(_run("sample md", [sys.executable, "-B", SCAN, SAMPLE, "--format", "md", "--out", sample_md]))
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(sample_md)
 
     with tempfile.TemporaryDirectory() as tmp:
         js = os.path.join(tmp, "sample.json")
         label, ok, out, _ = _run("sample json", [sys.executable, "-B", SCAN, SAMPLE,
                                                  "--format", "json", "--out", js])
         if ok:
-            data = json.load(open(js, encoding="utf-8"))
+            with open(js, encoding="utf-8") as fh:
+                data = json.load(fh)
             ok = data.get("schema") == "report/v3"
             out = "schema=%s events=%s" % (data.get("schema"), (data.get("report") or {}).get("counts", {}).get("events"))
         results.append((label, ok, out, out))
@@ -77,9 +93,9 @@ def main(argv=None):
     ruff = _ruff_cmd()
     if ruff is None:
         # 故意判失败：本地没有 ruff 时"绿"是假的，CI 会红。
-        results.append(("ruff check", False,
-                        "未安装 ruff（CI 固定 %s）。装：pip install ruff==%s" % (RUFF_VERSION, RUFF_VERSION),
-                        "未安装 ruff"))
+        hint = "当前解释器（%s）未安装 ruff（CI 固定 %s）。请运行：python -m pip install ruff==%s" % (
+            sys.executable, RUFF_VERSION, RUFF_VERSION)
+        results.append(("ruff check", False, hint, hint))
     else:
         results.append(_run("ruff check", ruff + ["check", ".", "--output-format", "concise"]))
 
