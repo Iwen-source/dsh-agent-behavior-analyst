@@ -704,5 +704,53 @@ class TestD16NoBytecodePollution(unittest.TestCase):
                     self.assertEqual(submodule_pycs, [], msg=f"{label} wrote submodule .pyc: {pycs}")
 
 
+class TestD35ToolsExposureAndTopSlicing(unittest.TestCase):
+    """D-35: _tools() computes exposure surface from tools_all and slices table + _more() by top."""
+
+    def test_tools_exposure_uses_tools_all_even_when_tools_presliced(self):
+        tools_all = [
+            {"name": "read", "calls": 4, "errors": 0, "error_pct": 0.0, "paired": 4},
+            {"name": "glob", "calls": 3, "errors": 3, "error_pct": 100.0, "paired": 3},
+            {"name": "bash", "calls": 2, "errors": 0, "error_pct": 0.0, "paired": 2},
+        ]
+        rep = {
+            "tools": tools_all[:1],
+            "tools_all": tools_all,
+            "ptc": {"calls": 0, "roots": 0, "tools": []},
+        }
+        body = render._tools(rep, top=1)
+        self.assertIn("**工具暴露面：3 个**", body)
+        self.assertIn("`read`、`glob`、`bash`", body)
+        self.assertNotIn("单一工具预设", body)
+        self.assertIn("共 3 个工具，仅显示前 1 个工具", body)
+        # Table rows sliced to top=1: only read row appears in table
+        table_lines = [line for line in body.splitlines() if line.startswith("| ")]
+        self.assertEqual(len(table_lines), 3)  # header + separator + 1 row
+
+    def test_attempt_errors_and_error_clusters_slice_and_show_more(self):
+        rep = {
+            "retries": [],
+            "attempt_errors": [
+                {"line": i, "kind": "stream", "message": "err-%d" % i}
+                for i in range(1, 5)
+            ],
+            "error_clusters": [
+                {"count": 5 - i, "error": "cluster-%d" % i}
+                for i in range(1, 5)
+            ],
+        }
+        retries_body = render._retries(rep, top=2)
+        self.assertIn("err-1", retries_body)
+        self.assertIn("err-2", retries_body)
+        self.assertNotIn("err-4", retries_body)
+        self.assertIn("共 4 条，仅显示前 2 条", retries_body)
+
+        clusters_body = render._clusters(rep, top=2)
+        self.assertIn("cluster-1", clusters_body)
+        self.assertIn("cluster-2", clusters_body)
+        self.assertNotIn("cluster-4", clusters_body)
+        self.assertIn("共 4 条，仅显示前 2 条", clusters_body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -226,7 +226,8 @@ def _more(total, shown, unit="条"):
 
 
 def _tools(rep, top):
-    names = [_markdown_text(stat["name"]) for stat in rep["tools"]]
+    all_tools = rep.get("tools_all") or rep["tools"]
+    names = [_markdown_text(stat["name"]) for stat in all_tools]
     if len(names) == 1:
         surface = ("**工具暴露面：1 个（`%s`）**。单一工具预设下，"
                    "\"连续同名调用\"\"单调用步骤占比高\"\"扇出偏低\"都是宿主暴露面的结构性结果，"
@@ -238,7 +239,7 @@ def _tools(rep, top):
     else:
         surface = "**工具暴露面：0 个**（本次日志无顶层工具调用）。"
     rows = [[stat["name"], stat["calls"], stat["errors"], "%s%%" % stat["error_pct"],
-             stat["paired"]] for stat in rep["tools"][:top]]
+             stat["paired"]] for stat in all_tools[:top]]
     body = table(["工具", "调用", "失败", "失败率", "有结果"], rows, ["l", "r", "r", "r", "r"])
     body = surface + "\n\n" + body
     if rep["ptc"]["calls"]:
@@ -246,7 +247,7 @@ def _tools(rep, top):
         body += table(["子工具", "次数", "失败"],
                       [[row["name"], row["calls"], row["errors"]] for row in rep["ptc"]["tools"]],
                       ["l", "r", "r"])
-    return body + _more(len(rep["tools"]), top, "个工具")
+    return body + _more(len(all_tools), top, "个工具")
 
 
 def _loops(rep, top):
