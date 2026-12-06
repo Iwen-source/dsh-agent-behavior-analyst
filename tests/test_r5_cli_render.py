@@ -588,5 +588,66 @@ class TestD13MaskPaths(unittest.TestCase):
         )
 
 
+class TestD14CompactionReconciliation(unittest.TestCase):
+    """D-14 (CORE-08): §8 compaction table reconciles only via_tool rows, never negative diff."""
+
+    def test_protocol_plus_tool_compaction_has_no_negative_diff(self):
+        rep = {
+            "compactions": [
+                {"id": "p1", "start_line": 3, "end_line": 5, "summary_chars": 120, "summary_line": 4},
+                {"id": "t6", "start_line": 6, "end_line": 6, "summary_chars": 120, "summary_line": 6, "via_tool": True},
+            ],
+            "tools_all": [{"name": "compress", "calls": 1, "errors": 0, "error_pct": 0.0, "paired": 1}],
+            "compress_no_body": 0,
+        }
+        body = render._compaction(rep)
+        self.assertIn("#p1", body)
+        self.assertIn("#t6", body)
+        self.assertNotIn("差额 -", body)
+        self.assertNotIn("无摘要正文", body)
+
+    def test_protocol_plus_missing_tool_body_reports_positive_diff_only(self):
+        rep = {
+            "compactions": [
+                {"id": "p1", "start_line": 3, "end_line": 5, "summary_chars": 120, "summary_line": 4},
+                {"id": "t6", "start_line": 6, "end_line": 6, "summary_chars": 120, "summary_line": 6, "via_tool": True},
+            ],
+            "tools_all": [
+                {"name": "compress", "calls": 1, "errors": 0, "error_pct": 0.0, "paired": 1},
+                {"name": "Compress", "calls": 1, "errors": 0, "error_pct": 0.0, "paired": 1},
+            ],
+            "compress_no_body": 1,
+        }
+        body = render._compaction(rep)
+        self.assertIn("工具表 compress **2 次**", body)
+        self.assertIn("差额 1 次无摘要正文", body)
+        self.assertNotIn("差额 -", body)
+
+    def test_cli_end_to_end_protocol_and_tool_compaction_no_negative_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "comp_mix.jsonl"
+            events = [
+                {"type": "session", "version": 4, "id": "s-comp", "createdAt": 1796484000000},
+                {"type": "turn/start", "seq": 1, "time": 1796484001000, "data": {"turn": 1}},
+                {"type": "compaction/start", "seq": 2, "time": 1796484002000, "data": {"compactionId": "p1"}},
+                {"type": "compaction/summary", "seq": 3, "time": 1796484003000, "data": {"compactionId": "p1", "summary": "protocol summary text"}},
+                {"type": "compaction/end", "seq": 4, "time": 1796484004000, "data": {"compactionId": "p1"}},
+                {
+                    "type": "tool/call",
+                    "seq": 5,
+                    "time": 1796484005000,
+                    "data": {"turn": 1, "step": 1, "callId": "c1", "name": "compress", "arguments": json.dumps({"content": "tool summary text"})},
+                },
+                {"type": "tool/result", "seq": 6, "time": 1796484006000, "data": {"message": {"toolCallId": "c1", "isError": False, "content": "ok"}}},
+                {"type": "turn/end", "seq": 7, "time": 1796484007000, "data": {"turn": 1, "reason": {"kind": "completed"}}},
+            ]
+            log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            rc, out, err = _run_main([str(log), "--no-timestamp"])
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("#p1", out)
+            self.assertIn("#t6", out)
+            self.assertNotIn("差额 -", out)
+
+
 if __name__ == "__main__":
     unittest.main()
