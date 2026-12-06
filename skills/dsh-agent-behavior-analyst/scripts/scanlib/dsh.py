@@ -219,6 +219,13 @@ def _record_id(value):
     return None
 
 
+def _redact_before_clip(value):
+    """在任何截断前先脱敏凭据/私钥，防止截断切掉尾标（如 PEM END）导致原文泄漏。"""
+    if not value:
+        return ""
+    return redact(str(value), clean_text=redact_credentials)
+
+
 def _pair_sort_key(pair):
     """(turn, step) 可能混着数字和字符串，给一个全序，避免排序时 TypeError。"""
     def part(value):
@@ -355,9 +362,7 @@ class DshAnalyser:
         name = str(_key(data.get("name"), "?"))
         args = data.get("arguments")
         fp = fingerprint(name, args)
-        displayed_args = args
-        if self.mask_credentials:
-            displayed_args = redact(args, clean_text=redact_credentials)
+        displayed_args = redact(args, clean_text=redact_credentials)
         if isinstance(displayed_args, str):
             args_text = displayed_args
         else:
@@ -410,12 +415,13 @@ class DshAnalyser:
         if flags and type(flags[0]) is bool and all(flag is flags[0] for flag in flags):
             is_error = flags[0]
         body = text_of_content(message.get("content") or data.get("content"))
+        safe_body = _redact_before_clip(body)
         if call_id in self.results:
             self.counts["duplicate_results"] += 1
             self.ambiguous_results.add(call_id)
         self.results[call_id] = {
             "line": line, "seq": seq, "is_error": is_error,
-            "size": len(body), "text": body[:2000],
+            "size": len(body), "text": safe_body[:2000],
             "_position": self.counts["events"], "_ordinal": self._ordinal,
         }
 
@@ -471,7 +477,7 @@ class DshAnalyser:
                 failure = reason.get("failure") or {}
                 self.attempt_errors.append({
                     "line": line, "turn": turn, "kind": kind,
-                    "message": clip(str(failure.get("message") or reason), 160),
+                    "message": clip(_redact_before_clip(failure.get("message") or reason), 160),
                 })
 
     def _h_llm_retry(self, data, line, seq, ts, turn):
@@ -479,7 +485,7 @@ class DshAnalyser:
         self.retries.append({
             "line": line, "seq": seq, "turn": turn, "step": data.get("step"),
             "code": str(failure.get("code") or failure.get("name") or "?"),
-            "message": clip(str(failure.get("message") or failure or ""), 160),
+            "message": clip(_redact_before_clip(failure.get("message") or failure or ""), 160),
             "retry": data.get("retry"), "max": data.get("maxRetries"),
         })
 
@@ -489,7 +495,7 @@ class DshAnalyser:
             "line": line, "seq": seq, "id": _record_id(data.get("id")),
             "tool": tool if isinstance(tool, str) and tool.strip() else "?",
             "call_id": _record_id(data.get("callId")),
-            "reason": clip(str(data.get("reason") or ""), 160),
+            "reason": clip(_redact_before_clip(data.get("reason") or ""), 160),
             "_position": self.counts["events"], "_ordinal": self._ordinal,
         })
 
@@ -540,7 +546,7 @@ class DshAnalyser:
         entry["summary_chars"] = len(text)
         entry["summary_line"] = line
         entry["summary_seq"] = seq
-        entry["summary_text"] = clip(text, 12000)
+        entry["summary_text"] = clip(_redact_before_clip(text), 12000)
 
     def _h_compaction_start(self, data, line, seq, ts, turn):
         entry = self._compaction(data, line)
@@ -554,7 +560,7 @@ class DshAnalyser:
         entry["summary_chars"] = len(text)
         entry["summary_line"] = line
         entry["summary_seq"] = seq
-        entry["summary_text"] = clip(text, 12000)
+        entry["summary_text"] = clip(_redact_before_clip(text), 12000)
 
     def _h_compaction_end(self, data, line, seq, ts, turn):
         entry = self._compaction(data, line)
@@ -571,7 +577,7 @@ class DshAnalyser:
     def _h_job_settled(self, data, line, seq, ts, turn):
         self.jobs[_key(data.get("jobId"), line)] = {
             "line": line, "seq": seq, "kind": data.get("kind"),
-            "label": clip(str(data.get("label") or ""), 120),
+            "label": clip(_redact_before_clip(data.get("label") or ""), 120),
             "status": data.get("status"), "started": data.get("startedAt"),
             "finished": data.get("finishedAt"), "cause": data.get("cause"),
         }
@@ -579,7 +585,7 @@ class DshAnalyser:
     def _h_subagent_descriptor(self, data, line, seq, ts, turn):
         self.subagents.append({
             "line": line, "mode": data.get("mode"),
-            "label": clip(str(data.get("label") or ""), 100),
+            "label": clip(_redact_before_clip(data.get("label") or ""), 100),
             "model": data.get("agentModel"), "provider": data.get("agentProvider"),
             "effort": data.get("agentReasoningEffort"),
         })
@@ -652,22 +658,23 @@ class DshAnalyser:
         self.user_kinds[kind] += 1
         if kind == "injected":
             self.injected_chars += len(text)
+        safe_text = _redact_before_clip(text)
         # text 截到 6000 只为控制报告体积；chars 必须记原文长度，
         # 否则报告里的逐条字数会与 injected_chars 合计对不上（v0.5.8 前的老 bug）。
         self.users.append({"line": line, "seq": seq, "turn": None,
-                           "text": text[:KEEP_TEXT_CHARS], "kind": kind,
+                           "text": safe_text[:KEEP_TEXT_CHARS], "kind": kind,
                            "chars": len(text), "_position": self.counts["events"]})
         if kind == "user":
-            self._collect_constraints(text, "user", line, seq)
+            self._collect_constraints(safe_text, "user", line, seq)
 
     def _h_system_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("message") or data.get("content"))
         self._sys_prompt_chars = max(self._sys_prompt_chars, len(text))
-        self._collect_constraints(text, "system", line, seq)
+        self._collect_constraints(_redact_before_clip(text), "system", line, seq)
 
     def _h_developer_message(self, data, line, seq, ts, turn):
         text = text_of_content(data.get("message") or data.get("content"))
-        self._collect_constraints(text, "developer", line, seq)
+        self._collect_constraints(_redact_before_clip(text), "developer", line, seq)
 
     @staticmethod
     def _sentence_is_constraint_candidate(sentence):
