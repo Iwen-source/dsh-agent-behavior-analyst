@@ -74,6 +74,11 @@ class DshPluginManifestTests(unittest.TestCase):
         self.assertNotIn("skills", plugin_json, "Antigravity 按目录约定发现技能，不得在根 plugin.json 放未知顶层 skills 字段")
         self.assertTrue((SKILL_DIR / "SKILL.md").is_file(), "skills/dsh-agent-behavior-analyst/SKILL.md 必须存在")
 
+    def test_pyproject_uses_pep639_spdx_license(self):
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertRegex(pyproject, r'(?m)^license\s*=\s*"MIT"\s*$')
+        self.assertNotIn("License :: OSI Approved", pyproject)
+
 
 class DshPluginRuntimeTests(unittest.TestCase):
     def _run_node(self, script):
