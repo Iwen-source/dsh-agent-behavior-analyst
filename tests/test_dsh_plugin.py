@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL_DIR = ROOT / "skills" / "dsh-agent-behavior-analyst"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
-import scanlib  # noqa: E402
+import scanlib
 
 
 def load_package():
@@ -69,9 +69,10 @@ class DshPluginManifestTests(unittest.TestCase):
         self.assertNotRegex(text, r'(?m)^\s*"\."(?:;\s*do|,)?\s*$')
         self.assertIn("只允许执行来自上述安装根的扫描器", text)
 
-    def test_root_plugin_json_declares_skills(self):
+    def test_root_plugin_json_follows_antigravity_schema(self):
         plugin_json = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin_json.get("skills"), ["./skills/dsh-agent-behavior-analyst"])
+        self.assertNotIn("skills", plugin_json, "Antigravity 按目录约定发现技能，不得在根 plugin.json 放未知顶层 skills 字段")
+        self.assertTrue((SKILL_DIR / "SKILL.md").is_file(), "skills/dsh-agent-behavior-analyst/SKILL.md 必须存在")
 
 
 class DshPluginRuntimeTests(unittest.TestCase):
