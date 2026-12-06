@@ -533,7 +533,17 @@ def r16(rep, th):
 # ------------------------------------------------------------ R17 integrity
 def r17(rep, th):
     integrity = rep.get("integrity") or {}
+    format_detail = rep.get("format_detail") or {}
+    bad_lines = int(integrity.get("bad_lines") or format_detail.get("bad_lines") or 0)
+    seq_breaks = int(integrity.get("seq_breaks") or 0)
+    dup_results = int(integrity.get("duplicate_results") or 0)
     problems = []
+    if bad_lines:
+        problems.append("损坏/无法解析的行：%d 行" % bad_lines)
+    if seq_breaks:
+        problems.append("事件序号回退/重复：%d 处" % seq_breaks)
+    if dup_results:
+        problems.append("同一调用存在重复结果：%d 次" % dup_results)
     if integrity.get("bad_arguments"):
         problems.append("工具参数不是合法 JSON：%d 次" % integrity["bad_arguments"])
     if integrity.get("calls_without_result"):
@@ -544,11 +554,22 @@ def r17(rep, th):
         problems.append("缺少事件：%s" % "、".join(integrity["missing_expected"]))
     if not problems:
         return None
-    calls = int((rep.get("counts") or {}).get("tool_calls") or 0)
+    counts = rep.get("counts") or {}
+    calls = int(counts.get("tool_calls") or 0)
+    events = int(counts.get("events") or 0)
     unpaired = int(integrity.get("calls_without_result") or 0)
     ratio = (unpaired / calls) if calls else 0.0
-    # 1 条缺结果只是噪声；成片缺失（≥2% 或 ≥20 条）会让失败率/重试率整体失真，不能永远排 low
-    severity = "medium" if (ratio >= 0.02 or unpaired >= 20) else "low"
+    bad_ratio = (bad_lines / (events + bad_lines)) if (events + bad_lines) else 0.0
+    # 1 条缺结果/坏行/回退只是噪声；成片缺失或异常（≥2% 或达到数量门槛）会让指标整体失真，升 medium
+    severe = (
+        ratio >= 0.02
+        or unpaired >= 20
+        or bad_lines >= 5
+        or (bad_lines >= 2 and bad_ratio >= 0.02)
+        or seq_breaks >= 5
+        or dup_results >= 5
+    )
+    severity = "medium" if severe else "low"
     detail = "；".join(problems) + "。这些会让“未发生”与“未记录”难以区分"
     if unpaired:
         detail += "；未配对占调用 %.0f%%，报告里的比例可能整体偏移" % (ratio * 100)
@@ -556,7 +577,7 @@ def r17(rep, th):
     first = integrity.get("first_unpaired") or {}
     anchor_ev = (_ev(first.get("line"), "%s：%s" % (first.get("tool") or "调用", problems[0]),
                      first.get("seq"))
-                 if first.get("line") else _ev(None, problems[0]))
+                 if first.get("line") else _ev(None, "；".join(problems)))
     return _f("R17", severity, "数据质量", "日志完整性告警",
               detail,
               [anchor_ev],
@@ -705,7 +726,7 @@ _REP_KEYS = {
     "users": [], "user_repeats": [], "constraints": [], "approvals": [],
     "compactions": [], "retries": [], "attempt_errors": [], "jobs": [],
     "subagents": [], "delegation_calls": [], "error_clusters": [], "gaps": [],
-    "signals": [], "serial": {}, "usage": {}, "ptc": {}, "integrity": {},
+    "signals": [], "serial": {}, "usage": {}, "ptc": {}, "integrity": {}, "format_detail": {},
     "adequacy": {}, "turn_reasons": {}, "signals_detail": [],
     "compaction_risks": [], "constraint_conflicts": [],
     "goal_drift": {},

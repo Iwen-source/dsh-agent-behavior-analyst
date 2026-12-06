@@ -316,5 +316,72 @@ class TestD10PairedDenominator(unittest.TestCase):
         self.assertIn("失败率偏高", labels)
 
 
+class TestD12R17IntegrityChecks(unittest.TestCase):
+    """D-12: R17 must detect bad_lines, seq_breaks, and duplicate_results."""
+
+    def test_e2e_bad_lines_and_seq_breaks_fire_r17(self):
+        lines = [
+            {"type": "session", "version": 4, "id": "d12-e2e", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            "{broken json line 1",
+            {"type": "step/start", "seq": 5, "time": BASE + 1100, "data": {"turn": 1, "step": 1}},
+            {"type": "step/end", "seq": 3, "time": BASE + 1200, "data": {"turn": 1, "step": 1}},
+            "not valid json line 2",
+            {"type": "turn/end", "seq": 6, "time": BASE + 2000,
+             "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d12.jsonl", lines)
+            rep, ev, _ = cli.scan(str(log))
+
+        self.assertEqual(rep["format_detail"]["bad_lines"], 2)
+        self.assertEqual(rep["integrity"]["seq_breaks"], 1)
+        r17 = [f for f in ev["findings"] if f["id"] == "R17"]
+        self.assertTrue(r17, "R17 must fire on bad_lines + seq_breaks")
+        self.assertIn("2", r17[0]["detail"])
+        self.assertIn("回退", r17[0]["detail"])
+
+    def test_e2e_duplicate_results_fire_r17(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d12-dup", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            {"type": "tool/call", "seq": 2, "time": BASE + 1100,
+             "data": {"callId": "dup1", "name": "read", "turn": 1, "step": 1, "arguments": {}}},
+            {"type": "tool/result", "seq": 3, "time": BASE + 1200,
+             "data": {"message": {"toolCallId": "dup1", "isError": False, "content": "ok1"}}},
+            {"type": "tool/result", "seq": 4, "time": BASE + 1300,
+             "data": {"message": {"toolCallId": "dup1", "isError": False, "content": "ok2"}}},
+            {"type": "turn/end", "seq": 5, "time": BASE + 2000,
+             "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d12_dup.jsonl", events)
+            rep, ev, _ = cli.scan(str(log))
+
+        self.assertEqual(rep["integrity"]["duplicate_results"], 1)
+        r17 = [f for f in ev["findings"] if f["id"] == "R17"]
+        self.assertTrue(r17, "R17 must fire on duplicate_results")
+        self.assertIn("重复结果", r17[0]["detail"])
+
+    def test_r17_unit_triggers_and_severity_and_clean_negative(self):
+        th = dict(rules.DEFAULTS)
+        self.assertIsNone(rules.r17({"integrity": {}, "format_detail": {"bad_lines": 0}}, th))
+        f_bad = rules.r17({"counts": {"events": 100}, "format_detail": {"bad_lines": 1}, "integrity": {}}, th)
+        self.assertIsNotNone(f_bad)
+        self.assertEqual(f_bad["severity"], "low")
+        f_bad_med = rules.r17({"counts": {"events": 100}, "format_detail": {"bad_lines": 5}, "integrity": {}}, th)
+        self.assertEqual(f_bad_med["severity"], "medium")
+        f_seq = rules.r17({"integrity": {"seq_breaks": 1}}, th)
+        self.assertIsNotNone(f_seq)
+        self.assertEqual(f_seq["severity"], "low")
+        f_seq_med = rules.r17({"integrity": {"seq_breaks": 5}}, th)
+        self.assertEqual(f_seq_med["severity"], "medium")
+        f_dup = rules.r17({"integrity": {"duplicate_results": 1}}, th)
+        self.assertIsNotNone(f_dup)
+        self.assertEqual(f_dup["severity"], "low")
+        f_dup_med = rules.r17({"integrity": {"duplicate_results": 5}}, th)
+        self.assertEqual(f_dup_med["severity"], "medium")
+
+
 if __name__ == "__main__":
     unittest.main()
