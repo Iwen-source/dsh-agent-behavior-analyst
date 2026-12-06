@@ -316,5 +316,57 @@ class DecompressorWhitelistTests(unittest.TestCase):
         self.assertEqual(found, str(exe))
 
 
+class RedactionHardeningTests(unittest.TestCase):
+    """D-05 (S-03): cover all 19 redaction bypass categories without false positives."""
+
+    CASES = [
+        ("AWS_ASIA_STS", "ASIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"),
+        ("AWS_SECRET_RAW", "secret_val=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+        ("BEARER_BASE64_PLUS", "Bearer abc+def/ghi==jklmnop123456", "ghi==jklmnop"),
+        ("BEARER_BASE64_EARLY_SLASH", "Bearer ab/cd+ef=1234567890", "ef=1234567890"),
+        ("PEM_TRUNCATED", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestTRUNCATEDKEYDATA1234567890", "MIIEowIBAAKCAQEAtestTRUNCATED"),
+        ("PGP_PRIVATE", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBFtestPGPsecret\n-----END PGP PRIVATE KEY BLOCK-----", "lQOYBFtestPGPsecret"),
+        ("PGP_TRUNCATED", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBFtestPGPtruncatedOnly", "lQOYBFtestPGPtruncatedOnly"),
+        ("IPV6_ULA", "host fd12:3456:789a::1", "fd12:3456:789a::1"),
+        ("CN_PHONE_HYPHEN", "call 138-0013-8000 now", "138-0013-8000"),
+        ("CN_PHONE_SPACE", "call +86 138 0013 8000 now", "138 0013 8000"),
+        ("CN_ID_18_X", "id card 11010519491231002X verified", "11010519491231002X"),
+        ("CN_ID_18_DIGITS", "id card 310101199001011234 verified", "310101199001011234"),
+        ("PATH_WIN_FS", "read C:/Users/alice/Desktop/secret.txt", "alice"),
+        ("PATH_MACOS", "read /Users/bob/Documents/secret.txt", "bob"),
+        ("ENV_PREFIX_API_KEY", "DEEPSEEK_API_KEY=myUnprefixedCustomSecret98765", "myUnprefixedCustomSecret98765"),
+        ("ENV_PREFIX_DB_PASS", "DB_PASSWORD=SuperSecretDbPass!2026", "SuperSecretDbPass"),
+        ("JSON_PREFIX_KEY", '{"deepseek_api_key": "customTokenValueWithoutPrefix999"}', "customTokenValueWithoutPrefix999"),
+        ("ZERO_WIDTH_SK", "sk-\u200ba1b2c3d4e5f60718293a4b5c6d7e8f90", "a1b2c3d4e5f60718"),
+    ]
+
+    def test_all_s03_bypass_samples_are_redacted(self):
+        for name, sample, sentinel in self.CASES:
+            with self.subTest(case=name):
+                out = redact.redact(sample)
+                self.assertNotIn(sentinel, str(out), f"{name} leaked: {out!r}")
+
+    def test_truncated_pem_header_removed(self):
+        sample = "Error: invalid key -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest"
+        out = redact.redact_str(sample)
+        self.assertNotIn("BEGIN RSA PRIVATE KEY", out)
+        self.assertNotIn("MIIEowIBAAKCAQEA", out)
+        self.assertIn("[PRIVATE_KEY]", out)
+
+    def test_no_false_positives_on_normal_numbers_and_metrics(self):
+        # Ordinary 18-digit numbers with invalid province/birth date should not be flagged as ID cards.
+        safe = (
+            "order=990000999999999999 ts=1796484000000 "
+            "aws_region=us-east-1 cookie jar"
+        )
+        self.assertEqual(redact.redact_str(safe), safe)
+        metrics = {"prompt_tokens": 1234, "input_tokens": 500, "output_tokens": 200, "deepseek_api_key": "secret123456"}
+        cleaned = redact.redact(metrics)
+        self.assertEqual(cleaned["prompt_tokens"], 1234)
+        self.assertEqual(cleaned["input_tokens"], 500)
+        self.assertEqual(cleaned["output_tokens"], 200)
+        self.assertEqual(cleaned["deepseek_api_key"], "[REDACTED]")
+
+
 if __name__ == "__main__":
     unittest.main()

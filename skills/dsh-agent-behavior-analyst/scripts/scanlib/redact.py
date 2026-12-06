@@ -3,15 +3,22 @@
 import json
 import re
 
-_CREDENTIAL_NAME = (
-    r"api[_-]?key|(?:(?:access|refresh|auth)[_-]?)?token|"
-    r"(?:client[_-]?)?secret|password|passwd|authorization"
+_CREDENTIAL_CORE = (
+    r"api[_-]?key|"
+    r"(?:(?:access|refresh|auth)[_-]?)?token|"
+    r"(?:client[_-]?)?secret(?:[_-](?:key|val|value))?|"
+    r"password|passwd|authorization"
 )
+_CREDENTIAL_NAME = rf"(?:[A-Za-z0-9]+[_-])*(?:{_CREDENTIAL_CORE})"
 _CREDENTIAL_KEY = re.compile(_CREDENTIAL_NAME, re.IGNORECASE)
 _QUOTED_CREDENTIAL = re.compile(
     rf"""(?P<field>(?P<key_quote>["'])(?:{_CREDENTIAL_NAME})(?P=key_quote)\s*:\s*)"""
     r"""(?P<quote>["'])(?:\\[\s\S]|(?!(?P=quote))[^\\])*(?:(?P=quote)|\\?\Z)""",
     re.IGNORECASE,
+)
+_ZERO_WIDTH_ADJACENT_ASCII = re.compile(
+    r"(?<=[A-Za-z0-9_\-./+=:])[\u200b-\u200d\u2060\ufeff]+|"
+    r"[\u200b-\u200d\u2060\ufeff]+(?=[A-Za-z0-9_\-./+=:])"
 )
 _REDACTED = "[REDACTED]"
 
@@ -20,14 +27,14 @@ CREDENTIAL_REDACTIONS = [
     (re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_\-]{12,}"), "[REDACTED]"),
     # JWT：header.payload 就足以还原身份，签名可以缺失或很短
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]*)?"), "[JWT]"),
-    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{12,}"), r"\1 [REDACTED]"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-+/=]{12,}"), r"\1 [REDACTED]"),
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n\"']{6,}"), r"\1[REDACTED]"),
     (re.compile(rf"(?i)(\b(?:{_CREDENTIAL_NAME})\b\s*[:=]\s*)"
                 r"""(?:(?:Bearer|Basic)\s+[^\s"',;]+|["']?[^\s"',;]{6,})"""),
      r"\1[REDACTED]"),
     (re.compile(r"(?i)(\baws[a-z0-9_-]*[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9/+=]{32,64}(?=[\"' \t\r\n,;|&)}\]]|$)"),
      r"\1[REDACTED]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[AWS_KEY]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[AWS_KEY]"),
     (re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*"),
      "[GITHUB_TOKEN]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "[SLACK_TOKEN]"),
@@ -35,16 +42,28 @@ CREDENTIAL_REDACTIONS = [
     (re.compile(r"https://(?:hooks\.slack\.com|outlook\.office\.com|(?:discord|discordapp)\.com)"
                 r"/\S+"), "[WEBHOOK]"),
     (re.compile(r"https://\S+/(?:webhook|hooks?)/\S+"), "[WEBHOOK]"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.S),
+     "[PRIVATE_KEY]"),
+    # 截断态 PEM/PGP 私钥：即使 END 尾标被上游截断切掉，也整段脱敏避免明文密钥泄漏
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*"),
      "[PRIVATE_KEY]"),
 ]
 PERSONAL_REDACTIONS = [
     (re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]{2,}\b"), "[EMAIL]"),
-    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[PHONE]"),
+    # 18 位中国身份证号（先于手机号执行，带行政区划与出生年月日边界，避免误杀普通 18 位数字）
+    (re.compile(
+        r"(?<![A-Za-z0-9])"
+        r"(?:1[1-5]|2[1-3]|3[1-7]|4[1-6]|5[0-4]|6[1-5]|71|8[1-3])\d{4}"
+        r"(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"
+        r"(?![A-Za-z0-9])"
+    ), "[ID_CARD]"),
+    (re.compile(r"(?<!\d)(?:\+?86[\s\-]?)?1[3-9]\d(?:[\s\-]?\d{4}){2}(?!\d)"), "[PHONE]"),
     (re.compile(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\b"),
      "[PRIVATE_IP]"),
-    (re.compile(r"([A-Za-z]:\\Users\\)([^\\\s\"';,|]+)"), r"\1[USER]"),
-    (re.compile(r"(/home/)([^/\s\"';,|]+)"), r"\1[USER]"),
+    (re.compile(r"(?i)(?<![0-9a-f:])f[cd][0-9a-f]{2}:[0-9a-f:]{2,35}(?![0-9a-f:])"),
+     "[PRIVATE_IP]"),
+    (re.compile(r"([A-Za-z]:[\\/]Users[\\/])([^\\/\s\"';,|]+)"), r"\1[USER]"),
+    (re.compile(r"(/(?:home|Users)/)([^/\s\"';,|]+)"), r"\1[USER]"),
 ]
 
 
@@ -55,6 +74,7 @@ def _substitute(text, patterns):
 
 
 def redact_credentials(text: str) -> str:
+    text = _ZERO_WIDTH_ADJACENT_ASCII.sub("", text)
     text = _QUOTED_CREDENTIAL.sub(
         r"\g<field>\g<quote>[REDACTED]\g<quote>", text
     )
