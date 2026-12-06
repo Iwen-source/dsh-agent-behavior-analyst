@@ -208,5 +208,167 @@ class TestD03PathPolicy(unittest.TestCase):
             self.assertIn("[PATH_POLICY]", err_t)
 
 
+class TestD06RenderEscaping(unittest.TestCase):
+    """D-06 (SEC-04): _tools() and render.py full Markdown injection sweep."""
+
+    EVIL_PAYLOAD = (
+        "read`)\n\n## 99. INJECTED_HEADING\n"
+        "[EXFIL](https://evil.example/?x=1)\n"
+        "<script>alert(1)</script>(`"
+    )
+
+    def _assert_no_raw_injection(self, md):
+        self.assertFalse(
+            any(line.strip() == "## 99. INJECTED_HEADING" for line in md.splitlines()),
+            msg="raw injected heading found in Markdown",
+        )
+        self.assertNotIn("<script>", md)
+        self.assertNotIn("[EXFIL](https://evil.example/?x=1)", md)
+
+    def test_tools_single_and_multi_tool_name_escaping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_single = Path(tmp) / "single_evil_tool.jsonl"
+            events = [
+                {"type": "session", "version": 4, "id": "sess-inj-1", "createdAt": 1796484000000},
+                {"type": "turn/start", "seq": 1, "time": 1796484001000, "data": {"turn": 1}},
+                {
+                    "type": "tool/call",
+                    "seq": 2,
+                    "time": 1796484001100,
+                    "data": {"callId": "c1", "name": self.EVIL_PAYLOAD, "arguments": "{}"},
+                },
+                {
+                    "type": "tool/result",
+                    "seq": 3,
+                    "time": 1796484001200,
+                    "data": {"message": {"toolCallId": "c1", "isError": False, "content": "ok"}},
+                },
+                {"type": "turn/end", "seq": 4, "time": 1796484002000, "data": {"turn": 1, "reason": {"type": "completed"}}},
+            ]
+            log_single.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            rc, md, err = _run_main([str(log_single), "--no-timestamp"])
+            self.assertEqual(rc, 0, msg=err)
+            self._assert_no_raw_injection(md)
+            self.assertIn("&#60;script&#62;", md)
+            self.assertIn("[EXFIL]&#40;https://evil.example/?x=1)", md)
+
+            # Multi-tool branch in _tools()
+            events.insert(
+                4,
+                {
+                    "type": "tool/call",
+                    "seq": 3,
+                    "time": 1796484001300,
+                    "data": {"callId": "c2", "name": "read_file", "arguments": "{}"},
+                },
+            )
+            events.insert(
+                5,
+                {
+                    "type": "tool/result",
+                    "seq": 4,
+                    "time": 1796484001400,
+                    "data": {"message": {"toolCallId": "c2", "isError": False, "content": "ok"}},
+                },
+            )
+            log_multi = Path(tmp) / "multi_evil_tool.jsonl"
+            log_multi.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            rc2, md2, err2 = _run_main([str(log_multi), "--no-timestamp"])
+            self.assertEqual(rc2, 0, msg=err2)
+            self._assert_no_raw_injection(md2)
+            self.assertIn("`read_file`", md2)
+
+    def test_render_markdown_sweep_non_table_fields_escaped(self):
+        evil = self.EVIL_PAYLOAD
+        rep = {
+            "format": "dsh-v4",
+            "session": {"id": evil, "created_at": 1796484000000},
+            "model": {"name": evil, "context_window": 128000},
+            "counts": {
+                "events": 10,
+                "tool_calls": 2,
+                "tool_errors": 1,
+                "error_pct": 50.0,
+                "turns": 1,
+                "steps": 1,
+                "llm_calls": 1,
+                "result_bytes_p95": 100,
+                "user_messages": 1,
+                "injected_messages": 0,
+                "agent_messages": 0,
+                "attachment_messages": 0,
+                "waiting_gaps": 0,
+            },
+            "ptc": {"calls": 0, "roots": 0, "tools": []},
+            "tools": [{"name": evil, "calls": 2, "errors": 1, "error_pct": 50.0, "paired": 2}],
+            "tools_all": [{"name": evil, "calls": 2, "errors": 1, "error_pct": 50.0, "paired": 2}],
+            "loops": [],
+            "usage": {},
+            "turns": [{"turn": 1, "steps": 1, "calls": 2, "peak_prompt": 100, "reason": evil, "duration_s": 1.0}],
+            "turn_reasons": {evil: 1},
+            "compactions": [],
+            "approvals": [],
+            "retries": [{"line": 5, "code": evil, "retry": 1, "max": 3, "message": evil}],
+            "jobs": [],
+            "subagents": [],
+            "delegation": {"link_note": evil},
+            "delegation_calls": [],
+            "users": [{"line": 2, "turn": 1, "kind": "user", "chars": len(evil), "text": evil}],
+            "constraints": [{"line": 2, "source": evil, "text": evil}],
+            "serial": {
+                "longest_readonly_window": {
+                    "tool": evil,
+                    "line": 2,
+                    "length": 3,
+                    "from_turn": 1,
+                    "from_step": 1,
+                    "to_turn": 1,
+                    "to_step": 3,
+                },
+                "readonly_windows": 1,
+                "one_call_steps": 1,
+                "serial_runs": 1,
+                "examples": [{"line": 2, "name": evil}],
+            },
+            "error_clusters": [{"count": 1, "error": evil}],
+            "signals": [],
+            "event_types": [{"type": evil, "count": 1}],
+            "adequacy": {"verdict": "sufficient", "reasons": []},
+            "integrity": {},
+        }
+        evaluation = {
+            "findings": [
+                {
+                    "id": evil,
+                    "severity": evil,
+                    "dimension": evil,
+                    "title": evil,
+                    "detail": evil,
+                    "root_cause": {"text": evil, "confidence": evil, "hypothesis": False},
+                    "impact": evil,
+                    "evidence": [{"anchor": evil, "quote": evil}],
+                    "patch": {"kind": evil, "text": evil},
+                    "verify": evil,
+                }
+            ],
+            "skipped": [{"id": evil, "dimension": evil, "skipped": evil}],
+            "rule_errors": [{"rule": evil, "error": evil}],
+            "summary": {"evaluated": 1, "passed": 1, "passed_ids": [evil]},
+        }
+        meta = {
+            "path": evil,
+            "bytes": 123,
+            "syntax": evil,
+            "decoder": evil,
+            "generated_at": evil,
+            "elapsed_s": 0.1,
+            "top": 12,
+        }
+        md = render.render_markdown(rep, evaluation, meta, no_timestamp=False)
+        self._assert_no_raw_injection(md)
+
+
 if __name__ == "__main__":
     unittest.main()
