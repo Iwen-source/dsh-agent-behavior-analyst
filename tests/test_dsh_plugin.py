@@ -57,10 +57,12 @@ class DshPluginManifestTests(unittest.TestCase):
         for entry in marketplace["plugins"]:
             self.assertEqual(pkg["version"], entry["version"])
 
-    def test_package_files_exclude_bytecode(self):
+    def test_package_files_exclude_bytecode_and_egg_info(self):
         files = load_package().get("files", [])
         self.assertIn("!**/__pycache__", files)
         self.assertIn("!**/*.pyc", files)
+        self.assertIn("!**/*.egg-info", files)
+        self.assertIn("!**/*.egg-info/**", files)
 
     def test_skill_md_excludes_cwd_dot_candidate(self):
         text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")

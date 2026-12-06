@@ -14,6 +14,8 @@
     "skills",
     "!**/__pycache__",
     "!**/*.pyc",
+    "!**/*.egg-info",
+    "!**/*.egg-info/**",
     "cordis.patch.yml",
     "plugin.json",
     ".claude-plugin",
