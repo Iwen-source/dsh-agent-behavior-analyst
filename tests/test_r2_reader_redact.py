@@ -463,8 +463,9 @@ class WindowsAdsBlockingTests(unittest.TestCase):
                             pass
 
             res = _run_cli(jsonl_ads)
-            self.assertEqual(res.returncode, 1)
-            self.assertIn("出错 [READ]", res.stderr)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("[PATH_POLICY]", res.stderr)
+            self.assertIn("ADS", res.stderr)
             self.assertNotIn("SECRET_ADS", res.stdout)
 
 
