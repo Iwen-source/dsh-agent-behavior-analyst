@@ -399,7 +399,7 @@ def list_sessions(target, *, allow_external_decompressors=False):
             broken.append(row)
         else:
             rows.append(row)
-    rows.sort(key=lambda row: -row["score"])
+    rows.sort(key=lambda row: (-row["score"], row["name"], row["path"]))
     body = table(
         ["会话文件", "大小", "事件", "工具", "失败率", "重试", "中止", "缓存", "压缩", "病灶分"],
         [[row["name"][:34], human_bytes(row["bytes"]), row["events"], row["tools"],
@@ -412,7 +412,7 @@ def list_sessions(target, *, allow_external_decompressors=False):
                                             [[row["name"], row["error"]] for row in broken])
     total = count_files(target)
     body += ("\n\n共 %d 个文件，本次显示 %d 个（%d 个可读），耗时 %.2f s。"
-             "病灶分 =（失败 + 重试×2 + 中止轮×3）÷ max(20, 调用数) × 100 × min(1, 调用数/50)；"
+             "病灶分 =（失败 + 重试×2 + 中止轮×3）÷ max(20, min(调用数, 200)) × 100 × min(1, 调用数/50)；"
              "后一项是活跃度阻尼，避免只有几次调用的短会话靠少量重试登顶。"
              % (total, len(files), len(rows), time.time() - started))
     if total > len(files):

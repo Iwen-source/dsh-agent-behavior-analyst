@@ -1000,5 +1000,60 @@ class TestD22ScanDefaultRedactionAndConfigAds(unittest.TestCase):
             self.assertIn("ADS", str(ctx.exception))
 
 
+class TestD27ListDeterministicSortAndFormula(unittest.TestCase):
+    """D-27 (CORE-13): --list deterministic tie-break sort and formula matches max(20, min(calls, 200))."""
+
+    def test_list_sessions_tie_break_stable_across_mtime_flip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a_log = root / "alpha.jsonl"
+            b_log = root / "beta.jsonl"
+            _write_session_log(a_log, session_id="sess-a")
+            _write_session_log(b_log, session_id="sess-b")
+
+            # First: beta newer than alpha
+            os.utime(a_log, (1_700_000_000, 1_700_000_000))
+            os.utime(b_log, (1_700_000_100, 1_700_000_100))
+            out1 = cli.list_sessions(str(root))
+
+            # Flip mtime: alpha newer than beta
+            os.utime(a_log, (1_700_000_200, 1_700_000_200))
+            os.utime(b_log, (1_700_000_050, 1_700_000_050))
+            out2 = cli.list_sessions(str(root))
+
+            self.assertLess(out1.index("alpha.jsonl"), out1.index("beta.jsonl"))
+            self.assertLess(out2.index("alpha.jsonl"), out2.index("beta.jsonl"))
+
+    def test_list_sessions_same_name_tie_breaks_by_path_and_formula_matches_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d1 = root / "dir_a" / "session-same1234567890_first"
+            d2 = root / "dir_b" / "session-same1234567890_second"
+            f1 = d1 / "session.v4.jsonl"
+            f2 = d2 / "session.v4.jsonl"
+            _write_session_log(f1, session_id="sess-1-short")
+            _write_session_log(f2, session_id="sess-2-much-longer-session-id-for-size-diff")
+            # Make f2 newer so collect_files returns [f2, f1]
+            os.utime(f1, (1_700_000_000, 1_700_000_000))
+            os.utime(f2, (1_700_000_100, 1_700_000_100))
+
+            captured_rows = []
+            orig_table = cli.table
+
+            def spy_table(headers, rows, aligns=None):
+                captured_rows.append(rows)
+                return orig_table(headers, rows, aligns)
+
+            with mock.patch.object(cli, "table", side_effect=spy_table):
+                out = cli.list_sessions(str(root))
+
+            # Both have display name "session-same1234", same score 0.0; dir_a (smaller file) must come first.
+            self.assertEqual(len(captured_rows[0]), 2)
+            self.assertEqual(captured_rows[0][0][1], cli.human_bytes(f1.stat().st_size))
+            self.assertEqual(captured_rows[0][1][1], cli.human_bytes(f2.stat().st_size))
+            self.assertIn("max(20, min(调用数, 200))", out)
+            self.assertNotIn("max(20, 调用数)", out)
+
+
 if __name__ == "__main__":
     unittest.main()
