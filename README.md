@@ -144,13 +144,17 @@ Agent 跑完一次长任务，你只知道"结果不太对"，却说不清哪一
 ## 作为命令行工具使用
 
 ```bash
-# 方式一：本地可编辑安装（推荐，提供 dsh-log-scan 命令）
-pip install -e ".[zstd]"      # zstd 可选，装了最省事
+# 方式一：标准零依赖安装（推荐，在线环境提供 dsh-log-scan 命令，0 运行时依赖）
+pip install .
+# 如需解析 DSH .jsonl.zstd 再选装 pip install ".[zstd]"；开发调试用 pip install -e .
 dsh-log-scan --version
 
-# 方式二：不安装，直接运行入口脚本（任意 CWD 均可）
-python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py --help
+# 方式二：零安装 / 离线直跑（无需 pip、无需构建依赖、不写 .pyc，任意 CWD 均可）
+python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py --version
+python skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py skills/dsh-agent-behavior-analyst/examples/sample_session.v4.jsonl --check
 ```
+
+> 提示：在线 `pip install .` 会通过构建隔离自动拉取 `setuptools>=78.1.1`；若在**离线环境**或旧版 `setuptools < 78.1.1` 下使用 `--no-build-isolation`，请先升级 `setuptools>=78.1.1` 或直接使用**方式二零安装直跑**（无需任何构建步骤）。
 
 读取 `.zst`/`.jsonl.zstd` 日志**默认仅使用纯 Python `zstandard` 包**（不自动回退外部进程）；仅当显式传入 `--allow-external-decompressors` 时，才按序回退 Node.js 18+（`node:zlib`）→ `zstd` / 7-Zip 命令行，且外部可执行文件仅限受信系统目录查找（拒绝用户可写目录与当前工作目录）。
 

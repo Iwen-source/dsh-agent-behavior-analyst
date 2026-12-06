@@ -17,10 +17,10 @@
   - 目录模式 + `--link-subagents` 严格校验会话根路径策略；`render.py:_tools()` 对工具名转义并过滤 BiDi/零宽控制符防 Markdown 注入。
   - `--no-timestamp` 对 `--format json` 生效（移除 `generated_at` / `elapsed_s`）；`--list` 增加确定性次级排序键。
   - 修复 `--redact-paths` 空格路径、`file://` 与 `<path>` 二次转义问题；修复 §8 协议/工具混合压缩负数差额；`scan()` Python API 默认开启脱敏；`scanlib/__init__.py` 提前关闭字节码写入减少 `.pyc` 污染。
-- **打包、门禁与文档同步（D-17 / D-18 / D-19 / D-23 / D-24 / D-29 / D-30 / D-31 / D-33）**：
+- **打包、门禁与文档同步（D-17 / D-18 / D-19 / D-23 / D-24 / D-29 / D-30 / D-31 / D-33 / D-37）**：
   - `package.json` 排除 `*.egg-info`；`pyproject.toml` 迁移至 PEP 639 SPDX `license = "MIT"`；按 Antigravity 规范移除 `plugin.json` 非标准顶层 `skills` 字段（收口 P-02）。
   - 新增 `tools/verify_claims.py` 校验 6 处清单版本、阈值键集、规则数、代码卫生与文档同步；修复 `tools/preflight.py` 临时文件残留与跨解释器 `ruff` 提示。
-  - 补全 `SKILL.md` / `supported-formats.md` Antigravity 插件候选路径，统一 `README.md` / `dsh-log-format.md` / `output-template.md` / `AUDIT.md` 版本号、测试数、目录树、R01–R20 维度门槛、zstd 回退策略与历史欠账状态。
+  - 补全 `SKILL.md` / `supported-formats.md` Antigravity 插件候选路径，统一 `README.md` / `dsh-log-format.md` / `output-template.md` / `AUDIT.md` 版本号、测试数、目录树、R01–R20 维度门槛、zstd 回退策略与历史欠账状态；补充 `README.md` 零依赖 `pip install .`、离线直跑与 `setuptools>=78.1.1` 构建说明（D-37）。
 
 ### Tests
 - **回归测试（229 → 319）**：新增 `tests/test_r2_reader_redact.py`、`tests/test_r4_engine_rules.py`、`tests/test_r5_cli_render.py` 三个测试文件，补齐 R01–R20 正负边界测试与解码/脱敏/渲染/CLI 安全回归。
