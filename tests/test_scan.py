@@ -29,7 +29,7 @@ SAMPLE = SKILL_DIR / "examples" / "sample_session.v4.jsonl"
 sys.path.insert(0, str(SCRIPTS))
 
 import scanlib
-from scanlib import cli, dsh, model, reader, redact, render, rules  # noqa: E402
+from scanlib import cli, dsh, model, reader, redact, render, rules
 
 
 def scan(path, top=12):
