@@ -832,7 +832,7 @@ class DshAnalyser:
         total = len(self.calls)
         tools = sorted(per_tool.values(), key=lambda s: (-s["calls"], s["name"]))
         for stat in tools:
-            stat["error_pct"] = round(100.0 * stat["errors"] / stat["calls"], 1) if stat["calls"] else 0.0
+            stat["error_pct"] = round(100.0 * stat["errors"] / stat["paired"], 1) if stat["paired"] else 0.0
 
         # PTC fan-out
         ptc_by_name = {}
@@ -1044,7 +1044,7 @@ class DshAnalyser:
         goal_drift = self._goal_drift()
         signals = self._signals(
             th,
-            errors=errors, total=total, tools=tools, loops=loops,
+            errors=errors, total=total, paired=paired, tools=tools, loops=loops,
             reasons=reasons, rejected=rejected, job_failed=job_failed,
             usage_view=usage_view, unpaired=unpaired, peak_jumps=peak_jumps,
             retries=self.retries, compactions=compactions, repeats=repeats,
@@ -1060,7 +1060,7 @@ class DshAnalyser:
                 "events": self.counts["events"], "llm_calls": self.counts["llm_calls"],
                 "tool_calls": total, "tool_errors": errors,
                 "paired": paired, "unpaired": unpaired,
-                "error_pct": round(100.0 * errors / total, 1) if total else 0.0,
+                "error_pct": round(100.0 * errors / paired, 1) if paired else 0.0,
                 "steps": len(self.steps), "turns": len(turn_rows),
                 "result_bytes_median": _median(sizes), "result_bytes_p95": _p95(sizes),
                 "system_prompt_chars": self._sys_prompt_chars,
@@ -1392,15 +1392,16 @@ class DshAnalyser:
         out = []
         errors = kw["errors"]
         total = kw["total"]
-        if total and errors / total >= t("error_rate_high", 0.15):
-            if total >= t("min_calls_rate", 20):
+        paired = kw.get("paired", total)
+        if paired and errors / paired >= t("error_rate_high", 0.15):
+            if paired >= t("min_calls_rate", 20):
                 add("hard", "工具效率", "失败率偏高", None,
-                    "%d/%d 次工具调用 isError=真" % (errors, total))
+                    "%d/%d 次有结果的工具调用 isError=真" % (errors, paired))
             else:
                 # 小样本不升级为硬信号，与 R01 的 min_calls_rate 降级口径一致。
                 add("soft", "工具效率", "失败率偏高", None,
-                    "%d/%d 次工具调用 isError=真（样本 %d < %d，仅软信号）"
-                    % (errors, total, total, t("min_calls_rate", 20)))
+                    "%d/%d 次有结果的工具调用 isError=真（样本 %d < %d，仅软信号）"
+                    % (errors, paired, paired, t("min_calls_rate", 20)))
         for loop in kw["loops"][:5]:
             if loop["count"] >= t("loop_hard", 2) and loop["all_failed"]:
                 add("hard", "无效重试", "同一调用重复且全部失败",

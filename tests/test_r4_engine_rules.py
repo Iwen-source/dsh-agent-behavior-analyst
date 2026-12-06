@@ -229,5 +229,92 @@ class TestD09TopDoesNotTruncateRuleInputs(unittest.TestCase):
         self.assertIn("R14", ids2)
 
 
+class TestD10PairedDenominator(unittest.TestCase):
+    """D-10: tool error_pct, R01, and signals use paired results as denominator."""
+
+    def test_20_calls_10_paired_1_error_is_10_pct_and_fires_r01(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d10-denom", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+        ]
+        seq = 2
+        for i in range(20):
+            events.append({"type": "tool/call", "seq": seq, "time": BASE + 1000 + seq * 10,
+                           "data": {"callId": f"c{i}", "name": "bash", "turn": 1, "step": i + 1,
+                                    "arguments": {"cmd": f"echo {i}"}}})
+            seq += 1
+            if i < 10:
+                events.append({"type": "tool/result", "seq": seq, "time": BASE + 1000 + seq * 10,
+                               "data": {"message": {"toolCallId": f"c{i}", "isError": (i == 0),
+                                                    "content": "boom" if i == 0 else "ok"}}})
+                seq += 1
+        events.append({"type": "turn/end", "seq": seq, "time": BASE + 5000,
+                       "data": {"turn": 1, "reason": {"kind": "completed"}}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d10.jsonl", events)
+            rep, ev, _ = cli.scan(str(log))
+
+        self.assertEqual(rep["counts"]["tool_calls"], 20)
+        self.assertEqual(rep["counts"]["paired"], 10)
+        self.assertEqual(rep["counts"]["tool_errors"], 1)
+        self.assertEqual(rep["counts"]["error_pct"], 10.0)
+        self.assertEqual(rep["tools_all"][0]["error_pct"], 10.0)
+        r01 = [f for f in ev["findings"] if f["id"] == "R01"]
+        self.assertTrue(r01, "R01 should fire at 1/10 = 10.0%")
+        self.assertIn("10%（1/10）", r01[0]["title"])
+        self.assertIn("1/10 次失败", r01[0]["evidence"][0]["quote"])
+
+    def test_zero_paired_is_safe_and_skips_r01(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d10-zero", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+        ]
+        for i in range(5):
+            events.append({"type": "tool/call", "seq": 2 + i, "time": BASE + 1100 + i * 10,
+                           "data": {"callId": f"u{i}", "name": "read", "turn": 1, "step": i + 1,
+                                    "arguments": {"path": f"f{i}"}}})
+        events.append({"type": "turn/end", "seq": 10, "time": BASE + 2000,
+                       "data": {"turn": 1, "reason": {"kind": "completed"}}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d10_zero.jsonl", events)
+            rep, ev, _ = cli.scan(str(log))
+
+        self.assertEqual(rep["counts"]["paired"], 0)
+        self.assertEqual(rep["counts"]["error_pct"], 0.0)
+        self.assertEqual(rep["tools_all"][0]["error_pct"], 0.0)
+        self.assertEqual(ev["rule_errors"], [])
+        self.assertFalse([f for f in ev["findings"] if f["id"] == "R01"])
+        self.assertTrue([s for s in ev["skipped"] if s["id"] == "R01"])
+
+    def test_signals_error_rate_uses_paired_denominator(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d10-sig", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+        ]
+        seq = 2
+        # 20 calls, 10 paired with 2 errors -> 2/10=20% >= 15% (signal fires), vs 2/20=10% < 15%
+        for i in range(20):
+            events.append({"type": "tool/call", "seq": seq, "time": BASE + 1000 + seq * 10,
+                           "data": {"callId": f"s{i}", "name": "bash", "turn": 1, "step": i + 1,
+                                    "arguments": {"cmd": f"echo {i}"}}})
+            seq += 1
+            if i < 10:
+                events.append({"type": "tool/result", "seq": seq, "time": BASE + 1000 + seq * 10,
+                               "data": {"message": {"toolCallId": f"s{i}", "isError": (i < 2),
+                                                    "content": "err" if i < 2 else "ok"}}})
+                seq += 1
+        events.append({"type": "turn/end", "seq": seq, "time": BASE + 5000,
+                       "data": {"turn": 1, "reason": {"kind": "completed"}}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d10_sig.jsonl", events)
+            rep, _, _ = cli.scan(str(log))
+
+        labels = [s["label"] for s in rep["signals"]]
+        self.assertIn("失败率偏高", labels)
+
+
 if __name__ == "__main__":
     unittest.main()

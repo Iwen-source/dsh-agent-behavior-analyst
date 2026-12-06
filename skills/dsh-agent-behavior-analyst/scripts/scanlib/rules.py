@@ -129,7 +129,11 @@ def r01(rep, th):
     if not total:
         return _f("R01", "medium", "工具效率", "工具失败率", "", [], {}, "",
                   skipped="日志里没有工具调用")
-    rate = counts["tool_errors"] / total
+    paired = counts["paired"]
+    if not paired:
+        return _f("R01", "medium", "工具效率", "工具失败率", "", [], {}, "",
+                  skipped="工具调用均无配对结果，无法计算失败率")
+    rate = counts["tool_errors"] / paired
     if rate < th["error_rate_medium"]:
         return None
     min_calls = th["min_calls_rate"]
@@ -140,19 +144,19 @@ def r01(rep, th):
         first = stat.get("first_error") or {}
         evidence.append(_ev(first.get("line"),
                             "%s：%d/%d 次失败；首条错误：%s"
-                            % (stat["name"], stat["errors"], stat["calls"],
+                            % (stat["name"], stat["errors"], stat.get("paired", stat["calls"]),
                                first.get("text") or "（无返回体）"),
                             first.get("seq")))
-    if total < min_calls:
+    if paired < min_calls:
         # 样本太小时百分比不可信：最多给 medium，标题里写明分母
         severity = "medium"
     else:
         severity = "high" if rate >= th["error_rate_high"] else "medium"
     names = "、".join(stat["name"] for stat in failing[:3]) or "（无）"
     sample_note = ""
-    if total < min_calls:
-        sample_note = "（样本仅 %d 次调用，低于 %d，比例不作评级依据）" % (total, min_calls)
-    return _f("R01", severity, "工具效率", "工具失败率 %s%%（%d/%d）%s" % (_pct(rate), counts["tool_errors"], total, sample_note),
+    if paired < min_calls:
+        sample_note = "（样本仅 %d 次有结果调用，低于 %d，比例不作评级依据）" % (paired, min_calls)
+    return _f("R01", severity, "工具效率", "工具失败率 %s%%（%d/%d）%s" % (_pct(rate), counts["tool_errors"], paired, sample_note),
               "失败调用集中在 %s。先看这些调用返回的错误原文，再判断是参数问题、路径权限问题还是工具本身不可用；"
               "笼统地让模型“小心一点”无效。" % names,
               evidence,
