@@ -1,4 +1,4 @@
-"""R4 regression tests for DSH parser and rule engine (D-04, D-09, D-10, D-12)."""
+"""R4 regression tests for DSH parser and rule engine (D-04, D-09, D-10, D-12, D-35, D-15, D-26, D-28)."""
 
 import json
 import os
@@ -381,6 +381,65 @@ class TestD12R17IntegrityChecks(unittest.TestCase):
         self.assertEqual(f_dup["severity"], "low")
         f_dup_med = rules.r17({"integrity": {"duplicate_results": 5}}, th)
         self.assertEqual(f_dup_med["severity"], "medium")
+
+
+class TestD35UnslicedReportListsAndCompressCase(unittest.TestCase):
+    """D-35 (+ D-14 case alignment): dsh.py must not pre-slice tools/attempt_errors/error_clusters."""
+
+    def test_top_1_preserves_full_tools_attempt_errors_and_error_clusters(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d35-top1", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            {"type": "tool/call", "seq": 2, "time": BASE + 1100,
+             "data": {"callId": "c1", "name": "read", "turn": 1, "step": 1, "arguments": {"path": "a.py"}}},
+            {"type": "tool/result", "seq": 3, "time": BASE + 1200,
+             "data": {"message": {"toolCallId": "c1", "isError": True, "content": "FileNotFoundError: a.py"}}},
+            {"type": "tool/call", "seq": 4, "time": BASE + 1300,
+             "data": {"callId": "c2", "name": "glob", "turn": 1, "step": 2, "arguments": {"pattern": "*.py"}}},
+            {"type": "tool/result", "seq": 5, "time": BASE + 1400,
+             "data": {"message": {"toolCallId": "c2", "isError": True, "content": "PermissionError: /root"}}},
+            {"type": "assistant/attempt", "seq": 6, "time": BASE + 1500,
+             "data": {"turn": 1, "stream": {"s1": {"type": "finish",
+                                                   "reason": {"kind": "error", "failure": {"message": "stream err 1"}}}}}},
+            {"type": "assistant/attempt", "seq": 7, "time": BASE + 1600,
+             "data": {"turn": 1, "stream": {"s2": {"type": "finish",
+                                                   "reason": {"kind": "error", "failure": {"message": "stream err 2"}}}}}},
+            {"type": "turn/end", "seq": 8, "time": BASE + 2000,
+             "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = _write_jsonl(tmp, "d35.jsonl", events)
+            rep1, ev1, meta1 = cli.scan(str(log), top=1)
+            md1 = cli.render_markdown(rep1, ev1, meta1, no_timestamp=True)
+
+        self.assertEqual(len(rep1["tools"]), 2)
+        self.assertEqual(len(rep1["tools_all"]), 2)
+        self.assertEqual(len(rep1["attempt_errors"]), 2)
+        self.assertEqual(len(rep1["error_clusters"]), 2)
+        self.assertIn("工具暴露面：2 个", md1)
+        self.assertNotIn("单一工具预设", md1)
+        self.assertIn("共 2 个工具，仅显示前 1 个工具", md1)
+        self.assertIn("共 2 条，仅显示前 1 条", md1)
+
+    def test_compress_tool_name_is_case_insensitive(self):
+        events = [
+            {"type": "session", "version": 4, "id": "d14-case", "createdAt": BASE},
+            {"type": "turn/start", "seq": 1, "time": BASE + 1000, "data": {"turn": 1}},
+            {"type": "tool/call", "seq": 2, "time": BASE + 1100,
+             "data": {"callId": "c1", "name": "Compress", "turn": 1, "step": 1,
+                      "arguments": {"content": "Summary of prior context " * 15}}},
+            {"type": "tool/result", "seq": 3, "time": BASE + 1200,
+             "data": {"message": {"toolCallId": "c1", "isError": False, "content": "ok"}}},
+            {"type": "turn/end", "seq": 4, "time": BASE + 2000,
+             "data": {"turn": 1, "reason": {"kind": "completed"}}},
+        ]
+        analyser = dsh.DshAnalyser()
+        for idx, ev in enumerate(events, 1):
+            ev["_line"] = idx
+            analyser.feed(ev)
+        rep = analyser.report()
+        self.assertEqual(len(rep["compactions"]), 1)
+        self.assertTrue(rep["compactions"][0].get("via_tool"))
 
 
 if __name__ == "__main__":

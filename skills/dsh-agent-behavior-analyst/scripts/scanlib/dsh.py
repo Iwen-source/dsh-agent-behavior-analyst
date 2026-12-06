@@ -388,7 +388,7 @@ class DshAnalyser:
                 "spawn": name in SPAWN_TOOLS,
                 "args": clip(str(args_text), 4000),
             })
-        if name == "compress":
+        if name.lower() == "compress":
             # DSH 的压缩是"工具式压缩"：摘要正文写在 arguments.content 里，
             # 日志不会产生 compaction/* 事件。不在这里翻译，§8 就会写"（无数据）"，
             # 而工具表又数出 compress 调用次数，报告自相矛盾。
@@ -1074,7 +1074,7 @@ class DshAnalyser:
             "event_types": [{"type": k, "count": v} for k, v in types.most_common()],
             "adequacy": adequacy,
             "integrity": integrity,
-            "tools": tools[:top],
+            "tools": tools,
             "tools_all": tools,
             "ptc": {
                 "calls": len(self.ptc), "roots": len(ptc_roots),
@@ -1088,7 +1088,7 @@ class DshAnalyser:
             "peak_jumps": peak_jumps,
             "retries": self.retries,
             "retry_count": len(self.retries),
-            "attempt_errors": self.attempt_errors[:top],
+            "attempt_errors": self.attempt_errors,
             "approvals": approvals,
             "approval_count": len(approvals),
             "approval_rejected": rejected,
@@ -1117,7 +1117,7 @@ class DshAnalyser:
                 "readonly_windows": len(windows),
                 "longest_readonly_window": longest,
             },
-            "error_clusters": clusters[:top],
+            "error_clusters": clusters,
             "gaps": sorted(self.gaps, key=lambda g: -g["ms"]),
             "read_repeats": read_repeats,
             "signals": signals[:40],
