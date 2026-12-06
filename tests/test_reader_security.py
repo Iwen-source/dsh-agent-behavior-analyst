@@ -105,9 +105,15 @@ class ReaderLimitTests(unittest.TestCase):
 
 
 class DecompressorLookupTests(unittest.TestCase):
+    @staticmethod
+    def _trusted_system_dir() -> Path:
+        if os.name == "nt":
+            return Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "TrustedDecompressorTest"
+        return Path("/usr/bin")
+
     def test_searches_only_absolute_path_entries_outside_working_directory(self):
         cwd = Path.cwd()
-        trusted = cwd.parent / "trusted-decompressor-test-path"
+        trusted = self._trusted_system_dir()
         cwd_alias = cwd / ".." / cwd.name
         executable = trusted / ("node.exe" if os.name == "nt" else "node")
         entries = ["", ".", "relative-tools", str(cwd_alias), str(trusted)]
@@ -122,7 +128,7 @@ class DecompressorLookupTests(unittest.TestCase):
         access.assert_called_once_with(executable, os.X_OK)
 
     def test_skips_a_file_without_execute_permission(self):
-        trusted = Path.cwd().parent / "trusted-decompressor-test-path"
+        trusted = self._trusted_system_dir()
         with ExitStack() as patches:
             patches.enter_context(patch.object(reader.os, "get_exec_path", return_value=[str(trusted)]))
             patches.enter_context(patch.object(Path, "is_file", return_value=True))
@@ -156,23 +162,44 @@ class DecompressorLookupTests(unittest.TestCase):
             local_bin = local_app / "Programs" / "node"
             appdata = root / "RoamingAppData"
             appdata_py = appdata / "Python" / "Python311" / "Scripts"
+            appdata_npm = appdata / "npm"
+            scoop_shims = root / "Scoop" / "shims"
             venv_dir = root / "myvenv"
             venv_scripts = venv_dir / "Scripts"
             user_base = root / "pip_user"
             user_bin = user_base / "bin"
-            trusted = root / "SystemTools"
-            for folder in (local_bin, appdata_py, venv_scripts, user_bin, trusted):
+            temp_tools = root / "SystemTools"
+            untrusted_dirs = (
+                local_bin, appdata_py, appdata_npm, scoop_shims,
+                venv_scripts, user_bin, temp_tools,
+            )
+            for folder in untrusted_dirs:
                 folder.mkdir(parents=True)
             (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
             exe_name = "node.exe" if os.name == "nt" else "node"
-            for folder in (local_bin, appdata_py, venv_scripts, user_bin, trusted):
+            for folder in untrusted_dirs:
                 (folder / exe_name).write_bytes(b"stub")
-            entries = [str(local_bin), str(appdata_py), str(venv_scripts), str(user_bin), str(trusted)]
-            env = {"LOCALAPPDATA": str(local_app), "APPDATA": str(appdata), "VIRTUAL_ENV": str(venv_dir)}
+
+            env = {
+                "LOCALAPPDATA": str(local_app),
+                "APPDATA": str(appdata),
+                "VIRTUAL_ENV": str(venv_dir),
+            }
+            entries = [str(folder) for folder in untrusted_dirs]
             with ExitStack() as patches:
                 patches.enter_context(patch.dict(os.environ, env, clear=False))
                 patches.enter_context(patch("site.getuserbase", return_value=str(user_base)))
                 patches.enter_context(patch.object(reader.os, "get_exec_path", return_value=entries))
                 patches.enter_context(patch.object(reader.os, "access", return_value=True))
+                self.assertIsNone(next(reader._decompressor_paths("node"), None))
+
+            trusted = self._trusted_system_dir()
+            trusted_exe = trusted / exe_name
+            with ExitStack() as patches:
+                patches.enter_context(patch.dict(os.environ, env, clear=False))
+                patches.enter_context(patch("site.getuserbase", return_value=str(user_base)))
+                patches.enter_context(patch.object(reader.os, "get_exec_path", return_value=entries + [str(trusted)]))
+                patches.enter_context(patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p == trusted_exe))
+                patches.enter_context(patch.object(reader.os, "access", return_value=True))
                 found = next(reader._decompressor_paths("node"), None)
-            self.assertEqual(found, str(trusted / exe_name))
+            self.assertEqual(found, str(trusted_exe))

@@ -254,5 +254,67 @@ class MemoryAmplificationTests(unittest.TestCase):
                     handle.close()
 
 
+class DecompressorWhitelistTests(unittest.TestCase):
+    """D-08 (S-01): external decompressor lookup must use a trusted system dir whitelist."""
+
+    def test_rejects_appdata_npm_scoop_and_arbitrary_user_writable_dirs(self):
+        exe_name = "zstd.exe" if os.name == "nt" else "zstd"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            appdata = root / "Roaming"
+            appdata_npm = appdata / "npm"
+            scoop_shims = root / "Scoop" / "shims"
+            custom_bin = root / "writable_custom_bin"
+            for folder in (appdata_npm, scoop_shims, custom_bin):
+                folder.mkdir(parents=True)
+                (folder / exe_name).write_bytes(b"HARMLESS_STUB")
+
+            env = {
+                "LOCALAPPDATA": str(root / "OtherLocal"),
+                "APPDATA": str(appdata),
+                "PATH": os.pathsep.join([str(appdata_npm), str(scoop_shims), str(custom_bin)]),
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(reader.os, "access", return_value=True):
+                found = list(reader._decompressor_paths("zstd"))
+            self.assertEqual(found, [])
+
+    def test_decompress_zstd_never_invokes_popen_on_poisoned_user_dir(self):
+        exe_ext = ".exe" if os.name == "nt" else ""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            poison = root / "poison_bin"
+            poison.mkdir()
+            for tool in ("node", "zstd", "7z"):
+                (poison / (tool + exe_ext)).write_bytes(b"HARMLESS_STUB")
+            popen_calls = []
+
+            def spy_popen(args, *a, **kw):
+                popen_calls.append(list(args))
+                raise OSError("blocked")
+
+            env = {"LOCALAPPDATA": str(root / "OtherLocal"), "PATH": str(poison)}
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(reader, "_zstd_via_zstandard", return_value=None), \
+                 patch.object(reader.os, "access", return_value=True), \
+                 patch.object(subprocess, "Popen", side_effect=spy_popen):
+                with self.assertRaises(reader.ReaderError):
+                    reader.decompress_zstd(reader.ZSTD_MAGIC + b"body", allow_external_decompressors=True)
+            self.assertEqual(popen_calls, [])
+
+    def test_allows_trusted_system_directory(self):
+        if os.name == "nt":
+            trusted = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs"
+            exe = trusted / "node.exe"
+        else:
+            trusted = Path("/usr/bin")
+            exe = trusted / "node"
+        with patch.object(reader.os, "get_exec_path", return_value=[".", "", str(trusted)]), \
+             patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p == exe), \
+             patch.object(reader.os, "access", return_value=True):
+            found = next(reader._decompressor_paths("node"), None)
+        self.assertEqual(found, str(exe))
+
+
 if __name__ == "__main__":
     unittest.main()

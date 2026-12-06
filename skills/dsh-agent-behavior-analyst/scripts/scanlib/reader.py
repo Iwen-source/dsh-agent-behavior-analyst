@@ -14,6 +14,7 @@ import codecs
 import gzip
 import io
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -227,26 +228,25 @@ def _is_within(path: Path, root: Path) -> bool:
 
 def _untrusted_user_roots() -> tuple[Path, ...]:
     roots = []
-    local_app = os.environ.get("LOCALAPPDATA")
-    if local_app:
-        roots.append(_norm_path(Path(local_app)))
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        roots.append(_norm_path(Path(appdata) / "Python"))
+    for var in ("LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "TEMP", "TMP", "TMPDIR", "SCOOP"):
+        value = os.environ.get(var)
+        if value:
+            roots.append(_norm_path(Path(value)))
     virtual_env = os.environ.get("VIRTUAL_ENV")
     if virtual_env:
-        roots.append(_norm_path(Path(virtual_env) / "Scripts"))
-        roots.append(_norm_path(Path(virtual_env) / "bin"))
+        roots.append(_norm_path(Path(virtual_env)))
     try:
         import site
         user_base = site.getuserbase()
         if user_base:
-            roots.append(_norm_path(Path(user_base) / "bin"))
-            roots.append(_norm_path(Path(user_base) / "Scripts"))
-    except Exception:
+            roots.append(_norm_path(Path(user_base)))
+    except (ImportError, OSError, AttributeError):
         pass
     with suppress(RuntimeError):
-        roots.append(_norm_path(Path.home() / ".local" / "bin"))
+        roots.append(_norm_path(Path.home()))
+    if os.name != "nt":
+        roots.append(_norm_path(Path("/tmp")))
+        roots.append(_norm_path(Path("/var/tmp")))
     return tuple(roots)
 
 
@@ -260,8 +260,44 @@ def _is_untrusted_decompressor_dir(directory: Path) -> bool:
     return False
 
 
+def _trusted_decompressor_roots() -> tuple[Path, ...]:
+    roots = []
+    if os.name == "nt":
+        for var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+            value = os.environ.get(var)
+            if value:
+                roots.append(_norm_path(Path(value)))
+        system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        if system_root:
+            roots.append(_norm_path(Path(system_root) / "System32"))
+            roots.append(_norm_path(Path(system_root) / "SysWOW64"))
+    else:
+        for system_dir in ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/local/sbin"):
+            roots.append(_norm_path(Path(system_dir)))
+    return tuple(roots)
+
+
+def _is_trusted_decompressor_dir(directory: Path) -> bool:
+    norm = _norm_path(directory)
+    if _is_untrusted_decompressor_dir(directory):
+        return False
+    if not any(_is_within(norm, root) for root in _trusted_decompressor_roots()):
+        return False
+    if os.name != "nt":
+        try:
+            st = os.stat(norm)
+        except OSError:
+            pass
+        else:
+            if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
+                return False
+            if st.st_uid != 0:
+                return False
+    return True
+
+
 def _decompressor_paths(program: str):
-    """Resolve decompressor binaries from absolute PATH entries outside CWD and user-writable dirs."""
+    """Resolve decompressor binaries strictly from trusted system directories on PATH."""
     names = (program + ".exe",) if os.name == "nt" else (program, program + ".exe")
     current_directory = _norm_path(Path(os.curdir))
     directories = []
@@ -271,7 +307,7 @@ def _decompressor_paths(program: str):
             continue
         if _norm_path(directory) == current_directory:
             continue
-        if _is_untrusted_decompressor_dir(directory):
+        if not _is_trusted_decompressor_dir(directory):
             continue
         directories.append(directory)
     for name in names:
