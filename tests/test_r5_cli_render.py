@@ -370,5 +370,125 @@ class TestD06RenderEscaping(unittest.TestCase):
         self._assert_no_raw_injection(md)
 
 
+class TestD09RenderSlicing(unittest.TestCase):
+    """D-09: render.py display slicing by top for unsliced and pre-sliced report lists."""
+
+    def _base_rep(self, n=5):
+        return {
+            "format": "dsh-v4",
+            "session": {"id": "sess-d09", "created_at": 1796484000000},
+            "model": {"name": "test-model", "context_window": 128000},
+            "counts": {
+                "events": 50,
+                "tool_calls": 10,
+                "tool_errors": 0,
+                "error_pct": 0.0,
+                "turns": 2,
+                "steps": 2,
+                "llm_calls": 2,
+                "result_bytes_p95": 100,
+                "user_messages": n,
+                "injected_messages": 0,
+                "agent_messages": 0,
+                "attachment_messages": 0,
+                "waiting_gaps": 0,
+            },
+            "ptc": {"calls": 0, "roots": 0, "tools": []},
+            "tools": [],
+            "tools_all": [],
+            "loops": [],
+            "usage": {},
+            "turns": [],
+            "turn_reasons": {},
+            "compactions": [],
+            "approvals": [
+                {"line": i, "tool": "bash", "outcome": "approved", "reason": "r%d" % i}
+                for i in range(1, n + 1)
+            ],
+            "retries": [
+                {"line": i, "code": "429", "retry": 1, "max": 3, "message": "retry-%d" % i}
+                for i in range(1, n + 1)
+            ],
+            "jobs": [],
+            "subagents": [],
+            "delegation": {},
+            "delegation_calls": [
+                {"line": i, "name": "Agent", "spawn": True, "args": "task-%d" % i}
+                for i in range(1, n + 1)
+            ],
+            "users": [
+                {
+                    "line": i,
+                    "turn": 1,
+                    "kind": "user",
+                    "chars": render.KEEP_TEXT_CHARS + 10 if i == n else 10,
+                    "text": "user-msg-%d" % i,
+                }
+                for i in range(1, n + 1)
+            ],
+            "user_repeats": [
+                {"from_line": i, "to_line": i + 10, "similarity": 0.95}
+                for i in range(1, n + 1)
+            ],
+            "constraints": [],
+            "serial": {
+                "longest_readonly_window": {},
+                "readonly_windows": 0,
+                "one_call_steps": 0,
+                "serial_runs": 0,
+                "examples": [],
+            },
+            "error_clusters": [],
+            "signals": [],
+            "event_types": [],
+            "adequacy": {"verdict": "sufficient", "reasons": []},
+            "integrity": {},
+        }
+
+    def test_unsliced_lists_sliced_by_top_and_full_truncated_count_preserved(self):
+        rep = self._base_rep(n=5)
+        evaluation = {"findings": [], "skipped": [], "summary": {"evaluated": 0, "passed": 0}}
+        meta = {"path": "x.jsonl", "bytes": 100, "syntax": "jsonl", "decoder": "utf-8", "top": 2}
+
+        md = render.render_markdown(rep, evaluation, meta, no_timestamp=True)
+
+        # approvals: top 2 shown, item 5 hidden, _more shown
+        self.assertIn("r1", md)
+        self.assertIn("r2", md)
+        self.assertNotIn("r5", md)
+        # retries: top 2 shown, item 5 hidden
+        self.assertIn("retry-1", md)
+        self.assertIn("retry-2", md)
+        self.assertNotIn("retry-5", md)
+        # delegation_calls: top 2 shown, item 5 hidden
+        self.assertIn("task-1", md)
+        self.assertIn("task-2", md)
+        self.assertNotIn("task-5", md)
+        # users: top 2 shown, item 5 hidden, but truncated count (from item 5) still reported!
+        self.assertIn("user-msg-1", md)
+        self.assertIn("user-msg-2", md)
+        self.assertNotIn("user-msg-5", md)
+        self.assertIn("其中 1 条超过", md)
+        # user_repeats: top 2 shown, L5 hidden
+        self.assertIn("L1", md)
+        self.assertIn("L2", md)
+        self.assertNotIn("L15", md)
+        # _more note appears for truncated tables
+        self.assertIn("共 5 条，仅显示前 2 条", md)
+
+    def test_presliced_lists_compatible_without_more_note(self):
+        rep = self._base_rep(n=2)
+        evaluation = {"findings": [], "skipped": [], "summary": {"evaluated": 0, "passed": 0}}
+        meta = {"path": "x.jsonl", "bytes": 100, "syntax": "jsonl", "decoder": "utf-8", "top": 2}
+
+        md = render.render_markdown(rep, evaluation, meta, no_timestamp=True)
+        self.assertIn("r1", md)
+        self.assertIn("r2", md)
+        self.assertIn("retry-2", md)
+        self.assertIn("task-2", md)
+        self.assertIn("user-msg-2", md)
+        self.assertNotIn("仅显示前", md)
+
+
 if __name__ == "__main__":
     unittest.main()

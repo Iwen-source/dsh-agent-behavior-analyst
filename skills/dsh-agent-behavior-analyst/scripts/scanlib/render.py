@@ -338,26 +338,37 @@ def _compaction(rep):
     return body
 
 
-def _approvals(rep):
-    if not rep.get("approvals"):
+def _approvals(rep, top=None):
+    approvals = rep.get("approvals") or []
+    if not approvals:
         return "（无审批事件）"
+    shown = approvals[:top] if top is not None else approvals
     rows = [[item["line"], item["tool"], item.get("outcome"),
-             item.get("reason") or "-"] for item in rep["approvals"]]
-    return table(["行", "工具", "结果", "理由"], rows, ["r", "l", "l", "l"])
+             item.get("reason") or "-"] for item in shown]
+    body = table(["行", "工具", "结果", "理由"], rows, ["r", "l", "l", "l"])
+    return body + (_more(len(approvals), top) if top is not None else "")
 
 
-def _retries(rep):
+def _retries(rep, top=None):
     body = "（无模型层重试）"
-    if rep.get("retries"):
+    retries = rep.get("retries") or []
+    if retries:
+        shown = retries[:top] if top is not None else retries
         body = table(["行", "错误码", "重试次", "说明"],
                      [[item["line"], item["code"], "%s/%s" % (item.get("retry"), item.get("max")),
-                       item["message"]] for item in rep["retries"]],
+                       item["message"]] for item in shown],
                      ["r", "l", "l", "l"])
-    if rep.get("attempt_errors"):
+        if top is not None:
+            body += _more(len(retries), top)
+    attempt_errors = rep.get("attempt_errors") or []
+    if attempt_errors:
+        shown_err = attempt_errors[:top] if top is not None else attempt_errors
         body += "\n\n流式生成中断：\n\n" + table(
             ["行", "类型", "说明"],
-            [[item["line"], item["kind"], item["message"]] for item in rep["attempt_errors"]],
+            [[item["line"], item["kind"], item["message"]] for item in shown_err],
             ["r", "l", "l"])
+        if top is not None:
+            body += _more(len(attempt_errors), top)
     return body
 
 
@@ -369,7 +380,7 @@ def _jobs(rep):
     return table(["行", "类型", "标签", "状态"], rows, ["r", "l", "l", "l"])
 
 
-def _subagents(rep):
+def _subagents(rep, top=None):
     parts = []
     if rep.get("subagents"):
         parts.append(table(["行", "模式", "标签", "模型"],
@@ -409,42 +420,55 @@ def _subagents(rep):
     delegation = rep.get("delegation") or {}
     if not children and delegation.get("link_note"):
         parts.append("> " + _markdown_text(delegation["link_note"]))
-    if rep.get("delegation_calls"):
-        parts.append("委派调用：\n\n" + table(
+    delegation_calls = rep.get("delegation_calls") or []
+    if delegation_calls:
+        shown_calls = delegation_calls[:top] if top is not None else delegation_calls
+        section = "委派调用：\n\n" + table(
             ["行", "工具", "类型", "参数摘录"],
             [[item["line"], item["name"], "发起" if item.get("spawn") else "控制面",
-              clip(item["args"] or "", 200)] for item in rep["delegation_calls"]],
-            ["r", "l", "l", "l"]))
+              clip(item["args"] or "", 200)] for item in shown_calls],
+            ["r", "l", "l", "l"])
+        if top is not None:
+            section += _more(len(delegation_calls), top)
+        parts.append(section)
     return "\n\n".join(parts) or "（无）"
 
 
-def _users(rep):
+def _users(rep, top=None):
     kinds = {"user": "用户", "injected": "系统注入", "agent": "代理消息",
              "attachment": "附件", "notice": "通知"}
     def _cell_chars(item):
         chars = item["chars"]
         return "%d †" % chars if chars > KEEP_TEXT_CHARS else "%d" % chars
 
+    users = rep["users"]
+    shown_users = users[:top] if top is not None else users
     rows = [[item["line"], item["turn"] if item.get("turn") is not None else "—",
              kinds.get(item.get("kind") or "user", "?"),
              _cell_chars(item), clip(item["text"], 160)]
-            for item in rep["users"]]
+            for item in shown_users]
     body = table(["行", "轮", "类型", "字数", "内容摘录"], rows, ["r", "r", "l", "r", "l"])
+    if top is not None:
+        body += _more(len(users), top)
     counts = rep["counts"]
     body += ("\n\n> 真实用户输入 %d 条；系统注入 %d 条、代理消息 %d 条、附件 %d 条已单独归类，"
              "不参与\"用户意图/重复交代\"判断。附件行只是图片/文件元数据，不是指令。"
              % (counts.get("user_messages", 0), counts.get("injected_messages", 0),
                 counts.get("agent_messages", 0), counts.get("attachment_messages", 0)))
-    truncated = [item for item in rep["users"] if item["chars"] > KEEP_TEXT_CHARS]
+    truncated = [item for item in users if item["chars"] > KEEP_TEXT_CHARS]
     if truncated:
         body += ("\n\n> 字数为原文实测长度；其中 %d 条超过 %d 字符，正文只保留前 %d 字符用于摘录（记 †），"
                  "字数仍按原文计，故逐条字数之和等于系统注入合计。"
                  % (len(truncated), KEEP_TEXT_CHARS, KEEP_TEXT_CHARS))
-    if rep.get("user_repeats"):
+    user_repeats = rep.get("user_repeats") or []
+    if user_repeats:
+        shown_repeats = user_repeats[:top] if top is not None else user_repeats
         body += "\n\n重复交代：\n\n" + table(
             ["首见行", "再次行", "相似度"],
             [["L%s" % item["from_line"], "L%s" % item["to_line"], "%.2f" % item["similarity"]]
-             for item in rep["user_repeats"]], ["l", "l", "r"])
+             for item in shown_repeats], ["l", "l", "r"])
+        if top is not None:
+            body += _more(len(user_repeats), top)
     drift = rep.get("goal_drift") or {}
     if drift.get("goal_terms"):
         coverage = drift.get("coverage")
@@ -581,11 +605,12 @@ def render_markdown(rep, evaluation, meta, no_timestamp=False):
     sections.append(("上下文与缓存成本", _context(rep)))
     sections.append(("轮次与步骤", _turns(rep, meta.get("top", 30))))
     sections.append(("压缩与裁剪", _compaction(rep)))
-    sections.append(("审批与权限", _approvals(rep)))
-    sections.append(("模型重试与中断", _retries(rep)))
+    top = meta.get("top", 12)
+    sections.append(("审批与权限", _approvals(rep, top)))
+    sections.append(("模型重试与中断", _retries(rep, top)))
     sections.append(("后台任务", _jobs(rep)))
-    sections.append(("子代理与委派", _subagents(rep)))
-    sections.append(("用户输入与目标", _users(rep)))
+    sections.append(("子代理与委派", _subagents(rep, top)))
+    sections.append(("用户输入与目标", _users(rep, top)))
     sections.append(("约束清单", _constraints(rep)))
     sections.append(("并行与串行", _serial(rep)))
     sections.append(("错误聚类", _clusters(rep, meta.get("top", 12))))
