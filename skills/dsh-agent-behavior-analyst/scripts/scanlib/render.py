@@ -294,6 +294,23 @@ def _compaction(rep):
         rows.append(["#%s" % item["id"], item.get("start_line"), item.get("end_line"),
                      item.get("summary_chars", 0), item.get("summary_line")])
     body = table(["压缩", "开始行", "结束行", "摘要字数", "摘要行"], rows, ["l", "r", "r", "r", "r"])
+    # 自洽校验：工具表数出的 compress 次数必须与本表登记次数一致，否则必须说清楚差在哪
+    tool_compress = 0
+    for stat in rep.get("tools_all") or []:
+        if str(stat.get("name", "")).lower() == "compress":
+            tool_compress = stat.get("calls", 0)
+    if tool_compress and not rows:
+        body = ("工具表记录 **compress %d 次**，但日志里没有可取出的摘要正文"
+                "（`arguments.content` 为空或已被裁剪）。\n\n"
+                "> 这不是\"没有压缩\"，是\"压缩发生了、摘要不可见\"——不要据此判断上下文未被折叠。"
+                % tool_compress)
+    elif tool_compress and len(rows) != tool_compress:
+        body += ("\n\n> 工具表 compress **%d 次**，本节登记 **%d 次**，差额 %d 次无摘要正文。"
+                 "差额是日志缺失，不是未发生。"
+                 % (tool_compress, len(rows), tool_compress - len(rows)))
+    elif rows and rep.get("compress_no_body"):
+        body += ("\n\n> 另有 %d 次 compress 调用未带摘要正文，未计入上表（属日志缺失）。"
+                 % rep["compress_no_body"])
     risks = rep.get("compaction_risks") or []
     if risks:
         body += ("\n\n**压缩摘要对硬约束的覆盖**（辅助信号 E3，不代表约束已失效；"

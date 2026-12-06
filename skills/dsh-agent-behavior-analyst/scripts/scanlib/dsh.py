@@ -253,6 +253,7 @@ class DshAnalyser:
         self.approvals_asked = []
         self.approvals_decided = {}
         self.compactions = {}
+        self.compress_no_body = 0
         self.prunes = []
         self.jobs = {}
         self.subagents = []
@@ -383,6 +384,11 @@ class DshAnalyser:
                 "spawn": name in SPAWN_TOOLS,
                 "args": clip(str(args_text), 4000),
             })
+        if name == "compress":
+            # DSH 的压缩是"工具式压缩"：摘要正文写在 arguments.content 里，
+            # 日志不会产生 compaction/* 事件。不在这里翻译，§8 就会写"（无数据）"，
+            # 而工具表又数出 compress 调用次数，报告自相矛盾。
+            self._note_tool_compaction(line, seq, args)
         key = (_key(turn), _key(data.get("step")))
         step = self.steps.setdefault(key, {"calls": 0, "line": line, "start": ts,
                                            "end": None, "names": []})
@@ -511,6 +517,31 @@ class DshAnalyser:
             "summary_chars": 0, "summary_line": None,
             "_start_position": None,
         })
+
+    def _note_tool_compaction(self, line, seq, args):
+        """把 DSH 的 compress 工具调用登记成一次压缩（摘要正文在 arguments.content 里）。"""
+        payload = args
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                payload = {}
+        text = ""
+        if isinstance(payload, dict):
+            text = text_of_content(payload.get("content") or payload.get("summary") or "")
+        if not text:
+            # 摘要正文缺失：不造 0 字数的假行，改为单独计数，由 §8 说明"摘要不可见"
+            self.compress_no_body += 1
+            return
+        entry = self._compaction({"compactionId": "t%d" % line}, line)
+        entry.update(start_line=line, start_seq=seq, end_line=line, end_seq=seq,
+                     via_tool=True)
+        if entry["_start_position"] is None:
+            entry["_start_position"] = self.counts["events"]
+        entry["summary_chars"] = len(text)
+        entry["summary_line"] = line
+        entry["summary_seq"] = seq
+        entry["summary_text"] = clip(text, 12000)
 
     def _h_compaction_start(self, data, line, seq, ts, turn):
         entry = self._compaction(data, line)
@@ -1057,6 +1088,7 @@ class DshAnalyser:
             "approval_rejected": rejected,
             "compactions": [{k: v for k, v in item.items() if k not in ("summary_text", "_start_position")}
                             for item in compactions],
+            "compress_no_body": self.compress_no_body,
             "compaction_risks": compaction_risks,
             "prunes": self.prunes,
             "jobs": jobs[:top],
