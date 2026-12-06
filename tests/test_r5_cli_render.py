@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -647,6 +648,60 @@ class TestD14CompactionReconciliation(unittest.TestCase):
             self.assertIn("#p1", out)
             self.assertIn("#t6", out)
             self.assertNotIn("差额 -", out)
+
+
+class TestD16NoBytecodePollution(unittest.TestCase):
+    """D-16 (CORE-10 / DIST-04 / SEC-13): zero submodule .pyc pollution without -B."""
+
+    def _copy_scripts(self, dst):
+        shutil.copytree(
+            SCRIPTS,
+            dst,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+
+    def _clean_env(self, extra=None):
+        env = os.environ.copy()
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        if extra:
+            env.update(extra)
+        return env
+
+    def _list_pyc(self, root):
+        return sorted(p.name for p in Path(root).rglob("*.pyc"))
+
+    def test_script_entrypoint_writes_zero_pyc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_copy = Path(tmp) / "scripts"
+            self._copy_scripts(scripts_copy)
+            proc = subprocess.run(
+                [sys.executable, str(scripts_copy / "dsh_log_scan.py"), "--version"],
+                capture_output=True,
+                text=True,
+                env=self._clean_env(),
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(self._list_pyc(scripts_copy), [])
+
+    def test_module_and_console_entrypoints_write_zero_submodule_pyc(self):
+        for label, cmd_tail in (
+            ("python -m scanlib", ["-m", "scanlib", "--version"]),
+            ("console_script", ["-c", "from scanlib.cli import main; raise SystemExit(main(['--version']))"]),
+        ):
+            with self.subTest(entrypoint=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    scripts_copy = Path(tmp) / "scripts"
+                    self._copy_scripts(scripts_copy)
+                    proc = subprocess.run(
+                        [sys.executable, *cmd_tail],
+                        capture_output=True,
+                        text=True,
+                        env=self._clean_env({"PYTHONPATH": str(scripts_copy)}),
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    pycs = self._list_pyc(scripts_copy)
+                    submodule_pycs = [name for name in pycs if not name.startswith("__init__.")]
+                    self.assertEqual(submodule_pycs, [], msg=f"{label} wrote submodule .pyc: {pycs}")
 
 
 if __name__ == "__main__":

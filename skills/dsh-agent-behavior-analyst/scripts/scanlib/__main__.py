@@ -1,5 +1,7 @@
 import sys
 
+sys.dont_write_bytecode = True
+
 MIN_PYTHON = (3, 9)
 
 if tuple(sys.version_info[:2]) < MIN_PYTHON:
