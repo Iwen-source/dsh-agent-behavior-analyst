@@ -18,5 +18,5 @@ import sys
 # 无法在模块内拦截；所有子模块（cli/dsh/render/reader/rules/...）的 .pyc 将保持为 0。
 sys.dont_write_bytecode = True
 
-__version__ = "0.5.11"
+__version__ = "0.5.12"
 __all__ = ["__version__"]
