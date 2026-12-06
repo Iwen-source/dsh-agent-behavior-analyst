@@ -1,6 +1,6 @@
 # dsh-agent-behavior-analyst 风险排查报告
 
-> 排查对象：`D:\Codex\workspace\dsh-agent-behavior-analyst`（v0.5.1）
+> 排查对象：`dsh-agent-behavior-analyst` 仓库（历史基线 v0.5.1；v0.5.12 完成历史欠账复核收口）
 > 排查方式：全量阅读源码 + 文档/打包清单核对 + 针对可疑点写最小复现脚本实测
 > 基线：修复前 `python -m unittest discover -s tests` → 173 tests OK（skipped=2）；修复后 182 tests OK（skipped=2）
 > 结论：项目整体结构清晰、边界意识强；确认 10 个可复现/可证实的缺陷（R-01~R-10）、3 类设计风险（S-01~S-03）、2 处打包问题（P-01~P-02）与 4 处文档偏差（D-01~D-04）。R-01~R-10、P-01、D-01~D-04 已修复并补回归测试；S-01~S-03 与 P-02 记录为待决策/待验证项。
@@ -27,11 +27,11 @@
 | R-08 | 低 | 一致性 | `step/end` 没有时间戳时会把已有 end 清空（当前字段未被读取） | 已修复，已验证 |
 | R-09 | 低 | 健壮性 | `collect_files` 排序时 `stat()` 无 OSError 保护，并发删除会让 `--list` 直接退出 1 | 已修复，代码核对 |
 | R-10 | 低 | UX | `--format json --check/--list` 静默输出 Markdown | 已修复，已验证 |
-| S-01 | 中 | 安全 | 解压器从 PATH 查找，PATH 中靠前的可写目录可被投毒 | 设计风险 |
-| S-02 | 中 | 安全 | 512MB 解压结果 + str + StringIO 复制，峰值可达 1.0–1.5GB | 设计风险 |
-| S-03 | 低 | 安全 | 脱敏是模式匹配，未知格式的密钥仍可能漏出 | 设计风险 |
+| S-01 | 中 | 安全 | 解压器从 PATH 查找，PATH 中靠前的可写目录可被投毒 | 已修复（v0.5.12：受信系统目录白名单 + 拒绝可写目录） |
+| S-02 | 中 | 安全 | 512MB 解压结果 + str + StringIO 复制，峰值可达 1.0–1.5GB（实测 6.00x） | 已修复（v0.5.12：流式解码，峰值降至 1.04–1.18x） |
+| S-03 | 低 | 安全 | 脱敏是模式匹配，未知格式的密钥仍可能漏出 | 已加固（v0.5.12：扩充模式库 + 截断前脱敏 + `scan()` 默认脱敏；仍声明非数学保证） |
 | P-01 | 低 | 打包 | npm `files` 未包含 `plugin.json` 与 `.claude-plugin/` | 已修复，npm pack 已验证 |
-| P-02 | 低 | 打包 | Antigravity 的 `plugin.json` 没有 `skills` 字段，是否靠目录约定发现未验证 | 待验证（需 Antigravity 宿主） |
+| P-02 | 低 | 打包 | Antigravity 的 `plugin.json` 顶层 `skills` 字段与目录发现规范 | 已按官方规范移除非标准顶层 `skills` 字段（v0.5.12）；真机宿主加载待实机验证 |
 | D-01 | 低 | 文档 | README 规则表把 R02/R09 的维度写成“漂移” | 已修正 |
 | D-02 | 低 | 文档 | Antigravity 的 prompt 口径漏写 `cache_write` | 已修正 |
 | D-03 | 低 | 文档 | `--check` 的“六项”与实际阻断项不一致 | 已修正 |
@@ -279,3 +279,12 @@ python -m ruff check .
 ```
 
 > 说明：本次排查用的 `.audit_tmp/` 临时脚本已删除，不进入仓库。
+
+## 9. v0.5.12 历史欠账收口记录
+
+| 编号 | 收口结论 | 实现与验证摘要 |
+| --- | --- | --- |
+| **S-01** | 已修复 | 外部解压器（仅在显式 `--allow-external-decompressors` 时启用）改为受信系统目录白名单并拒绝用户可写目录，堵住 `APPDATA\npm`、`Scoop\shims` 及前置可写目录投毒路径。 |
+| **S-02** | 已修复 | 改用流式解码与 `TextIOWrapper(BytesIO)`，将 `tracemalloc` 解压内存峰值由实测 **6.00x** 降至 **1.04–1.18x**。 |
+| **S-03** | 已加固（声明非保证） | 扩充凭据/PII 模式库（覆盖 18 位身份证、前缀凭据键、Base64 Bearer、`ASIA*`、PGP、`C:/Users/`、`/Users/`、零宽绕过与截断态 PEM），改为截断前脱敏，且 Python API `scan()` 默认开启脱敏；文档明确声明模式匹配非数学意义零泄露保证。 |
+| **P-02** | 已修复（待实机验证） | 按 Antigravity 官方目录发现规范移除 `plugin.json` 中非标准顶层 `skills` 字段并同步单测与文档；真机 Antigravity 宿主动态加载仍标注为“待实机验证”。 |

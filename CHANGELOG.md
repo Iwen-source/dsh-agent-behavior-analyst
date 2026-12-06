@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.5.12 — 2026-12-06
+
+### Fixed
+- **解码容错与安全加固（D-01 / D-02 / D-05 / D-07 / D-08 / D-21 / D-32）**：
+  - 截断或损坏的 `.gz` / `.zst` 日志统一捕获为可读 `ReaderError`（`exit 1`），不再抛出未捕获 Traceback、不再静默产出 0 事件或误报缺 `zstandard`。
+  - 改用流式解码，将解压 `tracemalloc` 内存峰值由 6.00x 降至 1.04–1.18x（收口 `AUDIT.md` S-02）。
+  - `--allow-external-decompressors` 外部解压器改为受信系统目录白名单并拒绝用户可写目录（收口 S-01）；Windows 下拦截 NTFS ADS 路径。
+  - 扩充 `redact.py` 凭据与 PII 模式库（覆盖 18 位身份证、前缀凭据键、Base64 Bearer、`ASIA*`、PGP、`C:/Users/`、`/Users/`、零宽绕过与截断态 PEM），收窄 `reader.py` 宽泛异常捕获。
+- **规则引擎与口径修复（D-04 / D-09 / D-10 / D-12 / D-15 / D-25 / D-26）**：
+  - 改为截断前脱敏，消除长 PEM 私钥截断后泄漏（收口 S-03）。
+  - `--top N` 不再截断规则引擎输入列表，仅限制报告展示行数。
+  - 工具失败率与 R01 分母统一为配对结果数 `paired`；R17 纳入 `bad_lines`、`seq_breaks` 与 `duplicate_results`。
+  - `counts.injected_messages` 分类互斥，不再与 `attachment`/`notice` 重复加总；清理死键 `spawn_prompt_min_hits` 并补齐 `examples/thresholds.json` 缺失键。
+- **CLI、渲染与路径策略修复（D-03 / D-06 / D-11 / D-13 / D-14 / D-16 / D-20 / D-22 / D-27）**：
+  - 目录模式 + `--link-subagents` 严格校验会话根路径策略；`render.py:_tools()` 对工具名转义并过滤 BiDi/零宽控制符防 Markdown 注入。
+  - `--no-timestamp` 对 `--format json` 生效（移除 `generated_at` / `elapsed_s`）；`--list` 增加确定性次级排序键。
+  - 修复 `--redact-paths` 空格路径、`file://` 与 `<path>` 二次转义问题；修复 §8 协议/工具混合压缩负数差额；`scan()` Python API 默认开启脱敏；`scanlib/__init__.py` 提前关闭字节码写入减少 `.pyc` 污染。
+- **打包、门禁与文档同步（D-17 / D-18 / D-19 / D-23 / D-24 / D-29 / D-30 / D-31 / D-33）**：
+  - `package.json` 排除 `*.egg-info`；`pyproject.toml` 迁移至 PEP 639 SPDX `license = "MIT"`；按 Antigravity 规范移除 `plugin.json` 非标准顶层 `skills` 字段（收口 P-02）。
+  - 新增 `tools/verify_claims.py` 校验 6 处清单版本、阈值键集、规则数、代码卫生与文档同步；修复 `tools/preflight.py` 临时文件残留与跨解释器 `ruff` 提示。
+  - 补全 `SKILL.md` / `supported-formats.md` Antigravity 插件候选路径，统一 `README.md` / `dsh-log-format.md` / `output-template.md` / `AUDIT.md` 版本号、测试数、目录树、R01–R20 维度门槛、zstd 回退策略与历史欠账状态。
+
+### Tests
+- **回归测试（229 → 319）**：新增 `tests/test_r2_reader_redact.py`、`tests/test_r4_engine_rules.py`、`tests/test_r5_cli_render.py` 三个测试文件，补齐 R01–R20 正负边界测试与解码/脱敏/渲染/CLI 安全回归。
+
+### Verified
+- `python -B tools/verify_claims.py --check-docs` → 全部 PASS（exit 0）。
+- `py -3.14 -m ruff check .` → `All checks passed!`。
+- `python -B -m unittest discover -s tests` → `Ran 319 tests, OK (skipped=2)`。
+
+### Known limits
+- **CPython `.pyc` 边界**：未传 `-B` 运行 `python -m scanlib` 或 editable 安装入口时，CPython 在执行 `scanlib/__init__.py` 前仍会为 `__init__.py` 自身落盘 1 个 `.pyc`（子模块为 0）；建议继续使用 `-B`。
+- **脱敏边界**：脱敏基于模式匹配实现，并非数学意义上的零泄露保证（无固定前缀的高熵随机串或自定义格式凭据仍可能漏出），对外分享前请人工复核。
+- **宿主实机验证**：Antigravity 宿主对 `plugin.json` 的动态加载待真机环境验证；本机当前无真实 DSH 技能注入会话，DSH 装机验证需在 DSH 关闭窗口另排。
+
 ## v0.5.11 — 2026-12-06
 
 ### Added
@@ -165,7 +200,7 @@
 
 ### Tests & Maintenance
 - **锁住全量插件清单版本一致性**：`tests/test_dsh_plugin.py` 的 `test_versions_stay_in_sync` 扩展校验 `package.json`、`pyproject.toml`、`scanlib.__version__`、`plugin.json`、`.claude-plugin/plugin.json` 与 `.claude-plugin/marketplace.json`。
-- **回归测试（173 → 183）**：纳入 `AUDIT.md` 风险排查记录，`.gitignore` 增加 `.memsearch/`，并清理 5 个已合并远端分支。
+- **回归测试（173 → 182）**：纳入 `AUDIT.md` 风险排查记录，`.gitignore` 增加 `.memsearch/`，并清理 5 个已合并远端分支。
 
 ## v0.5.1 — 2026-12-02
 
@@ -225,8 +260,7 @@
   另加软信号"后段反复退回产出"（只陈述纠偏次数与覆盖率，不下结论）。
 - 报告"用户输入与目标"一节新增 `目标漂移测量（R20）` 小表：最初目标词、后段窗口、
   覆盖率、纠偏语、是否被用户改掉。
-- 真实日志 fixture：`tests/fixtures/real-58events.v4.jsonl.gz`、
-  `real-30events.v4.jsonl.gz`（真实会话派生，脱敏+截断）与两份 `.golden.json` 快照，
+- 真实日志 fixture：原 `real-58events.v4.jsonl.gz` / `real-30events.v4.jsonl.gz`（后续版本已清理原始压缩包，仓库仅保留两份 `tests/fixtures/*.golden.json` 快照），
   以及 `synthetic-user-prompts.json`（按真实会话的测量值重造的锚点：24 条消息 /
   9 个目标词 / 覆盖 78% / 8 处纠正语；真实对话原文不随仓库分发）。
 - **Lint 与 3.9 兼容守卫**：`pyproject.toml` 增加 `[tool.ruff]`（target-version py39、
