@@ -17,6 +17,7 @@ from itertools import chain
 from pathlib import Path
 
 from . import __version__
+from . import reader as _reader
 from .adapters import STRUCTURED_FORMATS, adapt_events, detect_format
 from .dsh import DshAnalyser
 from .generic import analyse_generic
@@ -688,8 +689,37 @@ def is_within_session_roots(src, roots=None):
     return any(target == root or root in target.parents for root in allowed)
 
 
+_ADS_PATH_ERROR_MESSAGE = getattr(
+    _reader,
+    "ADS_PATH_ERROR_MESSAGE",
+    "不支持 Windows NTFS 备用数据流（ADS）路径。",
+)
+
+
+def _is_windows_ads_path(path_value):
+    """检测 Windows NTFS 备用数据流（ADS）路径；优先复用 reader.is_windows_ads_path。"""
+    detector = getattr(_reader, "is_windows_ads_path", None)
+    if detector is not None:
+        return bool(detector(path_value))
+    if os.name != "nt":
+        return False
+    text = os.fspath(path_value)
+    if not text or text == "-":
+        return False
+    rest = text
+    if rest.startswith("\\\\?\\UNC\\") or rest.startswith("\\\\?\\unc\\"):
+        rest = rest[8:]
+    elif rest.startswith(("\\\\?\\", "\\\\.\\")):
+        rest = rest[4:]
+    if len(rest) >= 2 and rest[0].isalpha() and rest[1] == ":":
+        rest = rest[2:]
+    return ":" in rest
+
+
 def _check_path_policy(source, *, is_list=False, is_link=False, allow_outside=False):
-    """执行路径白名单策略：仅拦截会话根外的自动枚举，放行显式单文件并给出 stderr 提示。"""
+    """执行路径白名单策略：始终拦截 Windows NTFS ADS，拦截会话根外自动枚举，放行显式单文件并给出 stderr 提示。"""
+    if str(source) != "-" and _is_windows_ads_path(source):
+        return 2, "出错 [PATH_POLICY]：%s\n" % _ADS_PATH_ERROR_MESSAGE
     if str(source) == "-" or allow_outside:
         return None, None
     path = Path(source)
@@ -767,6 +797,10 @@ def main(argv=None):
         sys.stderr.write(policy_msg)
     if policy_code is not None:
         return policy_code
+    for extra_path in (args.out, args.config):
+        if extra_path and _is_windows_ads_path(extra_path):
+            sys.stderr.write("出错 [PATH_POLICY]：%s\n" % _ADS_PATH_ERROR_MESSAGE)
+            return 2
 
     def clean_text(text):
         text = redact_str(text)

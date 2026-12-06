@@ -787,5 +787,48 @@ class TestD15UsersNoticeCount(unittest.TestCase):
         self.assertIn("通知 0 条已单独归类", body)
 
 
+class TestD21WindowsAdsPolicy(unittest.TestCase):
+    """D-21 (SEC-08): cli.py blocks Windows NTFS ADS paths for input, --out, and --config."""
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS ADS only applies on Windows")
+    def test_input_ads_path_blocked_even_with_allow_outside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "sample.jsonl"
+            _write_session_log(base, session_id="ADS_TEST")
+            ads_input = str(base) + ":hidden"
+            rc, _out, err = _run_main([ads_input, "--allow-outside-session-roots"])
+            self.assertEqual(rc, 2)
+            self.assertIn("[PATH_POLICY]", err)
+            self.assertIn("ADS", err)
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS ADS only applies on Windows")
+    def test_extended_prefix_ads_path_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "sample.jsonl"
+            _write_session_log(base, session_id="ADS_EXT")
+            ext_ads = "\\\\?\\" + str(base.resolve()) + ":stream"
+            rc, _out, err = _run_main([ext_ads, "--allow-outside-session-roots"])
+            self.assertEqual(rc, 2)
+            self.assertIn("[PATH_POLICY]", err)
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS ADS only applies on Windows")
+    def test_out_and_config_ads_paths_blocked(self):
+        sample = ROOT / "skills" / "dsh-agent-behavior-analyst" / "examples" / "sample_session.v4.jsonl"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_base = Path(tmp) / "report.md"
+            out_base.write_text("base", encoding="utf-8")
+            ads_out = str(out_base) + ":evil"
+            rc_out, _o1, err_out = _run_main([str(sample), "--out", ads_out])
+            self.assertEqual(rc_out, 2)
+            self.assertIn("[PATH_POLICY]", err_out)
+
+            cfg_base = Path(tmp) / "cfg.json"
+            cfg_base.write_text("{}", encoding="utf-8")
+            ads_cfg = str(cfg_base) + ":evil"
+            rc_cfg, _o2, err_cfg = _run_main([str(sample), "--config", ads_cfg])
+            self.assertEqual(rc_cfg, 2)
+            self.assertIn("[PATH_POLICY]", err_cfg)
+
+
 if __name__ == "__main__":
     unittest.main()
