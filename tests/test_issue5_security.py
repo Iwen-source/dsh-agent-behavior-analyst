@@ -298,6 +298,12 @@ class DiagnosticPathRedactionTests(unittest.TestCase):
         self.assertEqual(
             cli._redact_diagnostic_paths(text, paths, redact_paths=False), text)
 
+        windows_path = (
+            r"C:\Users\alice\AppData\Local\Temp\private root\session file.jsonl")
+        cleaned = cli._redact_diagnostic_paths(
+            "blocked %s end" % windows_path, [windows_path], redact_paths=True)
+        self.assertEqual(cleaned, "blocked <path> end")
+
     def test_policy_and_exception_stderr_follow_redact_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "private root"
@@ -322,8 +328,13 @@ class DiagnosticPathRedactionTests(unittest.TestCase):
                     for path in paths:
                         if redact_paths:
                             self.assertNotIn(path, stderr.getvalue())
+                            self.assertNotIn(Path(path).name, stderr.getvalue())
+                            self.assertNotIn("private root", stderr.getvalue())
                         else:
-                            self.assertIn(path, stderr.getvalue())
+                            # Credential/user redaction still applies when path
+                            # redaction is off; on Windows it rewrites the
+                            # C:\Users\<name> segment to C:\Users\[USER].
+                            self.assertIn(redact.redact_str(path), stderr.getvalue())
 
                 with self.subTest(kind="exception", redact_paths=redact_paths):
                     stderr = io.StringIO()
@@ -339,8 +350,13 @@ class DiagnosticPathRedactionTests(unittest.TestCase):
                     for path in paths:
                         if redact_paths:
                             self.assertNotIn(path, stderr.getvalue())
+                            self.assertNotIn(Path(path).name, stderr.getvalue())
+                            self.assertNotIn("private root", stderr.getvalue())
                         else:
-                            self.assertIn(path, stderr.getvalue())
+                            # Credential/user redaction still applies when path
+                            # redaction is off; on Windows it rewrites the
+                            # C:\Users\<name> segment to C:\Users\[USER].
+                            self.assertIn(redact.redact_str(path), stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -269,16 +269,20 @@ def _redact_diagnostic_paths(text, paths=(), *, redact_paths=False):
     arbitrary roots and paths containing spaces are covered even when the
     generic absolute-path patterns in ``mask_paths`` would not match them.
     """
-    text = redact_str(str(text))
+    text = str(text)
     if not redact_paths:
-        return text
+        return redact_str(text)
+    # Replace exact user-supplied paths before credential/user redaction.
+    # Otherwise redact_str rewrites e.g. C:\Users\alice to C:\Users\[USER],
+    # after which the exact path no longer matches and a space-containing
+    # filename can survive the generic mask.
     for variant in _diagnostic_path_variants(paths):
         text = re.sub(
             r"(?<![\w.-])" + re.escape(variant) + r"(?![\w.-])",
             "<path>",
             text,
         )
-    return mask_paths(text)
+    return mask_paths(redact_str(text))
 
 
 def check(src, mask=False, *, redact_paths=False, allow_external_decompressors=False):
