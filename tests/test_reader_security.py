@@ -66,7 +66,7 @@ class ReaderLimitTests(unittest.TestCase):
     def test_native_zstd_output_limit_stops_fallback(self):
         decoder = Mock()
         decoder.stream_reader.return_value = nullcontext(io.BytesIO(b"normal log"))
-        zstd = SimpleNamespace(ZstdDecompressor=lambda: decoder, ZstdError=ValueError)
+        zstd = SimpleNamespace(ZstdDecompressor=lambda **_kwargs: decoder, ZstdError=ValueError)
         with ExitStack() as patches:
             patches.enter_context(patch.dict(sys.modules, {"zstandard": zstd}))
             patches.enter_context(patch.object(reader, "MAX_INFLATE_BYTES", 8))
