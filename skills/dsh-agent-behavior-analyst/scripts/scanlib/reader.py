@@ -31,6 +31,7 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HEAD_BYTES = 1 << 16
 MAX_INFLATE_BYTES = 512 * 1024 * 1024
 READ_CHUNK_BYTES = 1 << 16
+MAX_ZSTD_WINDOW_KIB = 64 * 1024
 DECOMPRESS_TIMEOUT_SECONDS = 180
 DECOMPRESS_TIMEOUT_MESSAGE = "读取或解压超时，请先手工解压再扫描"
 
@@ -60,7 +61,7 @@ async function main() {
   // The parent bounds stdin before starting the decoder.
   const raw = fs.readFileSync(0);
   for (let offset = 0; offset < raw.length;) {
-    const decoder = zlib.createZstdDecompress();
+    const decoder = zlib.createZstdDecompress({ chunkSize: 65536 });
     decoder.end(raw.subarray(offset));
     for await (const chunk of decoder) {
       if (!process.stdout.write(chunk)) await once(process.stdout, 'drain');
@@ -126,15 +127,22 @@ class _LimitedStream:
         self.output = output
         self.deadline = deadline
 
-    def read(self, size):
+    def read(self, size=-1):
         if self.deadline is not None:
             _time_left(self.deadline)
-        # Read one extra byte to distinguish exact-limit EOF from overflow.
-        chunk = self.source.read(min(size, self.remaining + 1))
+        # Never let a decoder turn a bounded read into read-all: request at
+        # most the remaining budget plus one byte, which distinguishes an
+        # exact-limit EOF from overflow before the caller buffers the chunk.
+        if size is None or size < 0:
+            size = self.remaining + 1
+        requested = min(size, self.remaining + 1)
+        chunk = self.source.read(requested)
         if self.deadline is not None:
             _time_left(self.deadline)
         if isinstance(chunk, str):  # Programmatic stdin can be a text-only stream.
             chunk = chunk.encode("utf-8", "replace")
+        if len(chunk) > requested:
+            raise ReaderError("解压后端返回了超过请求大小的数据。")
         self.remaining -= len(chunk)
         if self.remaining < 0:
             raise _size_error(self.limit, output=self.output)
@@ -199,7 +207,7 @@ def _verify_zstd_frames_complete(dctx, raw: bytes, *, deadline=None) -> bool:
         if deadline is not None:
             _time_left(deadline)
         frame_start = pos
-        dobj = dctx.decompressobj()
+        dobj = dctx.decompressobj(write_size=READ_CHUNK_BYTES)
         if not isinstance(getattr(dobj, "eof", None), bool):
             return True  # Mocked decompressor in unit tests.
         while pos < total and not dobj.eof:
@@ -226,9 +234,9 @@ def _zstd_via_zstandard_buffer(raw: bytes):
         return None
     deadline = time.monotonic() + DECOMPRESS_TIMEOUT_SECONDS
     try:
-        dctx = zstd.ZstdDecompressor()
+        dctx = zstd.ZstdDecompressor(max_window_size=MAX_ZSTD_WINDOW_KIB)
         source = _LimitedStream(io.BytesIO(raw), MAX_INFLATE_BYTES // 2, deadline=deadline)
-        with dctx.stream_reader(source, read_across_frames=True, closefd=False) as stream:
+        with dctx.stream_reader(source, read_size=READ_CHUNK_BYTES, read_across_frames=True, closefd=False) as stream:
             buf = _read_limited_buffer(stream, MAX_INFLATE_BYTES, output=True, deadline=deadline)
         if not _verify_zstd_frames_complete(dctx, raw, deadline=deadline):
             buf.close()
@@ -362,8 +370,8 @@ def _decompressor_paths(program: str):
                 break
 
 
-def _run_decompressor(args, raw=None):
-    """Read bounded stdout while feeding stdin, with a deadline for the child."""
+def _run_decompressor_buffer(args, raw=None):
+    """Read bounded stdout into a BytesIO while feeding stdin, with a deadline."""
     deadline = time.monotonic() + DECOMPRESS_TIMEOUT_SECONDS
     try:
         # Decoder diagnostics are unused, so keep stderr out of memory entirely.
@@ -379,7 +387,7 @@ def _run_decompressor(args, raw=None):
     def collect_output():
         try:
             with proc.stdout as output:
-                data = _read_limited(output, MAX_INFLATE_BYTES, output=True, deadline=deadline)
+                data = _read_limited_buffer(output, MAX_INFLATE_BYTES, output=True, deadline=deadline)
         except Exception as exc:
             result.set_exception(exc)
         else:
@@ -409,7 +417,9 @@ def _run_decompressor(args, raw=None):
         data = result.result(timeout=_time_left(deadline))
         if proc.wait(timeout=_time_left(deadline)) == 0:
             # 空输出是合法的（空帧/空文件），不能和"解码失败"混为一谈。
+            data.seek(0)
             return data
+        data.close()
     except (FutureTimeoutError, subprocess.TimeoutExpired) as exc:
         raise ReaderError(DECOMPRESS_TIMEOUT_MESSAGE) from exc
     except OSError:
@@ -425,16 +435,36 @@ def _run_decompressor(args, raw=None):
     return None
 
 
-def _zstd_via_node(raw: bytes):
+def _run_decompressor(args, raw=None):
+    buf = _run_decompressor_buffer(args, raw)
+    if buf is None:
+        return None
+    try:
+        return buf.getvalue()
+    finally:
+        buf.close()
+
+
+def _zstd_via_node_buffer(raw: bytes):
     node = next(_decompressor_paths("node"), None)
     if node:
-        return _run_decompressor([node, "-e", NODE_ZSTD_SCRIPT], raw)
+        return _run_decompressor_buffer([node, "-e", NODE_ZSTD_SCRIPT], raw)
     return None
 
 
-def _zstd_via_cli(raw: bytes):
+def _zstd_via_node(raw: bytes):
+    buf = _zstd_via_node_buffer(raw)
+    if buf is None:
+        return None
+    try:
+        return buf.getvalue()
+    finally:
+        buf.close()
+
+
+def _zstd_via_cli_buffer(raw: bytes):
     for exe in _decompressor_paths("zstd"):
-        out = _run_decompressor([exe, "-d", "-c"], raw)
+        out = _run_decompressor_buffer([exe, "-d", "-c", "--memory=64MB"], raw)
         if out is not None:
             return out
     seven = next(_decompressor_paths("7z"), None)
@@ -444,7 +474,7 @@ def _zstd_via_cli(raw: bytes):
             fd, tmp = tempfile.mkstemp(suffix=".zst")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(raw)
-            return _run_decompressor([seven, "e", "-so", tmp])
+            return _run_decompressor_buffer([seven, "e", "-so", tmp])
         except OSError:
             return None
         finally:
@@ -454,6 +484,16 @@ def _zstd_via_cli(raw: bytes):
                 except OSError:
                     pass
     return None
+
+
+def _zstd_via_cli(raw: bytes):
+    buf = _zstd_via_cli_buffer(raw)
+    if buf is None:
+        return None
+    try:
+        return buf.getvalue()
+    finally:
+        buf.close()
 
 
 def decompress_zstd(raw: bytes, *, allow_external_decompressors: bool = False):
@@ -514,12 +554,14 @@ def _decompress_zstd_buffer(raw: bytes, *, allow_external_decompressors: bool = 
             raise _size_error(MAX_INFLATE_BYTES, output=True)
         return buf, "zstandard"
     if allow_external_decompressors:
-        for name, fn in (("node:zlib", _zstd_via_node), ("zstd-cli", _zstd_via_cli)):
+        for name, fn in (("node:zlib", _zstd_via_node_buffer), ("zstd-cli", _zstd_via_cli_buffer)):
             out = fn(raw)
             if out is not None:
-                if len(out) > MAX_INFLATE_BYTES:
+                if out.getbuffer().nbytes > MAX_INFLATE_BYTES:
+                    out.close()
                     raise _size_error(MAX_INFLATE_BYTES, output=True)
-                return io.BytesIO(out), name
+                out.seek(0)
+                return out, name
     raise ReaderError(ZSTD_HELP if allow_external_decompressors else ZSTD_PYTHON_ONLY_HELP)
 
 

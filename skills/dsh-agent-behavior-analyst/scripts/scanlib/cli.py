@@ -247,6 +247,40 @@ def mask_path(value, keep=2):
     return head + "...\\" + "\\".join(parts[-keep:])
 
 
+def _diagnostic_path_variants(paths):
+    """Return exact spellings of user-supplied paths for stderr redaction."""
+    variants = set()
+    for value in paths:
+        if not value or str(value) == "-":
+            continue
+        text = str(value)
+        variants.add(text)
+        variants.add(os.path.normpath(text))
+        variants.add(os.path.abspath(text))
+        variants.add(text.replace("\\", "/"))
+        variants.add(text.replace("/", "\\"))
+    return sorted((item for item in variants if item), key=len, reverse=True)
+
+
+def _redact_diagnostic_paths(text, paths=(), *, redact_paths=False):
+    """Apply --redact-paths to stderr confirmations and exception messages.
+
+    Exact user-supplied source/output/config paths are replaced first, so
+    arbitrary roots and paths containing spaces are covered even when the
+    generic absolute-path patterns in ``mask_paths`` would not match them.
+    """
+    text = redact_str(str(text))
+    if not redact_paths:
+        return text
+    for variant in _diagnostic_path_variants(paths):
+        text = re.sub(
+            r"(?<![\w.-])" + re.escape(variant) + r"(?![\w.-])",
+            "<path>",
+            text,
+        )
+    return mask_paths(text)
+
+
 def check(src, mask=False, *, redact_paths=False, allow_external_decompressors=False):
     """Integrity self-check: what the reader saw and what is missing."""
     if str(src) != "-" and Path(src).is_dir():
@@ -792,6 +826,16 @@ def main(argv=None):
         parser.error(_MISSING_SOURCE)
     if args.format == "json" and (args.list or args.check):
         parser.error(_JSON_MODE)
+    diagnostic_paths = (args.source, args.out, args.config)
+
+    def clean_text(text):
+        text = redact_str(text)
+        return mask_paths(text) if args.redact_paths else text
+
+    def clean_diagnostic(text):
+        return _redact_diagnostic_paths(
+            text, diagnostic_paths, redact_paths=args.redact_paths)
+
     policy_code, policy_msg = _check_path_policy(
         args.source,
         is_list=args.list,
@@ -799,17 +843,14 @@ def main(argv=None):
         allow_outside=args.allow_outside_session_roots,
     )
     if policy_msg:
-        sys.stderr.write(policy_msg)
+        sys.stderr.write(clean_diagnostic(policy_msg))
     if policy_code is not None:
         return policy_code
     for extra_path in (args.out, args.config):
         if extra_path and _is_windows_ads_path(extra_path):
-            sys.stderr.write("出错 [PATH_POLICY]：%s\n" % _ADS_PATH_ERROR_MESSAGE)
+            sys.stderr.write(clean_diagnostic(
+                "出错 [PATH_POLICY]：%s\n" % _ADS_PATH_ERROR_MESSAGE))
             return 2
-
-    def clean_text(text):
-        text = redact_str(text)
-        return mask_paths(text) if args.redact_paths else text
 
     def clean_report_text(text):
         # A structured field that starts with a path may contain Windows spaces.
@@ -862,7 +903,7 @@ def main(argv=None):
             except OSError as exc:
                 raise ScanError("无法写入报告，请检查输出目录及访问权限。", code="OUTPUT") from exc
             destination = "<path>" if args.redact_paths else redact_str(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", args.out))
-            sys.stderr.write("已写入 %s（%d 字符）\n" % (destination, len(text)))
+            sys.stderr.write(clean_diagnostic("已写入 %s（%d 字符）\n" % (destination, len(text))))
         else:
             sys.stdout.write(text)
             if not text.endswith("\n"):
@@ -870,7 +911,7 @@ def main(argv=None):
         return code
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         error_code, reason = _diagnostic_error(exc)
-        sys.stderr.write("出错 [%s]：%s\n" % (error_code, clean_text(reason)))
+        sys.stderr.write(clean_diagnostic("出错 [%s]：%s\n" % (error_code, reason)))
         return 1
 
 

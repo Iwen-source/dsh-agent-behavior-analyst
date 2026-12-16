@@ -2,6 +2,7 @@
 
 import gc
 import gzip
+import io
 import os
 import subprocess
 import sys
@@ -338,7 +339,7 @@ class DecompressorWhitelistTests(unittest.TestCase):
             self.assertEqual(out, b"")
             self.assertEqual(dec, "node:zlib")
         with patch.object(reader, "_zstd_via_zstandard_buffer", return_value=None), \
-             patch.object(reader, "_zstd_via_node", return_value=b""):
+             patch.object(reader, "_zstd_via_node_buffer", return_value=io.BytesIO(b"")):
             buf, dec = reader._decompress_zstd_buffer(
                 reader.ZSTD_MAGIC + b"\x20\x00\x01\x00\x00", allow_external_decompressors=True
             )

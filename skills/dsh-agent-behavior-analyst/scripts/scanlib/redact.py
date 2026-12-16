@@ -5,11 +5,24 @@ import re
 
 _CREDENTIAL_CORE = (
     r"api[_-]?key|"
-    r"(?:(?:access|refresh|auth)[_-]?)?token|"
-    r"(?:client[_-]?)?secret(?:[_-](?:key|val|value))?|"
-    r"password|passwd|authorization"
+    r"(?:(?:access|refresh|auth|bearer|id|session|csrf|xsrf)[_-]?)?token|"
+    r"(?:client[_-]?)?secret(?:[_-]?(?:access[_-]?key|key|val|value))?|"
+    r"password|passwd|pwd|passphrase|"
+    r"authorization(?:[_-]?header)?|auth[_-]?header|"
+    r"(?:client[_-]?)?credentials?|"
+    r"(?:session|set)?[_-]?cookie|"
+    r"private[_-]?key|"
+    r"(?:encryption|signing|access)[_-]?key(?:[_-]?id)?|"
+    r"verification[_-]?code|otp"
 )
-_CREDENTIAL_NAME = rf"(?:[A-Za-z0-9]+[_-])*(?:{_CREDENTIAL_CORE})"
+# Allow snake_case, kebab-case and camelCase prefixes (``deepseek_api_key``,
+# ``openaiApiKey``, ``clientCredential``) while still requiring the sensitive
+# core to end the field name, apart from a small set of value-like suffixes.
+# That keeps metrics such as ``prompt_tokens`` and ``token_count`` intact.
+_CREDENTIAL_NAME = (
+    rf"[A-Za-z0-9_-]*?(?:{_CREDENTIAL_CORE})"
+    r"(?:[_-]?(?:value|val|hash|header))?"
+)
 _CREDENTIAL_KEY = re.compile(_CREDENTIAL_NAME, re.IGNORECASE)
 _QUOTED_CREDENTIAL = re.compile(
     rf"""(?P<field>(?P<key_quote>["'])(?:{_CREDENTIAL_NAME})(?P=key_quote)\s*:\s*)"""
@@ -31,8 +44,15 @@ CREDENTIAL_REDACTIONS = [
     (re.compile(r'(?i)(\b(?:set-)?cookie\s*:\s*)"[^"\r\n]{6,}"'), r'\1"[REDACTED]"'),
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)'[^'\r\n]{6,}'"), r"\1'[REDACTED]'"),
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n\"']{6,}"), r"\1[REDACTED]"),
+    # URL userinfo passwords (``scheme://user:pass@host``); keep scheme/user/host.
+    (re.compile(r'(?i)(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:"\']+:)[^\s/@\"\']+(@)'),
+     r"\1[REDACTED]\2"),
+    # HTTP Digest carries the credential in the response parameter.
+    (re.compile(r'(?i)(\bauthorization\s*:\s*Digest\b[^\r\n]*?\bresponse\s*=\s*)'
+                r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""),
+     r"\1[REDACTED]"),
     (re.compile(rf"(?i)(\b(?:{_CREDENTIAL_NAME})\b\s*[:=]\s*)"
-                r"""(?:(?:Bearer|Basic)\s+[^\s"',;]+|["']?[^\s"',;]{6,})"""),
+                r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+[^\s"',;]+|[^\s"',;]{6,})"""),
      r"\1[REDACTED]"),
     (re.compile(r"(?i)(\baws[a-z0-9_-]*[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9/+=]{32,64}(?=[\"' \t\r\n,;|&)}\]]|$)"),
      r"\1[REDACTED]"),
