@@ -55,30 +55,45 @@ Agent 跑完一次长任务，你往往只知道「结果不对」，却说不�
 
 ## 诊断流水线架构
 
+### 1. 五端归一化与证据锚定流水线
+
 ```mermaid
-flowchart LR
-    subgraph Input["五端日志与通用输入"]
-        L1["DSH v4 (.jsonl.zstd)"]
-        L2["Claude Code / WorkBuddy"]
-        L3["Codex CLI / Antigravity"]
-        L4["通用 JSONL / 纯文本 / stdin"]
+flowchart TB
+    classDef src fill:#1E3A8A,stroke:#60A5FA,color:#FFFFFF,stroke-width:1.5px
+    classDef guard fill:#7C2D12,stroke:#FDBA74,color:#FFFFFF,stroke-width:1.5px
+    classDef core fill:#0F766E,stroke:#5EEAD4,color:#FFFFFF,stroke-width:1.5px
+    classDef rule fill:#4C1D95,stroke:#A78BFA,color:#FFFFFF,stroke-width:1.5px
+    classDef out fill:#14532D,stroke:#4ADE80,color:#FFFFFF,stroke-width:1.5px
+
+    subgraph Input["五端原生日志与通用输入"]
+        L1["DSH v4<br/>.jsonl.zstd"]:::src
+        L2["Claude Code / WorkBuddy<br/>projects/*.jsonl"]:::src
+        L3["Codex CLI / Antigravity<br/>rollout / transcript.jsonl"]:::src
+        L4["通用 JSONL / 纯文本 / stdin"]:::src
     end
 
-    subgraph Guard["安全与读取边界"]
-        R["reader.py<br/>默认会话根白名单 · 体积上限<br/>符号链接防护 · 多帧 zstd/gz"]
+    subgraph Guard["只读安全边界 (reader.py)"]
+        R["会话根白名单校验 · 体积上限防护<br/>符号链接拦截 · 多帧 zstd / gzip 安全解压"]:::guard
     end
 
-    subgraph Core["归一化与脱敏内核"]
-        A["adapters.py + model.py<br/>callId 配对 · 硬/软信号分离<br/>真实用户 vs 系统注入分列"]
-        D["redact.py<br/>密钥/Token/PII/路径强制脱敏"]
+    subgraph Norm["归一化与强制脱敏内核"]
+        A["adapters.py + model.py<br/>callId 精确配对 · 硬/软信号分离 · 真实用户 vs 系统注入分列"]:::core
+        D["redact.py<br/>API Key / Bearer / JWT / PEM / PII / 本机路径强制打码"]:::guard
     end
 
-    subgraph Engine["规则引擎与输出"]
-        E["rules.py (R01–R20)<br/>五维诊断 · E1/E2/E3 置信分级<br/>token 真实口径 · PTC 扇出分析"]
-        O["render.py<br/>结论先行 Markdown / JSON<br/>日志锚点 + Prompt 修复补丁"]
+    subgraph Engine["规则引擎与五维诊断 (rules.py)"]
+        E1["维度 1-2：目标漂移 · 无效重试 · 工具低效"]:::rule
+        E2["维度 3-4：上下文衰退 · 真实 token 缓存口径 · 约束失效"]:::rule
+        E3["维度 5：子代理委派效率 · PTC 扇出分析 · E1/E2/E3 置信分级"]:::rule
     end
 
-    L1 & L2 & L3 & L4 --> R --> A --> D --> E --> O
+    subgraph Output["确定性交付 (render.py)"]
+        O["结论先行 Markdown / JSON 报告<br/>行号/事件序号锚点 + 可复制 Prompt 修复补丁"]:::out
+    end
+
+    L1 & L2 & L3 & L4 --> R --> A --> D
+    D --> E1 & E2 & E3
+    E1 & E2 & E3 --> O
 ```
 
 ### 核心工程亮点
