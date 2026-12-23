@@ -58,42 +58,30 @@ Agent 跑完一次长任务，你往往只知道「结果不对」，却说不�
 ### 1. 五端归一化与证据锚定流水线
 
 ```mermaid
-flowchart TB
-    classDef src fill:#1E3A8A,stroke:#60A5FA,color:#FFFFFF,stroke-width:1.5px
-    classDef guard fill:#7C2D12,stroke:#FDBA74,color:#FFFFFF,stroke-width:1.5px
-    classDef core fill:#0F766E,stroke:#5EEAD4,color:#FFFFFF,stroke-width:1.5px
-    classDef rule fill:#4C1D95,stroke:#A78BFA,color:#FFFFFF,stroke-width:1.5px
-    classDef out fill:#14532D,stroke:#4ADE80,color:#FFFFFF,stroke-width:1.5px
-
+flowchart LR
     subgraph Input["五端原生日志与通用输入"]
-        L1["DSH v4<br/>.jsonl.zstd"]:::src
-        L2["Claude Code / WorkBuddy<br/>projects/*.jsonl"]:::src
-        L3["Codex CLI / Antigravity<br/>rollout / transcript.jsonl"]:::src
-        L4["通用 JSONL / 纯文本 / stdin"]:::src
+        L1["DSH v4<br/>.jsonl.zstd"]
+        L2["Claude Code / WorkBuddy<br/>projects/*.jsonl"]
+        L3["Codex CLI / Antigravity<br/>rollout / transcript.jsonl"]
+        L4["通用 JSONL / 纯文本 / stdin"]
     end
 
-    subgraph Guard["只读安全边界 (reader.py)"]
-        R["会话根白名单校验 · 体积上限防护<br/>符号链接拦截 · 多帧 zstd / gzip 安全解压"]:::guard
-    end
-
-    subgraph Norm["归一化与强制脱敏内核"]
-        A["adapters.py + model.py<br/>callId 精确配对 · 硬/软信号分离 · 真实用户 vs 系统注入分列"]:::core
-        D["redact.py<br/>API Key / Bearer / JWT / PEM / PII / 本机路径强制打码"]:::guard
+    subgraph Guard["只读安全与脱敏边界 (scanlib/)"]
+        R["reader.py<br/>根白名单 · 体积上限 · 软链拦截 · zstd/gzip 解压"]
+        A["adapters.py + model.py<br/>callId 精确配对 · 硬/软信号与系统注入分列"]
+        D["redact.py<br/>API Key / Bearer / JWT / PEM / PII / 路径打码"]
+        R --> A --> D
     end
 
     subgraph Engine["规则引擎与五维诊断 (rules.py)"]
-        E1["维度 1-2：目标漂移 · 无效重试 · 工具低效"]:::rule
-        E2["维度 3-4：上下文衰退 · 真实 token 缓存口径 · 约束失效"]:::rule
-        E3["维度 5：子代理委派效率 · PTC 扇出分析 · E1/E2/E3 置信分级"]:::rule
+        E1["维度 1–2<br/>目标漂移 · 无效重试 · 工具低效"]
+        E2["维度 3–4<br/>上下文衰退 · 真实 token 缓存 · 约束失效"]
+        E3["维度 5<br/>子代理委派 · PTC 扇出 · E1/E2/E3 置信分级"]
     end
 
-    subgraph Output["确定性交付 (render.py)"]
-        O["结论先行 Markdown / JSON 报告<br/>行号/事件序号锚点 + 可复制 Prompt 修复补丁"]:::out
-    end
-
-    L1 & L2 & L3 & L4 --> R --> A --> D
+    Input --> R
     D --> E1 & E2 & E3
-    E1 & E2 & E3 --> O
+    E1 & E2 & E3 --> O["render.py<br/>Markdown / JSON 报告<br/>日志行号锚点 + 可复制 Prompt 补丁"]
 ```
 
 ### 核心工程亮点
