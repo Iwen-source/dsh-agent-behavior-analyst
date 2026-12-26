@@ -30,8 +30,8 @@
 import zstandard as zstd
 data = zstd.ZstdDecompressor().stream_reader(f, read_across_frames=True).read()
 
-# 2) node:zlib（需显式 --allow-external-decompressors，脚本内置切帧逻辑）
-#    读全量 → 找所有 magic 偏移 → 逐段 zstdDecompressSync → 拼接
+# 2) node:zlib（需显式 --allow-external-decompressors，脚本内置流式逐帧解码）
+#    流式 zlib.createZstdDecompress（含 ZSTD_d_windowLogMax 窗口上限）+ 按 decoder.bytesWritten 逐帧推进
 
 # 3) 命令行（需显式 --allow-external-decompressors，zstd 或 7-Zip）
 zstd -d -c session.v4.jsonl.zstd > session.jsonl
@@ -170,7 +170,7 @@ total   = prompt + outputTokens
 
 | 报告章节 | 数据来源 | 备注 |
 |---|---|---|
-| 结论摘要 | `evaluation.findings`（规则引擎） | 只放 high/medium，最多 5 条；每条带 `[R0x][severity]` |
+| 结论摘要 | `evaluation.findings`（规则引擎） | 放首条最高优先级结论（`findings[0]`，带 `[R0x][severity]`）、规则总账与分级统计 |
 | 诊断边界与数据缺口 | `report.adequacy` + `integrity` + 跳过的规则 | 缺什么数据、哪条规则因数据不足没评 |
 | 快速体检 | `counts` + `usage` | 一屏看完 |
 | 工具使用与失败 | `tool/call` + 关联 result 的 isError | 失败率分母是"关联上的 result" |

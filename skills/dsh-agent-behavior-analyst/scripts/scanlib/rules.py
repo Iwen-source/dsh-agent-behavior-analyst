@@ -8,6 +8,8 @@ dimension was not assessed instead of silently omitting it.
 
 from __future__ import annotations
 
+from typing import Any
+
 from .adapters import STRUCTURED_FORMATS
 from .redact import clip
 
@@ -118,6 +120,11 @@ def _pct(value):
     return int(round(value * 100))
 
 
+def _generic_skip(rule_id: str, dimension: str, title: str) -> dict[str, Any]:
+    return _f(rule_id, "low", dimension, title, "", [], {}, "",
+              skipped="通用格式缺少对应结构化事件")
+
+
 # --------------------------------------------------------------- R01 failure
 def r01(rep, th):
     counts = rep["counts"]
@@ -187,6 +194,8 @@ def r02(rep, th):
 
 # ------------------------------------------------------------- R03 read churn
 def r03(rep, th):
+    if rep.get("format") == "generic":
+        return _generic_skip("R03", "工具效率", "重复读取")
     repeats = [loop for loop in rep["read_repeats"]
                if loop["count"] >= th["loop_soft"] and not loop["all_failed"]]
     if not repeats:
@@ -204,17 +213,30 @@ def r03(rep, th):
 
 # --------------------------------------------------------------- R04 aborted
 def r04(rep, th):
-    reasons = rep.get("turn_reasons") or {}
-    aborted = reasons.get("aborted", 0)
-    turns = rep["counts"]["turns"]
+    if rep.get("format") == "generic":
+        return _generic_skip("R04", "目标漂移", "中止轮占比")
+    turn_rows = rep.get("turns") or []
+    if turn_rows:
+        # 空轮（没有 LLM 调用、步骤或工具调用的中止）不计入分母，也不作为主证据
+        active_turns = [
+            row for row in turn_rows
+            if row.get("peak_prompt") or row.get("steps") or row.get("calls")
+        ]
+        turns = len(active_turns)
+        aborted_rows = [row for row in active_turns if row.get("reason") == "aborted"]
+        aborted = len(aborted_rows)
+        rows = aborted_rows[:3]
+    else:
+        reasons = rep.get("turn_reasons") or {}
+        aborted = reasons.get("aborted", 0)
+        turns = rep["counts"]["turns"]
+        rows = []
     if not aborted or not turns:
         return None
     min_turns = th["min_turns_abort"]
     small_sample = turns < min_turns
     if small_sample and aborted < 2:
         return None
-    # 空轮（没有 LLM 调用的中止）不计入分母，也不作为主证据
-    rows = [row for row in rep["turns"] if row["reason"] == "aborted"][:3]
     ratio = aborted / turns
     if ratio < th["aborted_pct"]:
         return None
@@ -237,6 +259,8 @@ def r04(rep, th):
 
 # ------------------------------------------------------------ R05 approvals
 def r05(rep, th):
+    if rep.get("format") == "generic":
+        return _generic_skip("R05", "提示词失效", "审批被拒")
     rejected = rep.get("approval_rejected") or 0
     if not rejected:
         return None
@@ -277,6 +301,8 @@ def r06(rep, th):
 
 
 def r07(rep, th):
+    if rep.get("format") == "generic":
+        return _generic_skip("R07", "上下文健康", "压缩频次与摘要")
     compactions = rep.get("compactions") or []
     if not compactions:
         return None
@@ -301,7 +327,10 @@ def r07(rep, th):
 
 def r08(rep, th):
     usage = rep.get("usage") or {}
-    if not usage.get("samples") or usage["samples"] < 5:
+    if not usage.get("samples"):
+        return _f("R08", "medium", "成本", "缓存命中率", "", [], {}, "",
+                  skipped="没有 usage 字段")
+    if usage["samples"] < 5:
         return None
     if usage["hit_pct"] >= th["cache_hit_low"] * 100:
         return None
@@ -318,6 +347,8 @@ def r08(rep, th):
 
 # --------------------------------------------------------------- R09 retries
 def r09(rep, th):
+    if rep.get("format") == "generic":
+        return _generic_skip("R09", "工具效率", "模型层重试")
     retries = rep.get("retries") or []
     if len(retries) < th["retry_medium"]:
         return None
@@ -337,6 +368,8 @@ def r09(rep, th):
 
 # ----------------------------------------------------------------- R10 jobs
 def r10(rep, th):
+    if rep.get("format") == "generic":
+        return _generic_skip("R10", "工具效率", "后台任务失败")
     failed = rep.get("job_failed") or []
     if not failed:
         return None
@@ -374,7 +407,10 @@ def r11(rep, th):
 
 # ----------------------------------------------------------- R12 constraints
 def r12(rep, th):
-    users = [c for c in rep.get("constraints") or [] if c["source"] == "user"]
+    if rep.get("format") == "generic":
+        return _generic_skip("R12", "提示词失效", "约束密度")
+    source_constraints = rep.get("constraints_all") or rep.get("constraints") or []
+    users = [c for c in source_constraints if c["source"] == "user"]
     if len(users) < th["constraint_overload"]:
         return None
     chars = rep["counts"].get("system_prompt_chars") or 0
@@ -417,6 +453,8 @@ def r13(rep, th):
     不再用"单调用步骤占比"判定——编码型会话几乎每步一次工具调用，
     占比高是正常形态，用它报"没并行"会变成全员误报。
     """
+    if rep.get("format") == "generic":
+        return _generic_skip("R13", "工具效率", "只读串行窗口")
     serial = rep["serial"]
     if (rep.get("adequacy") or {}).get("verdict") == "insufficient":
         return _f("R13", "medium", "工具效率", "", "", [], {}, "",
@@ -426,12 +464,21 @@ def r13(rep, th):
     if length < 4:
         return None
     tool = longest.get("tool") or "?"
+    tools = longest.get("tools") or [tool]
     span = "L%s" % longest["line"] if longest.get("line") else "?"
+    if len(tools) > 1:
+        tool_title = "、".join(tools[:3]) + ("等" if len(tools) > 3 else "")
+        tool_detail = "只读工具（%s）连续 %d 步各只调一次" % (
+            "/".join("`%s`" % item for item in tools[:4]), length
+        )
+    else:
+        tool_title = tool
+        tool_detail = "同一工具 `%s` 连续 %d 步各只调一次" % (tool, length)
     return _f("R13", "high" if length >= 8 else "medium", "工具效率",
-              "连续 %d 步只读串行（%s）" % (length, tool),
-              "同一工具 `%s` 连续 %d 步各只调一次，从 %s（turn %s step %s 到 turn %s step %s）。"
+              "连续 %d 步只读串行（%s）" % (length, tool_title),
+              "%s，从 %s（turn %s step %s 到 turn %s step %s）。"
               "这些读取互不依赖，合并成一次批量调用/PTC 扇出即可省掉 %d 次完整推理。"
-              % (tool, length, span, longest.get("from_turn"), longest.get("from_step"),
+              % (tool_detail, span, longest.get("from_turn"), longest.get("from_step"),
                  longest.get("to_turn"), longest.get("to_step"), length - 1),
               [_ev(longest["line"], "串行窗口起点：%s" % tool, longest.get("seq"))] if longest.get("line") else [],
               {"kind": "workflow",
@@ -461,6 +508,8 @@ def r14(rep, th):
     判据是四个槽位分别命中（目标 / 输入 / 输出 / 验收），不是"关键词袋命中 2 个"——
     后者会放过"只读看一下这个目录，输出结论 + 背景说明"这类没有目标、没有验收的提示词。
     """
+    if rep.get("format") == "generic":
+        return _generic_skip("R14", "子代理", "委派提示词结构")
     calls = [call for call in (rep.get("delegation_calls") or []) if call.get("spawn")]
     if len(calls) < 3:
         return None
@@ -608,6 +657,8 @@ def r19(rep, th):
     辅助（E3）：摘要的特征词保留率——单独用它会近乎永真（摘要本来就会改写措辞），
     因此只在“多份摘要、全部约束都 0 保留”时才降级为 low 提示。
     """
+    if rep.get("format") == "generic":
+        return _generic_skip("R19", "上下文健康", "压缩后约束冲突")
     conflicts = [row for row in rep.get("constraint_conflicts") or []
                  if type(row.get("result_line")) is int and row["result_line"] > 0]
     if conflicts:
@@ -650,6 +701,8 @@ def r20(rep, th):
     用户还在谈同一件事，那是返工（R11/R12 的范围），不是漂移。
     用户明说 `这题不做了/换成别的` 时是**目标变更**，记为跳过而不是漂移。
     """
+    if rep.get("format") == "generic":
+        return _generic_skip("R20", "目标漂移", "目标漂移")
     drift = rep.get("goal_drift") or {}
     users = drift.get("users") or 0
     if users < 2:
@@ -752,7 +805,9 @@ def _normalise(rep):
     return filled
 
 
-def evaluate(rep, thresholds=None):
+def evaluate(
+    rep: dict[str, Any], thresholds: dict[str, Any] | None = None
+) -> dict[str, Any]:
     th = dict(DEFAULTS)
     if thresholds:
         th.update({key: value for key, value in thresholds.items() if key in th or key.startswith("error_")})
@@ -780,7 +835,8 @@ def evaluate(rep, thresholds=None):
     dims = {}
     for finding in findings:
         dims[finding["dimension"]] = dims.get(finding["dimension"], 0) + 1
-    covered = {f["id"] for f in findings} | {s["id"] for s in skipped}
+    errored_ids = {str(err.get("rule") or "").upper() for err in rule_errors}
+    covered = {f["id"] for f in findings} | {s["id"] for s in skipped} | errored_ids
     summary = {
         "findings": len(findings), "by_severity": counts,
         "by_dimension": sorted(dims.items(), key=lambda pair: -pair[1]),

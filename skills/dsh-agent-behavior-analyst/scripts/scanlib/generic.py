@@ -7,12 +7,14 @@ failures are graded hard / soft and reported separately.
 
 from __future__ import annotations
 
-import json
+import difflib
 import re
 from collections import Counter, defaultdict
+from typing import Any, Iterable
 
 from .model import KEEP_TEXT_CHARS, canonical, fingerprint, leaves, norm_error
 from .redact import clip, redact, redact_credentials
+from .rules import DEFAULTS
 
 TOOL_KEYS = ("tool", "tool_name", "toolname", "function", "function_name", "action", "command", "cmd")
 TOOL_ROLES = ("tool", "function", "observation", "tool_result", "tool_call", "tool_use")
@@ -73,10 +75,17 @@ def _soft_mention(fields):
     return False
 
 
-def analyse_generic(events, top=12, *, mask_credentials=False):
+def analyse_generic(
+    events: Iterable[dict[str, Any]],
+    top: int = 12,
+    *,
+    mask_credentials: bool = False,
+    thresholds: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    th = dict(DEFAULTS)
+    th.update({k: v for k, v in (thresholds or {}).items() if k in th})
     calls = []
     user_turns = []
-    token_growth = []
     soft_mentions = []
     types = Counter()
     events = list(events)
@@ -125,19 +134,18 @@ def analyse_generic(events, top=12, *, mask_credentials=False):
             user_turns.append({"line": line, "text": str(text)[:KEEP_TEXT_CHARS],
                                "chars": len(str(text))})
 
-        try:
-            size = len(json.dumps(event, ensure_ascii=False))
-        except (TypeError, ValueError):
-            size = len(str(event))
-        if size >= 200:
-            token_growth.append({"line": line, "chars": size})
-
     per_tool = {}
+    biggest = {"line": None, "seq": None, "tool": None, "chars": 0}
+    result_sizes = []
     for call in calls:
         stat = per_tool.setdefault(call["name"], {"name": call["name"], "calls": 0,
                                                  "errors": 0, "sizes": []})
         stat["calls"] += 1
         stat["sizes"].append(call["size"])
+        result_sizes.append(call["size"])
+        if call["size"] > biggest["chars"]:
+            biggest = {"line": call["line"], "seq": None,
+                       "tool": call["name"], "chars": call["size"]}
         if call["hard"]:
             stat["errors"] += 1
     tools = sorted(per_tool.values(), key=lambda s: (-s["calls"], s["name"]))
@@ -170,23 +178,28 @@ def analyse_generic(events, top=12, *, mask_credentials=False):
         if norm:
             clusters.append({"count": count, "error": clip(norm, 220)})
 
-    sizes = sorted(item["chars"] for item in token_growth)
+    sizes = sorted(result_sizes)
     users = [{"line": user["line"], "turn": None,
               "chars": user.get("chars") or len(user["text"]),
               "text": clip(user["text"], 300)} for user in user_turns]
 
+    # 与 dsh.py 一致：用 SequenceMatcher 处理纯中文无空格重复句，并保留原文摘录。
     repeats = []
     seen = []
     for user in user_turns:
-        gram = set(re.findall(r"[\w\u4e00-\u9fff]+", user["text"].lower()))
-        if len(gram) >= 4:
-            for line, other in seen:
-                union = len(gram | other)
-                if union and len(gram & other) / union >= 0.6:
-                    repeats.append({"from_line": line, "to_line": user["line"],
-                                    "similarity": round(len(gram & other) / union, 2)})
+        key = re.sub(r"\s+", "", user["text"]).lower()
+        if len(key) >= 12:
+            for line, other, other_text in seen[-50:]:
+                ratio = difflib.SequenceMatcher(None, key, other).ratio()
+                if ratio >= 0.80:
+                    repeats.append({
+                        "from_line": line, "to_line": user["line"],
+                        "from_text": clip(other_text, 140),
+                        "to_text": clip(user["text"], 140),
+                        "similarity": round(ratio, 2),
+                    })
                     break
-        seen.append((user["line"], gram))
+            seen.append((user["line"], key, user["text"]))
 
     adequacy_reasons = []
     if len(events) < 20:
@@ -197,15 +210,29 @@ def analyse_generic(events, top=12, *, mask_credentials=False):
 
     hard_total = len(hard_errors)
     signals = []
-    if calls and hard_total / len(calls) >= 0.15:
-        signals.append({"severity": "hard", "dimension": "工具效率",
-                        "label": "显式失败状态偏多", "line": None,
-                        "note": "%d/%d 条工具事件带失败状态" % (hard_total, len(calls))})
+    if calls and hard_total / len(calls) >= th.get("error_rate_high", 0.15):
+        min_calls = th.get("min_calls_rate", 20)
+        if len(calls) >= min_calls:
+            signals.append({"severity": "hard", "dimension": "工具效率",
+                            "label": "显式失败状态偏多", "line": None,
+                            "note": "%d/%d 条工具事件带失败状态" % (hard_total, len(calls))})
+        else:
+            signals.append({"severity": "soft", "dimension": "工具效率",
+                            "label": "显式失败状态偏多", "line": None,
+                            "note": "%d/%d 条工具事件带失败状态（样本 %d < %d，仅软信号）"
+                            % (hard_total, len(calls), len(calls), min_calls)})
     for loop in loops[:5]:
-        if loop["count"] >= 3:
+        if loop["count"] >= th.get("loop_hard", 2) and loop["all_failed"]:
             signals.append({
-                "severity": "hard" if loop["all_failed"] else "soft",
-                "dimension": "无效重试" if loop["all_failed"] else "工具效率",
+                "severity": "hard",
+                "dimension": "无效重试",
+                "label": "同一工具调用重复", "line": loop["first_line"],
+                "note": "%s ×%d" % (loop["name"], loop["count"]),
+            })
+        elif loop["count"] >= th.get("loop_soft", 3):
+            signals.append({
+                "severity": "soft",
+                "dimension": "工具效率",
                 "label": "同一工具调用重复", "line": loop["first_line"],
                 "note": "%s ×%d" % (loop["name"], loop["count"]),
             })
@@ -235,21 +262,22 @@ def analyse_generic(events, top=12, *, mask_credentials=False):
         "integrity": {"event_types": 0, "seq_breaks": 0, "results_without_call": 0,
                       "calls_without_result": 0, "duplicate_results": 0,
                       "bad_arguments": 0, "missing_expected": []},
-        "tools": tools[:top], "tools_all": tools,
+        "tools": tools, "tools_all": tools,
         "ptc": {"calls": 0, "roots": 0, "errors": 0, "tools": []},
         "usage": {"samples": 0, "prompt_max": 0, "prompt_median": 0,
                   "hit_pct": 0.0, "context_window": 0, "peak_pct": None},
+        "largest_result": biggest,
         "turns": [], "turn_reasons": {}, "peak_jumps": [],
         "retries": [], "retry_count": 0, "attempt_errors": [],
         "approvals": [], "approval_count": 0, "approval_rejected": 0,
         "compactions": [], "prunes": [],
         "jobs": [], "job_failed": [], "subagents": [], "delegation_calls": [],
-        "users": users[:top], "user_count": len(users), "user_repeats": repeats[:top],
+        "users": users, "user_count": len(users), "user_repeats": repeats,
         "constraints": [],
-        "loops": loops[:top], "loop_count": len(loops),
+        "loops": loops, "loop_count": len(loops),
         "serial": {"one_call_steps": 0, "serial_runs": 0, "examples": []},
-        "error_clusters": clusters[:top],
+        "error_clusters": clusters,
         "gaps": [], "read_repeats": [],
-        "soft_mentions": soft_mentions[:top],
+        "soft_mentions": soft_mentions,
         "signals": signals,
     }

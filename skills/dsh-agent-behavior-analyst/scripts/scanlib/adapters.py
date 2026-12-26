@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
 from pathlib import Path
+from typing import Any, Iterable
 
-from .model import looks_like_dsh, text_of_content
+from .model import classify_user_text, looks_like_dsh, parse_timestamp_ms, text_of_content
 
 STRUCTURED_FORMATS = ("dsh-v4", "claude-code", "workbuddy", "codex", "antigravity")
 
@@ -27,30 +27,15 @@ _CODEX_INJECTED_RE = re.compile(
     r"<collaboration_mode>|<AGENTS\.md|# AGENTS\.md|<user_instructions>)",
     re.I,
 )
-_CODEX_EXIT_CODE_RE = re.compile(r"(?:^|\n)\s*(?:Exit code|Process exited with code):\s*(-?\d+)", re.I)
+_CODEX_HEAD_EXIT_RE = re.compile(r"^(?:Exit code|Process exited with code):\s*(-?\d+)(?:\r?\n|$)", re.I)
+_CODEX_STRUCTURED_EXIT_RE = re.compile(r"(?:^|\n)Exit code:\s*(-?\d+)\r?\nWall time:", re.I)
+_CODEX_TAIL_EXIT_RE = re.compile(r"(?:^|\n)(?:Exit code|Process exited with code):\s*(-?\d+)\s*$", re.I)
+_CLAUDE_INTERRUPTED_RE = re.compile(r"^\s*\[Request interrupted by user\b", re.I)
 
 
-def _parse_ts_ms(value):
+def _parse_ts_ms(value: Any) -> int | None:
     """Parse ISO-8601 timestamp or numeric epoch into integer milliseconds."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        num = float(value)
-        if num <= 0:
-            return None
-        return int(num * 1000) if num < 10_000_000_000 else int(num)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        if text.isdigit():
-            return _parse_ts_ms(int(text))
-        try:
-            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
-            return int(datetime.fromisoformat(iso).timestamp() * 1000)
-        except ValueError:
-            return None
-    return None
+    return parse_timestamp_ms(value, allow_zero=False)
 
 
 def _as_nonneg_int(value):
@@ -111,7 +96,7 @@ def _looks_like_claude(head):
     return False
 
 
-def detect_format(head, source_path=""):
+def detect_format(head: list[dict[str, Any]], source_path: str = "") -> str:
     """Return one of ``dsh-v4``, ``claude-code``, ``workbuddy``, ``codex``, ``antigravity``, or ``generic``."""
     if looks_like_dsh(head):
         return "dsh-v4"
@@ -146,6 +131,22 @@ class _Emitter:
 
 
 # ---------------------------------------------------- Claude Code / WorkBuddy
+def _claude_usage(raw_usage):
+    if not isinstance(raw_usage, dict):
+        return None
+    inp = _as_nonneg_int(raw_usage.get("input_tokens"))
+    read = _as_nonneg_int(raw_usage.get("cache_read_input_tokens"))
+    write = _as_nonneg_int(raw_usage.get("cache_creation_input_tokens"))
+    out = _as_nonneg_int(raw_usage.get("output_tokens"))
+    return {
+        "inputTokens": inp,
+        "cacheReadTokens": read,
+        "cacheWriteTokens": write,
+        "outputTokens": out,
+        "totalTokens": inp + read + write + out,
+    }
+
+
 def _adapt_claude(events, *, origin="claude-code"):
     emit = _Emitter()
     session_emitted = False
@@ -155,6 +156,32 @@ def _adapt_claude(events, *, origin="claude-code"):
     last_line = None
     last_ts = None
     compaction_seq = 0
+
+    # Streamed assistant chunks sharing one message.id belong to a single LLM
+    # call and a single step; hold the assistant/message until the id changes
+    # or a non-assistant event arrives so usage is never double-counted.
+    active_msg_id = None
+    active_msg_turn = None
+    active_msg_step = None
+    pending_msg_usage = None
+    pending_msg_meta = None
+
+    def flush_assistant():
+        nonlocal active_msg_id, active_msg_turn, active_msg_step, pending_msg_usage, pending_msg_meta
+        if pending_msg_meta is None:
+            return None
+        p_line, p_ts, p_ord = pending_msg_meta
+        ev = emit.make("assistant/message", {
+            "turn": active_msg_turn,
+            "step": active_msg_step,
+            **({"usage": pending_msg_usage} if pending_msg_usage else {}),
+        }, line=p_line, ts=p_ts, ordinal=p_ord)
+        active_msg_id = None
+        active_msg_turn = None
+        active_msg_step = None
+        pending_msg_usage = None
+        pending_msg_meta = None
+        return ev
 
     for raw in events:
         if not isinstance(raw, dict):
@@ -177,6 +204,11 @@ def _adapt_claude(events, *, origin="claude-code"):
 
         etype = raw.get("type")
         subtype = raw.get("subtype")
+
+        if etype != "assistant":
+            flushed = flush_assistant()
+            if flushed is not None:
+                yield flushed
 
         if etype == "summary" or (etype == "system" and subtype in ("compact_boundary", "compaction")):
             compaction_seq += 1
@@ -224,8 +256,19 @@ def _adapt_claude(events, *, origin="claude-code"):
 
             if text_parts:
                 joined = "\n".join(text_parts)
+                if _CLAUDE_INTERRUPTED_RE.match(joined):
+                    if turn_open:
+                        yield emit.make("turn/end", {"turn": turn, "reason": {"kind": "aborted"}},
+                                        line=line, ts=ts)
+                        turn_open = False
+                    yield emit.make("user/message", {
+                        "turn": turn or None,
+                        "content": joined,
+                    }, line=line, ts=ts, ordinal=ordinal)
+                    continue
                 is_meta = bool(raw.get("isMeta") or raw.get("isCompactSummary") or raw.get("isVisibleInTranscriptOnly"))
-                if not is_meta:
+                classified = "injected" if is_meta else classify_user_text(joined)
+                if classified == "user":
                     if turn_open:
                         yield emit.make("turn/end", {"turn": turn, "reason": {"kind": "completed"}},
                                         line=line, ts=ts)
@@ -233,50 +276,66 @@ def _adapt_claude(events, *, origin="claude-code"):
                     step = 0
                     turn_open = True
                     yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
-                    source_kind = "user"
+                    yield emit.make("user/message", {
+                        "turn": turn or None,
+                        "source": {"kind": "user"},
+                        "content": joined,
+                    }, line=line, ts=ts, ordinal=ordinal)
+                elif is_meta:
+                    yield emit.make("user/message", {
+                        "turn": turn or None,
+                        "source": {"kind": "injected"},
+                        "content": joined,
+                    }, line=line, ts=ts, ordinal=ordinal)
                 else:
-                    source_kind = "injected"
-                yield emit.make("user/message", {
-                    "turn": turn or None,
-                    "source": {"kind": source_kind},
-                    "content": joined,
-                }, line=line, ts=ts, ordinal=ordinal)
+                    # Leave source unset so DshAnalyser classifies attachment/notice/agent/injected accurately.
+                    yield emit.make("user/message", {
+                        "turn": turn or None,
+                        "content": joined,
+                    }, line=line, ts=ts, ordinal=ordinal)
             continue
 
         if etype == "assistant":
-            if not turn_open:
-                turn += 1
-                step = 0
-                turn_open = True
-                yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
+            msg_id = msg.get("id")
+            if not isinstance(msg_id, str) or not msg_id.strip():
+                msg_id = None
+            same_stream_msg = (msg_id is not None and msg_id == active_msg_id and turn_open)
 
-            model_name = msg.get("model")
-            if isinstance(model_name, str) and model_name:
-                yield emit.make("request/context", {"model": model_name, "provider": origin},
-                                line=line, ts=ts)
+            if not same_stream_msg:
+                flushed = flush_assistant()
+                if flushed is not None:
+                    yield flushed
+                if not turn_open:
+                    turn += 1
+                    step = 0
+                    turn_open = True
+                    yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
 
-            step += 1
-            yield emit.make("step/start", {"turn": turn, "step": step}, line=line, ts=ts)
+                model_name = msg.get("model")
+                if isinstance(model_name, str) and model_name:
+                    yield emit.make("request/context", {"model": model_name, "provider": origin},
+                                    line=line, ts=ts)
 
-            raw_usage = msg.get("usage")
-            usage = None
-            if isinstance(raw_usage, dict):
-                inp = _as_nonneg_int(raw_usage.get("input_tokens"))
-                read = _as_nonneg_int(raw_usage.get("cache_read_input_tokens"))
-                write = _as_nonneg_int(raw_usage.get("cache_creation_input_tokens"))
-                out = _as_nonneg_int(raw_usage.get("output_tokens"))
-                usage = {
-                    "inputTokens": inp,
-                    "cacheReadTokens": read,
-                    "cacheWriteTokens": write,
-                    "outputTokens": out,
-                    "totalTokens": inp + read + write + out,
-                }
-            yield emit.make("assistant/message", {
-                "turn": turn,
-                "step": step,
-                **({"usage": usage} if usage else {}),
-            }, line=line, ts=ts, ordinal=ordinal)
+                step += 1
+                yield emit.make("step/start", {"turn": turn, "step": step}, line=line, ts=ts)
+                usage = _claude_usage(msg.get("usage"))
+                if msg_id is not None:
+                    active_msg_id = msg_id
+                    active_msg_turn = turn
+                    active_msg_step = step
+                    pending_msg_usage = usage
+                    pending_msg_meta = (line, ts, ordinal)
+                else:
+                    yield emit.make("assistant/message", {
+                        "turn": turn,
+                        "step": step,
+                        **({"usage": usage} if usage else {}),
+                    }, line=line, ts=ts, ordinal=ordinal)
+            else:
+                usage = _claude_usage(msg.get("usage"))
+                if usage is not None:
+                    pending_msg_usage = usage
+                pending_msg_meta = (line, ts, ordinal)
 
             if isinstance(content, list):
                 for idx, block in enumerate(content):
@@ -290,6 +349,9 @@ def _adapt_claude(events, *, origin="claude-code"):
                             "arguments": block.get("input"),
                         }, line=line, ts=ts, ordinal=ordinal)
 
+    flushed = flush_assistant()
+    if flushed is not None:
+        yield flushed
     if turn_open:
         yield emit.make("turn/end", {"turn": turn, "reason": {"kind": "completed"}},
                         line=last_line, ts=last_ts)
@@ -317,9 +379,14 @@ def _codex_output_is_error(output, payload):
                         return True
             except ValueError:
                 pass
-        match = _CODEX_EXIT_CODE_RE.search(stripped[:400])
-        if match and match.group(1) != "0":
-            return True
+        head = stripped[:400]
+        head_match = _CODEX_HEAD_EXIT_RE.match(head) or _CODEX_STRUCTURED_EXIT_RE.search(head)
+        if head_match:
+            return head_match.group(1) != "0"
+        tail = stripped[-400:]
+        tail_match = _CODEX_TAIL_EXIT_RE.search(tail)
+        if tail_match:
+            return tail_match.group(1) != "0"
     return False
 
 
@@ -333,7 +400,23 @@ def _adapt_codex(events):
     last_ts = None
     last_user_text = None
     compaction_seq = 0
-    step_has_call = False
+    # Track current step lifecycle so token_count, assistant message, and tool
+    # calls in the same model step do not inflate step/llm_calls counts.
+    step_active = False
+    step_has_assistant = False
+    step_has_usage = False
+    pending_assistant_meta = None
+    last_usage_sig = None
+
+    def flush_pending_assistant():
+        nonlocal pending_assistant_meta, step_has_assistant
+        if pending_assistant_meta is None:
+            return None
+        p_turn, p_step, p_line, p_ts, p_ord = pending_assistant_meta
+        pending_assistant_meta = None
+        step_has_assistant = True
+        return emit.make("assistant/message", {"turn": p_turn, "step": p_step},
+                         line=p_line, ts=p_ts, ordinal=p_ord)
 
     for raw in events:
         if not isinstance(raw, dict):
@@ -373,13 +456,18 @@ def _adapt_codex(events):
         if etype == "event_msg":
             ptype = payload.get("type")
             if ptype == "user_message":
+                flushed = flush_pending_assistant()
+                if flushed is not None:
+                    yield flushed
                 text = text_of_content(payload.get("message") or payload.get("text"))
                 if turn_open:
                     yield emit.make("turn/end", {"turn": turn, "reason": {"kind": "completed"}},
                                     line=line, ts=ts)
                 turn += 1
                 step = 0
-                step_has_call = False
+                step_active = False
+                step_has_assistant = False
+                step_has_usage = False
                 turn_open = True
                 last_user_text = text.strip()
                 yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
@@ -392,7 +480,9 @@ def _adapt_codex(events):
                 if not turn_open:
                     turn += 1
                     step = 0
-                    step_has_call = False
+                    step_active = False
+                    step_has_assistant = False
+                    step_has_usage = False
                     turn_open = True
                     yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
                 if payload.get("model_context_window"):
@@ -401,12 +491,17 @@ def _adapt_codex(events):
                         "provider": "codex",
                     }, line=line, ts=ts)
             elif ptype in ("task_complete", "turn_aborted"):
+                flushed = flush_pending_assistant()
+                if flushed is not None:
+                    yield flushed
                 if turn_open:
                     reason_kind = "aborted" if ptype == "turn_aborted" else "completed"
                     yield emit.make("turn/end", {"turn": turn, "reason": {"kind": reason_kind}},
                                     line=line, ts=ts)
                     turn_open = False
-                    step_has_call = False
+                    step_active = False
+                    step_has_assistant = False
+                    step_has_usage = False
             elif ptype == "context_compacted":
                 compaction_seq += 1
                 cid = "c-%d" % compaction_seq
@@ -427,19 +522,39 @@ def _adapt_codex(events):
                 if isinstance(last_usage, dict):
                     raw_in = _as_nonneg_int(last_usage.get("input_tokens"))
                     cached = _as_nonneg_int(last_usage.get("cached_input_tokens"))
-                    # OpenAI/Codex input_tokens includes cached_input_tokens.
+                    raw_out = _as_nonneg_int(last_usage.get("output_tokens"))
+                    reasoning = _as_nonneg_int(last_usage.get("reasoning_output_tokens"))
+                    raw_total = _as_nonneg_int(last_usage.get("total_tokens"))
+                    usage_sig = (raw_in, cached, raw_out, reasoning, raw_total)
+                    if usage_sig == last_usage_sig:
+                        continue
+                    last_usage_sig = usage_sig
+                    # OpenAI/Codex input_tokens includes cached_input_tokens;
+                    # Responses API output_tokens normally includes reasoning_output_tokens
+                    # unless total_tokens explicitly equals input + output + reasoning.
                     non_cached = max(0, raw_in - cached)
-                    out = (_as_nonneg_int(last_usage.get("output_tokens"))
-                           + _as_nonneg_int(last_usage.get("reasoning_output_tokens")))
-                    total = _as_nonneg_int(last_usage.get("total_tokens")) or (non_cached + cached + out)
+                    if raw_total and raw_total == raw_in + raw_out + reasoning:
+                        out = raw_out + reasoning
+                    else:
+                        out = max(raw_out, reasoning)
+                    total = raw_total or (non_cached + cached + out)
                     if not turn_open:
                         turn += 1
                         step = 0
                         turn_open = True
                         yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
-                    step += 1
-                    step_has_call = False
-                    yield emit.make("step/start", {"turn": turn, "step": step}, line=line, ts=ts)
+                    if not step_active or step_has_usage:
+                        flushed = flush_pending_assistant()
+                        if flushed is not None:
+                            yield flushed
+                        step += 1
+                        step_active = True
+                        step_has_assistant = False
+                        step_has_usage = False
+                        yield emit.make("step/start", {"turn": turn, "step": step}, line=line, ts=ts)
+                    pending_assistant_meta = None
+                    step_has_assistant = True
+                    step_has_usage = True
                     yield emit.make("assistant/message", {
                         "turn": turn,
                         "step": step,
@@ -466,12 +581,17 @@ def _adapt_codex(events):
                             "content": text,
                         }, line=line, ts=ts, ordinal=ordinal)
                     elif text.strip() and text.strip() != last_user_text:
+                        flushed = flush_pending_assistant()
+                        if flushed is not None:
+                            yield flushed
                         if turn_open:
                             yield emit.make("turn/end", {"turn": turn, "reason": {"kind": "completed"}},
                                             line=line, ts=ts)
                         turn += 1
                         step = 0
-                        step_has_call = False
+                        step_active = False
+                        step_has_assistant = False
+                        step_has_usage = False
                         turn_open = True
                         last_user_text = text.strip()
                         yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
@@ -486,20 +606,28 @@ def _adapt_codex(events):
                         step = 0
                         turn_open = True
                         yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
-                    step += 1
-                    step_has_call = False
-                    yield emit.make("step/start", {"turn": turn, "step": step}, line=line, ts=ts)
-                    yield emit.make("assistant/message", {"turn": turn, "step": step},
-                                    line=line, ts=ts, ordinal=ordinal)
+                    if not step_active:
+                        step += 1
+                        step_active = True
+                        step_has_assistant = False
+                        step_has_usage = False
+                        yield emit.make("step/start", {"turn": turn, "step": step}, line=line, ts=ts)
+                    if not step_has_assistant and pending_assistant_meta is None:
+                        pending_assistant_meta = (turn, step, line, ts, ordinal)
             elif ptype in ("function_call", "custom_tool_call"):
                 if not turn_open:
                     turn += 1
                     step = 0
                     turn_open = True
                     yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
-                if step == 0 or not step_has_call:
+                if not step_active:
+                    flushed = flush_pending_assistant()
+                    if flushed is not None:
+                        yield flushed
                     step += 1
-                    step_has_call = True
+                    step_active = True
+                    step_has_assistant = False
+                    step_has_usage = False
                     yield emit.make("step/start", {"turn": turn, "step": step}, line=line, ts=ts)
                 call_id = payload.get("call_id") or payload.get("id") or ("codex-%s" % (line or step))
                 args = payload.get("arguments") if "arguments" in payload else payload.get("input")
@@ -511,7 +639,12 @@ def _adapt_codex(events):
                     "arguments": args,
                 }, line=line, ts=ts, ordinal=ordinal)
             elif ptype in ("function_call_output", "custom_tool_call_output"):
-                step_has_call = False
+                flushed = flush_pending_assistant()
+                if flushed is not None:
+                    yield flushed
+                step_active = False
+                step_has_assistant = False
+                step_has_usage = False
                 call_id = payload.get("call_id") or payload.get("id")
                 output = payload.get("output")
                 yield emit.make("tool/result", {
@@ -522,6 +655,9 @@ def _adapt_codex(events):
                     "content": output,
                 }, line=line, ts=ts, ordinal=ordinal)
 
+    flushed = flush_pending_assistant()
+    if flushed is not None:
+        yield flushed
     if turn_open:
         yield emit.make("turn/end", {"turn": turn, "reason": {"kind": "completed"}},
                         line=last_line, ts=last_ts)
@@ -546,7 +682,7 @@ def _adapt_antigravity(events, *, source_path=""):
     turn_open = False
     last_line = None
     last_ts = None
-    last_status = None
+    last_turn_status = None
     pending_calls = []  # FIFO queue of callIds emitted by PLANNER_RESPONSE
 
     for raw in events:
@@ -559,7 +695,6 @@ def _adapt_antigravity(events, *, source_path=""):
         last_ts = ts if ts is not None else last_ts
         etype = raw.get("type")
         status = str(raw.get("status") or "").upper()
-        last_status = status or last_status
 
         if not session_emitted:
             session_emitted = True
@@ -571,11 +706,13 @@ def _adapt_antigravity(events, *, source_path=""):
 
         if etype == "USER_INPUT":
             if turn_open:
-                yield emit.make("turn/end", {"turn": turn, "reason": {"kind": "completed"}},
+                prev_reason = "aborted" if last_turn_status in ("CANCELLED", "ABORTED") else "completed"
+                yield emit.make("turn/end", {"turn": turn, "reason": {"kind": prev_reason}},
                                 line=line, ts=ts)
             turn += 1
             step = 0
             turn_open = True
+            last_turn_status = None
             pending_calls.clear()
             yield emit.make("turn/start", {"turn": turn}, line=line, ts=ts)
             yield emit.make("user/message", {
@@ -584,6 +721,8 @@ def _adapt_antigravity(events, *, source_path=""):
                 "content": raw.get("content") or "",
             }, line=line, ts=ts, ordinal=ordinal)
             continue
+
+        last_turn_status = status or last_turn_status
 
         if etype == "SYSTEM_MESSAGE":
             yield emit.make("user/message", {
@@ -646,9 +785,24 @@ def _adapt_antigravity(events, *, source_path=""):
                     }, line=line, ts=ts, ordinal=ordinal)
             continue
 
-        if etype == "GENERIC" and pending_calls:
-            # Each tool call in Antigravity produces one GENERIC step (DONE / ERROR / RUNNING for async).
-            call_id = pending_calls.pop(0)
+        if etype == "GENERIC":
+            # Skip intermediate async statuses so FIFO matching stays aligned.
+            if status in ("RUNNING", "PENDING", "IN_PROGRESS"):
+                continue
+            explicit_id = (
+                raw.get("call_id")
+                or raw.get("tool_call_id")
+                or raw.get("callId")
+                or raw.get("toolCallId")
+            )
+            if explicit_id:
+                call_id = explicit_id
+                if call_id in pending_calls:
+                    pending_calls.remove(call_id)
+            elif pending_calls:
+                call_id = pending_calls.pop(0)
+            else:
+                continue
             is_err = status in ("ERROR", "FAILED", "CANCELLED", "ABORTED")
             yield emit.make("tool/result", {
                 "turn": turn or None,
@@ -659,12 +813,14 @@ def _adapt_antigravity(events, *, source_path=""):
             }, line=line, ts=ts, ordinal=ordinal)
 
     if turn_open:
-        reason_kind = "aborted" if last_status in ("CANCELLED", "ABORTED") else "completed"
+        reason_kind = "aborted" if last_turn_status in ("CANCELLED", "ABORTED") else "completed"
         yield emit.make("turn/end", {"turn": turn, "reason": {"kind": reason_kind}},
                         line=last_line, ts=last_ts)
 
 
-def adapt_events(fmt, events, *, source_path=""):
+def adapt_events(
+    fmt: str, events: Iterable[dict[str, Any]], *, source_path: str = ""
+) -> Iterable[dict[str, Any]]:
     """Normalise a stream of raw events from ``fmt`` into DSH v4 event dicts."""
     if fmt in ("claude-code", "workbuddy"):
         return _adapt_claude(events, origin=fmt)

@@ -22,8 +22,32 @@ import difflib
 import json
 import re
 from collections import Counter, defaultdict
+from typing import Any, Iterable
 
-from .model import KEEP_TEXT_CHARS, TYPE_KEYS, event_meta, fingerprint, norm_error, text_of_content
+from .model import (
+    CONTROL_TOOLS as CONTROL_TOOLS,
+)
+from .model import (
+    DELEGATION_TOOLS,
+    KEEP_TEXT_CHARS,
+    READ_TOOLS,
+    READONLY_TOOLS,
+    SHELL_TOOLS,
+    SPAWN_TOOLS,
+    TYPE_KEYS,
+    WRITE_TOOLS,
+    classify_user_text,
+    event_meta,
+    fingerprint,
+    norm_error,
+    parse_args,
+    text_of_content,
+    tool_in,
+    tool_key,
+)
+from .model import (
+    USER_KIND_PATTERNS as USER_KIND_PATTERNS,
+)
 from .redact import clip, redact, redact_credentials
 from .rules import DEFAULTS
 
@@ -38,22 +62,6 @@ RECORDED_EVIDENCE_TYPES = {
     "compaction_start": "compaction/start", "user_message": "user/message",
 }
 
-# user/message 里混着：用户真实输入、系统注入（记忆/技能/时间提示）、代理间消息。
-# 只有第一种能当"用户意图"用；其余参与统计但必须分类，否则会产出"用户重复交代"这类假结论。
-USER_KIND_PATTERNS = (
-    ("injected", re.compile(
-        r"^\s*(?:<system-reminder>|<available_skills>|\[memsearch\]|\[bili\]|"
-        r"Time sampled while preparing|A skill is a reusable set|"
-        r"The user changed the|Note: the user|"
-        r"以下是(?:本轮|压缩摘要|对话摘要)|以下是压缩|Conversation summary|"
-        r"Summary of the conversation|本段对话的摘要|压缩摘要[：:]|可用技能)", re.I)),
-    ("attachment", re.compile(r"^\s*<path>[^<]{1,400}</path>\s*<type>[^<]{1,40}</type>", re.I)),
-    ("notice", re.compile(r"^\s*\[(?:background job|model changed|time sampled|working directory|"
-                          r"approval|plan mode)", re.I)),
-    ("agent", re.compile(r"^\s*Agent\s+\S+\s+sent a message", re.I)),
-)
-
-
 def _terms(text):
     """可比对的特征词：中文二元组 + 英文词 + 3 位以上数字。"""
     terms = set()
@@ -65,14 +73,6 @@ def _terms(text):
     for num in re.findall(r"\d{3,}", text or ""):
         terms.add(num)
     return terms
-
-
-def classify_user_text(text):
-    head = (text or "")[:600]
-    for kind, pattern in USER_KIND_PATTERNS:
-        if pattern.search(head):
-            return kind
-    return "user"
 
 
 # 只有"否定型"约束才可能被违反；"必须/务必/只能"是正向指令，写同一路径是遵守，不是冲突
@@ -104,12 +104,14 @@ META_QUOTE_RE = re.compile(
     r"(规则|文案|提示词|示例|例子|说法|表述|那句|这句话|正则|regex|pattern|rule|example)",
     re.I)
 QUOTE_CHARS = "\"'`“”‘’「」『』"
-CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！!？?\n]+")
+CLAUSE_SPLIT_RE = re.compile(r"(?:[，,；;。！!？?\n]+|\.(?=\s|$))")
 PATH_TOKEN_RE = re.compile(
     r"([A-Za-z]:[\\/][^\s\"'`;,|)]+"
     r"|/[\w.\-/]+"
     r"|[\w.-]+(?:[/\\][\w.-]+)+"
-    r"|[\w.-]+[/\\](?=[\s，。；、,;]|$))")
+    r"|[\w.-]+[/\\](?=[\s，。；、,;]|$)"
+    r"|(?<![\w./\\-])(?:Makefile|Dockerfile|Procfile|Justfile|Vagrantfile|Gemfile|Rakefile|Brewfile|CODEOWNERS)\b)")
+DIR_HINT_RE = re.compile(r"(?:目录|文件夹|\b(?:folder|dir|directory)\b)", re.I)
 
 ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s\"'`;,|)]+")
 REL_PATH_RE = re.compile(r"(?<![\w:/\\])[\w.-]+(?:[/\\][\w.-]+)+")
@@ -126,7 +128,7 @@ CONSTRAINT_RE = re.compile(
     r"(?:^|[\n。；;]|\.\s+)\s*(?:never|must|always|only|do not|don't|forbidden|required)\b",
     re.I | re.M,
 )
-SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n]+")
+SENTENCE_SPLIT = re.compile(r"(?:[。！？!?；;\n]+|\.(?=\s|$))")
 
 # ---- 目标漂移（R20）：只认"可交付物/动作"这类具体词，避免"好/这个/一下"占满覆盖面
 GOAL_TERMS = (
@@ -160,18 +162,34 @@ SWITCH_RE = re.compile(
     re.I,
 )
 
-# 发起型：真正把任务交给子代理；控制面（wait/send/list）不是委派提示词
-SPAWN_TOOLS = {"subagent", "subagent_fork", "task", "de_task", "workflow"}
-CONTROL_TOOLS = {"send_message", "wait_agent", "list_agents", "de_session", "de_channel_send"}
-DELEGATION_TOOLS = SPAWN_TOOLS | CONTROL_TOOLS
-READ_TOOLS = {"read", "grep", "glob", "ls", "list_files", "view", "cat", "search", "find"}
-# 互不依赖、可并行：只读类 + 联网检索类
-READONLY_TOOLS = READ_TOOLS | {"read_image", "web_fetch", "web_search", "list_dir", "tree"}
-
 EXPECTED_TYPES = {
     "session", "turn/start", "turn/end", "step/start", "assistant/message",
     "tool/call", "tool/result", "user/message",
 }
+
+_TARGET_ARG_KEYS = (
+    "path", "file_path", "filepath", "target_file", "targetfile", "file",
+    "target", "destination", "dest", "command", "commandline", "cmd",
+    "code", "script", "patch", "input",
+)
+
+
+def _extract_match_args(displayed_args: Any, args_text: str) -> str:
+    """Build an untruncated path/command matching buffer for R19 conflict checks."""
+    parts: list[str] = []
+    parsed = parse_args(displayed_args)
+    if isinstance(parsed, dict):
+        for key, value in parsed.items():
+            if str(key).lower() in _TARGET_ARG_KEYS and value not in (None, ""):
+                if isinstance(value, str):
+                    parts.append(value[:4096])
+                else:
+                    try:
+                        parts.append(json.dumps(value, ensure_ascii=False)[:4096])
+                    except (TypeError, ValueError):
+                        parts.append(str(value)[:4096])
+    parts.append(args_text[:4096])
+    return " ".join(parts)
 
 
 def _median(values):
@@ -240,8 +258,11 @@ def _pair_sort_key(pair):
 
 
 class DshAnalyser:
-    def __init__(self, *, mask_credentials=False):
-        self.mask_credentials = mask_credentials
+    def __init__(self, *, mask_credentials: bool = True) -> None:
+        # Pre-clip credential redaction is always enforced inside handlers so
+        # truncation can never sever PEM/token markers; ``mask_credentials`` is
+        # retained for signature compatibility.
+        self.mask_credentials = bool(mask_credentials)
         self.counts = Counter()
         self.event_types = Counter()
         self.session = {}
@@ -277,6 +298,8 @@ class DshAnalyser:
         self._last_time = None
         self._last_time_line = None
         self._first_time = None
+        self._min_time = None
+        self._max_time = None
         self._last_type = None
         self._ordinal = None
         self._sys_prompt_chars = 0
@@ -288,7 +311,7 @@ class DshAnalyser:
         return etype in {"turn/end", "session/end-seed", "approval/asked", "approval/policy",
                          "command/done", "agent-preset/selected", "job/settled"}
 
-    def feed(self, ev):
+    def feed(self, ev: dict[str, Any]) -> DshAnalyser:
         etype, data, seq, ts = event_meta(ev)
         line = ev.get("_line")
         self.event_types[etype] += 1
@@ -309,6 +332,8 @@ class DshAnalyser:
                                       "waiting": self._is_wait_after(self._last_type)})
             if self._first_time is None:
                 self._first_time = ts
+            self._min_time = ts if self._min_time is None else min(self._min_time, ts)
+            self._max_time = ts if self._max_time is None else max(self._max_time, ts)
             self._last_time = ts
             self._last_time_line = line
         self._last_type = etype
@@ -376,19 +401,22 @@ class DshAnalyser:
                 json.loads(args)
             except ValueError:
                 bad_args = True
-        self.calls.append({
+        call_row = {
             "line": line, "seq": seq, "turn": turn, "step": data.get("step"),
             "call_id": _record_id(data.get("callId")), "name": name, "fp": fp,
             "args": clip(args_text, 200), "bad_args": bad_args,
             "_position": self.counts["events"], "_ordinal": self._ordinal,
-        })
-        if name in DELEGATION_TOOLS:
+        }
+        if tool_in(name, WRITE_TOOLS) or tool_in(name, SHELL_TOOLS):
+            call_row["_match_args"] = _extract_match_args(displayed_args, args_text)
+        self.calls.append(call_row)
+        if tool_in(name, DELEGATION_TOOLS):
             self.delegation_calls.append({
                 "line": line, "seq": seq, "ts": ts, "turn": turn, "name": name,
-                "spawn": name in SPAWN_TOOLS,
+                "spawn": tool_in(name, SPAWN_TOOLS),
                 "args": clip(str(args_text), 4000),
             })
-        if name.lower() == "compress":
+        if tool_key(name) == "compress":
             # DSH 的压缩是"工具式压缩"：摘要正文写在 arguments.content 里，
             # 日志不会产生 compaction/* 事件。不在这里翻译，§8 就会写"（无数据）"，
             # 而工具表又数出 compress 调用次数，报告自相矛盾。
@@ -770,19 +798,43 @@ class DshAnalyser:
             approvals.append(row)
         return approvals
 
-    def report(self, top=12, thresholds=None, children=None):
+    def report(
+        self,
+        top: int = 12,
+        thresholds: dict[str, Any] | None = None,
+        children: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         # 阈值只有一个来源（rules.DEFAULTS）：直接调 analyse() 时也要与 CLI 一致
         th = dict(DEFAULTS)
         th.update({k: v for k, v in (thresholds or {}).items() if k in th})
         self._fill_user_turns()
         # 墙钟跨度：用于判断"父会话等子代理"是否占了大头（第五维）。
-        if self._first_time is not None and self._last_time is not None:
-            self.session["span_s"] = round((self._last_time - self._first_time) / 1000.0, 1)
+        # 使用 min/max 时间戳防御乱序/拼接日志产生负 span_s。
+        if self._min_time is not None and self._max_time is not None:
+            self.session["span_s"] = round(max(0.0, (self._max_time - self._min_time) / 1000.0), 1)
 
         call_by_id = {c["call_id"]: c for c in self.calls if c["call_id"] is not None}
         paired_results = self._paired_results(call_by_id)
+
+        # 未配对调用里，如果末尾连续多条事件都是同一步发出的 tool/call 且尚未收到结果，
+        # 说明会话仍在并行执行中，全部计入 in_flight，避免误报"缺结果"。
+        in_flight_positions: set[int] = set()
+        if self.calls:
+            expected_pos = self.counts["events"]
+            last_step_key = (_key(self.calls[-1]["turn"]), _key(self.calls[-1]["step"]))
+            for call in reversed(self.calls):
+                if call["_position"] != expected_pos:
+                    break
+                if call["call_id"] is None or call["call_id"] in self.results:
+                    break
+                if (_key(call["turn"]), _key(call["step"])) != last_step_key:
+                    break
+                in_flight_positions.add(call["_position"])
+                expected_pos -= 1
+
         errors = 0
         unpaired = 0
+        in_flight = 0
         first_unpaired = None
         paired = 0
         error_texts = []
@@ -797,10 +849,13 @@ class DshAnalyser:
             stat["calls"] += 1
             result = paired_results.get(call["call_id"])
             if result is None:
-                unpaired += 1
-                if first_unpaired is None:
-                    first_unpaired = {"line": call["line"], "seq": call.get("seq"),
-                                      "tool": call["name"]}
+                if call["_position"] in in_flight_positions:
+                    in_flight += 1
+                else:
+                    unpaired += 1
+                    if first_unpaired is None:
+                        first_unpaired = {"line": call["line"], "seq": call.get("seq"),
+                                          "tool": call["name"]}
                 continue
             paired += 1
             stat["paired"] += 1
@@ -816,15 +871,6 @@ class DshAnalyser:
                 if stat["first_error"] is None:
                     stat["first_error"] = {"line": result["line"], "seq": result.get("seq"),
                                            "text": clip(result["text"], 160)}
-
-        # 未配对的调用里，如果最后一条事件就是它自己，说明会话还在跑（结果尚未落盘），
-        # 这不是日志损坏，单独记成 in_flight，避免把"正在执行"报成"缺结果"。
-        in_flight = 0
-        if self.calls and self.calls[-1]["_position"] == self.counts["events"]:
-            in_flight = int(self.calls[-1]["call_id"] not in self.results)
-            unpaired -= in_flight
-            if unpaired == 0:
-                first_unpaired = None
 
         # 结果无对应调用：本地计数，不修改实例状态（report 必须可重复调用）
         results_without_call = sum(1 for cid in self.results if cid not in call_by_id)
@@ -886,8 +932,10 @@ class DshAnalyser:
             calls_here = sum(1 for c in self.calls if c["turn"] == number)
             steps_here = sum(1 for (t, _s) in self.steps if t == number)
             duration = None
-            if entry.get("start_ms") and entry.get("end_ms"):
-                duration = round((entry["end_ms"] - entry["start_ms"]) / 1000.0, 1)
+            start_ms = entry.get("start_ms")
+            end_ms = entry.get("end_ms")
+            if start_ms is not None and end_ms is not None and end_ms >= start_ms:
+                duration = round((end_ms - start_ms) / 1000.0, 1)
             turn_rows.append({
                 "turn": number, "steps": steps_here, "calls": calls_here,
                 "peak_prompt": max(prompts_here) if prompts_here else 0,
@@ -927,13 +975,21 @@ class DshAnalyser:
                 serial_runs.append({"name": call["name"], "line": call["line"]})
             previous = call
 
-        # 只读串行窗口：连续多步每步只调一次只读工具（可并行却没并行）
+        # 只读串行窗口：同一轮内连续多步每步只调一次只读工具（跨轮受用户节奏分隔，强制断开）
         windows = []
         current = []
+        current_turn = None
         for key in sorted(self.steps, key=_pair_sort_key):
             step = self.steps[key]
             names = step.get("names") or []
-            if step["calls"] == 1 and names and names[0] in READONLY_TOOLS:
+            turn_key = key[0]
+            if current and turn_key != current_turn:
+                if len(current) >= 2:
+                    windows.append(current)
+                current = []
+                current_turn = None
+            if step["calls"] == 1 and names and tool_in(names[0], READONLY_TOOLS):
+                current_turn = turn_key
                 current.append({"turn": key[0], "step": key[1],
                                 "tool": names[0], "line": step["line"],
                                 "seq": step.get("seq")})
@@ -941,13 +997,16 @@ class DshAnalyser:
                 if len(current) >= 2:
                     windows.append(current)
                 current = []
+                current_turn = None
         if len(current) >= 2:
             windows.append(current)
         windows.sort(key=len, reverse=True)
         longest = None
         if windows:
             head = windows[0]
+            window_tools = list(dict.fromkeys(item["tool"] for item in head))
             longest = {"length": len(head), "tool": head[0]["tool"],
+                       "tools": window_tools,
                        "from_turn": head[0]["turn"], "to_turn": head[-1]["turn"],
                        "from_step": head[0]["step"], "to_step": head[-1]["step"],
                        "line": head[0]["line"], "seq": head[0].get("seq")}
@@ -1001,11 +1060,12 @@ class DshAnalyser:
                     break
             seen.append((user["line"], user.get("seq"), key, user["text"]))
 
-        read_repeats = [row for row in loops if row["name"] in READ_TOOLS]
+        read_repeats = [row for row in loops if tool_in(row["name"], READ_TOOLS)]
 
+        all_constraints = self._dedup_constraints()
         constraints = self._rank_constraints()
-        compaction_risks = self._compaction_risks(constraints)
-        constraint_conflicts = self._constraint_conflicts(constraints, paired_results)
+        compaction_risks = self._compaction_risks(all_constraints)
+        constraint_conflicts = self._constraint_conflicts(all_constraints, paired_results)
 
         types = self.event_types
         # 只把"本该有却整段缺失"的结构性事件算成缺事件：小样本会话（几十条）本来就可能
@@ -1079,7 +1139,7 @@ class DshAnalyser:
             "ptc": {
                 "calls": len(self.ptc), "roots": len(ptc_roots),
                 "errors": sum(s["errors"] for s in ptc_by_name.values()),
-                "tools": sorted(ptc_by_name.values(), key=lambda s: -s["calls"])[:top],
+                "tools": sorted(ptc_by_name.values(), key=lambda s: -s["calls"]),
             },
             "usage": usage_view,
             "largest_result": biggest,
@@ -1097,15 +1157,17 @@ class DshAnalyser:
             "compress_no_body": self.compress_no_body,
             "compaction_risks": compaction_risks,
             "prunes": self.prunes,
-            "jobs": jobs[:top],
+            "jobs": jobs,
             "job_failed": job_failed,
-            "subagents": self.subagents[:top],
+            "subagents": list(self.subagents),
             "delegation_calls": self.delegation_calls,
             "users": users,
             "user_count": len(users),
             "user_repeats": repeats,
             "constraints": [{k: v for k, v in item.items() if not k.startswith("_")}
                             for item in constraints],
+            "constraints_all": [{k: v for k, v in item.items() if not k.startswith("_")}
+                                for item in all_constraints],
             "constraint_conflicts": constraint_conflicts,
             "goal_drift": goal_drift,
             "loops": loops,
@@ -1131,16 +1193,22 @@ class DshAnalyser:
         }
 
     # -------------------------------------------------------------- helpers
-    def _rank_constraints(self, limit=40):
-        order = {"user": 0, "developer": 1, "system": 2}
-        quotas = {"user": 18, "developer": 6, "system": 12}
-        buckets = defaultdict(list)
+    def _dedup_constraints(self):
+        deduped = []
         seen = set()
         for item in self.constraints:
             key = re.sub(r"\s+", "", item["text"])
             if key in seen:
                 continue
             seen.add(key)
+            deduped.append(item)
+        return deduped
+
+    def _rank_constraints(self, limit=40):
+        order = {"user": 0, "developer": 1, "system": 2}
+        quotas = {"user": 18, "developer": 6, "system": 12}
+        buckets = defaultdict(list)
+        for item in self._dedup_constraints():
             buckets[item["source"]].append(item)
         ranked = []
         for source in ("user", "developer", "system"):
@@ -1183,8 +1251,8 @@ class DshAnalyser:
 
     @staticmethod
     def _norm_path(text):
-        """把路径归一化成可比较的形式：去 JSON 转义、统一分隔符、Windows 盘符小写。"""
-        p = str(text or "").strip().strip("\"'`")
+        """把路径归一化成可比较的形式：去 JSON 转义、统一分隔符、去句末标点、Windows 盘符小写。"""
+        p = str(text or "").strip().strip("\"'`").rstrip(".:")
         p = p.replace("\\\\", "\\").replace("\\", "/")
         p = re.sub(r"/{2,}", "/", p)
         # 盘符大小写不敏感（Windows），且要处理 args 里"路径夹在 JSON 中间"的情况
@@ -1192,14 +1260,21 @@ class DshAnalyser:
         return p.rstrip("/")
 
     @classmethod
-    def _norm_tokens(cls, tokens):
-        """把原始路径 token 归一化；目录统一补 `/` 便于前缀匹配。"""
+    def _norm_tokens(cls, tokens, *, dir_hint: bool = False):
+        """把原始路径 token 归一化；仅当显式带目录斜杠或有目录语义提示时才补 `/`."""
         out = []
-        for raw in tokens:
-            norm = cls._norm_path(raw)
+        for entry in tokens:
+            if isinstance(entry, tuple):
+                raw, item_dir_hint = entry
+            else:
+                raw, item_dir_hint = entry, dir_hint
+            cleaned = str(raw or "").strip().strip("\"'`").rstrip(".:")
+            norm = cls._norm_path(cleaned)
             if len(norm) < 3:
                 continue
-            looks_dir = raw.endswith(("/", "\\")) or "." not in norm.rsplit("/", 1)[-1]
+            looks_dir = cleaned.endswith(("/", "\\")) or (
+                bool(item_dir_hint) and "." not in norm.rsplit("/", 1)[-1]
+            )
             if looks_dir and not norm.endswith("/"):
                 norm += "/"
             if norm not in out:
@@ -1276,7 +1351,9 @@ class DshAnalyser:
                         continue          # 转述规则原文
                 if neg is None and not carried:
                     continue
-                scoped.append(match.group(1))
+                raw_tok = match.group(1)
+                context_window = clause[max(0, pos - 16):min(len(clause), end + 16)]
+                scoped.append((raw_tok, bool(DIR_HINT_RE.search(context_window))))
         return cls._norm_tokens(scoped)
 
     # ------------------------------------------------------------ goal drift
@@ -1331,10 +1408,8 @@ class DshAnalyser:
         2. 只有写操作的参数文本命中该路径才算。
         报告还要求有唯一、按顺序配对的成功结果记录。
         """
-        write_tools = {"write", "edit", "delete", "remove", "rm", "mv", "move",
-                       "rename", "apply_patch", "multi_edit", "write_file"}
         shell_write = re.compile(
-            r"(?:\b(?:rm|del|mv|move|cp|copy|New-Item|Set-Content|Add-Content|"
+            r"(?:\b(?:rm|del|mv|move|cp|copy|tee|touch|sed\s+-i|New-Item|Set-Content|Add-Content|"
             r"Out-File|Remove-Item|robocopy|xcopy)\b|>{1,2}\s*\S+)", re.I)
         conflicts = []
         users = [c for c in constraints if c["source"] == "user" and c.get("line")]
@@ -1354,21 +1429,24 @@ class DshAnalyser:
                 for call in self.calls:
                     if call.get("_position", call["line"]) <= start_position:
                         continue
-                    if call["name"] not in write_tools and call["name"] not in ("pwsh", "run_code"):
+                    is_write = tool_in(call["name"], WRITE_TOOLS)
+                    is_shell = tool_in(call["name"], SHELL_TOOLS)
+                    if not is_write and not is_shell:
                         continue
-                    args = call.get("args") or ""
-                    if call["name"] in ("pwsh", "run_code") and not shell_write.search(args):
+                    match_args = call.get("_match_args") or call.get("args") or ""
+                    if is_shell and not is_write and not shell_write.search(match_args):
                         continue
-                    target = self._norm_path(args)
+                    target = self._norm_path(match_args)
                     hit = next((p for p in paths if self._path_hit(p, target)), None)
                     if not hit:
                         continue
+                    display_args = call.get("args") or ""
                     row = {
                         "compaction": comp.get("id"), "start_line": start_line,
                         "constraint_line": item["line"], "constraint_seq": item.get("seq"),
                         "constraint": clip(item["text"], 120),
                         "tool": call["name"], "line": call["line"], "seq": call.get("seq"),
-                        "args": clip(args, 160), "path": hit.rstrip("/"),
+                        "args": clip(display_args, 160), "path": hit.rstrip("/"),
                     }
                     if paired_results is not None:
                         result = paired_results.get(call["call_id"])
@@ -1477,7 +1555,12 @@ class DshAnalyser:
         return out
 
 
-def analyse(events, top=12, thresholds=None, children=None):
+def analyse(
+    events: Iterable[dict[str, Any]],
+    top: int = 12,
+    thresholds: dict[str, Any] | None = None,
+    children: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Run the analyser over an event iterable and return the report dict."""
     analyser = DshAnalyser()
     for event in events:

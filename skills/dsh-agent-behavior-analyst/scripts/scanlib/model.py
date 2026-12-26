@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from datetime import datetime
 from itertools import chain
+from typing import Any, Iterator
 
 TYPE_KEYS = {"type", "event_type", "eventtype", "event", "kind", "phase", "event_name"}
 TOOL_KEYS = {"tool", "tool_name", "toolname", "function_name", "functionname", "recipient_name"}
@@ -26,6 +29,124 @@ TOKEN_KEYS = {
 ERROR_STATUS = {"error", "failed", "failure", "denied", "timeout", "invalid", "rejected"}
 LLM_TYPES = ("llm", "assistant", "model", "response", "message", "completion")
 TOOL_ROLES = ("tool", "function", "tool_result", "toolresult")
+
+# 跨客户端工具语义分类（保留展示原名，判定统一小写与别名映射）
+READ_TOOLS = {
+    "read", "read_file", "view", "view_file", "view_file_outline", "view_code_item",
+    "cat", "grep", "grep_search", "grep_files", "glob", "find", "find_by_name",
+    "ls", "list_files", "list_dir", "search",
+}
+READONLY_TOOLS = READ_TOOLS | {
+    "read_image", "web_fetch", "webfetch", "web_search", "websearch",
+    "search_web", "read_url_content", "tree", "list_resources", "read_resource",
+}
+WRITE_TOOLS = {
+    "write", "write_file", "write_to_file", "edit", "edit_file", "multi_edit",
+    "multiedit", "notebookedit", "replace_file_content", "multi_replace_file_content",
+    "apply_patch", "delete", "remove", "rm", "mv", "move", "rename",
+}
+SHELL_TOOLS = {
+    "pwsh", "run_code", "bash", "sh", "zsh", "shell", "shell_command",
+    "exec_command", "local_shell", "run_command", "terminal", "cmd",
+}
+SPAWN_TOOLS = {
+    "subagent", "subagent_fork", "task", "agent", "de_task",
+    "workflow", "spawn_agent", "invoke_subagent",
+}
+CONTROL_TOOLS = {
+    "send_message", "wait_agent", "list_agents", "manage_subagents",
+    "de_session", "de_channel_send",
+}
+DELEGATION_TOOLS = SPAWN_TOOLS | CONTROL_TOOLS
+
+# user/message 里混着：用户真实输入、系统注入（记忆/技能/时间提示）、代理间消息。
+# 只有第一种能当"用户意图"用；其余参与统计但必须分类，否则会产出"用户重复交代"这类假结论。
+USER_KIND_PATTERNS = (
+    ("injected", re.compile(
+        r"^\s*(?:<system-reminder>|<available_skills>|\[memsearch\]|\[bili\]|"
+        r"Time sampled while preparing|A skill is a reusable set|"
+        r"The user changed the|Note: the user|"
+        r"以下是(?:本轮|压缩摘要|对话摘要)|以下是压缩|Conversation summary|"
+        r"Summary of the conversation|本段对话的摘要|压缩摘要[：:]|可用技能)", re.I)),
+    ("attachment", re.compile(r"^\s*<path>[^<]{1,400}</path>\s*<type>[^<]{1,40}</type>", re.I)),
+    ("notice", re.compile(r"^\s*\[(?:background job|model changed|time sampled|working directory|"
+                          r"approval|plan mode|request interrupted by user)", re.I)),
+    ("agent", re.compile(r"^\s*Agent\s+\S+\s+sent a message", re.I)),
+)
+
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})"
+    r"(?:\.(\d+))?"
+    r"(Z|z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def tool_key(name: Any) -> str:
+    """Return a canonical lowercase key for tool semantic checks (preserving display names)."""
+    return str(name or "").strip().lower()
+
+
+def tool_in(name: Any, group: set[str]) -> bool:
+    """Check whether ``name`` (or its MCP/namespace suffix) belongs to semantic ``group``."""
+    key = tool_key(name)
+    if not key:
+        return False
+    if key in group:
+        return True
+    for sep in (":", ".", "__"):
+        if sep in key:
+            suffix = key.rsplit(sep, 1)[-1]
+            if suffix in group:
+                return True
+    return False
+
+
+def classify_user_text(text: str | None) -> str:
+    """Classify user/message text as user, injected, attachment, notice, or agent."""
+    head = (text or "")[:600]
+    for kind, pattern in USER_KIND_PATTERNS:
+        if pattern.search(head):
+            return kind
+    return "user"
+
+
+def parse_timestamp_ms(value: Any, *, allow_zero: bool = True) -> int | None:
+    """Parse ISO-8601 (including Python 3.9/3.10 nanosecond fractions) or numeric epoch into ms."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value < 0 or (value == 0 and not allow_zero):
+            return None
+        if 1_000_000_000 <= value < 100_000_000_000:
+            return value * 1000
+        return value
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        if value < 0 or (value == 0 and not allow_zero):
+            return None
+        return int(value * 1000) if value < 1e11 else int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.isdigit():
+            return parse_timestamp_ms(int(text), allow_zero=allow_zero)
+        match = _ISO_TS_RE.match(text)
+        if match:
+            date_part, time_part, frac, tz = match.groups()
+            frac_norm = ("." + frac[:6].ljust(6, "0")) if frac else ""
+            if tz in ("Z", "z"):
+                tz_norm = "+00:00"
+            elif tz and ":" not in tz:
+                tz_norm = tz[:3] + ":" + tz[3:]
+            else:
+                tz_norm = tz or ""
+            try:
+                return int(datetime.fromisoformat(f"{date_part}T{time_part}{frac_norm}{tz_norm}").timestamp() * 1000)
+            except ValueError:
+                return None
+    return None
 
 TEXT_EVENT = "text"
 MAX_EVENT_LINE_CHARS = 32 * 1024 * 1024
@@ -67,7 +188,7 @@ def pick(obj, keys):
     return None
 
 
-def event_meta(ev):
+def event_meta(ev: Any) -> tuple[str, dict[str, Any], int | None, int | None]:
     """Return (type, data, seq, time) for any event shape."""
     if not isinstance(ev, dict):
         return "", {}, None, None
@@ -78,11 +199,12 @@ def event_meta(ev):
     seq = ev.get("seq")
     if type(seq) is not int:
         seq = None
-    ts = ev.get("time") or ev.get("timestamp") or ev.get("ts")
-    if isinstance(ts, float):
-        ts = int(ts * 1000) if ts < 1e11 else int(ts)
-    if isinstance(ts, bool) or not isinstance(ts, int):
-        ts = None
+    raw_ts = ev.get("time")
+    if raw_ts is None:
+        raw_ts = ev.get("timestamp")
+    if raw_ts is None:
+        raw_ts = ev.get("ts")
+    ts = parse_timestamp_ms(raw_ts, allow_zero=True)
     return str(etype), data, seq, ts
 
 
@@ -147,7 +269,7 @@ def _jsonl_events(records, meta):
             meta["bad_lines"] += 1
 
 
-def iter_events(fh, meta=None):
+def iter_events(fh: Any, meta: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
     """Yield events with parser-owned `_line` and optional `_ordinal` anchors.
 
     JSONL and transcripts use physical lines. For a whole JSON container,
@@ -223,7 +345,7 @@ def _text_events(fh, meta):
         yield {"type": TEXT_EVENT, "role": role, "data": {"text": text}, "_line": line_no}
 
 
-def looks_like_dsh(events):
+def looks_like_dsh(events: list[dict[str, Any]]) -> bool:
     if not events:
         return False
     slash = 0
