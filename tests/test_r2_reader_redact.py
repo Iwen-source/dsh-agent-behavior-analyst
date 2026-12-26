@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 import unittest
 from pathlib import Path
@@ -172,6 +173,29 @@ class ZstdErrorHandlingTests(unittest.TestCase):
         with patch.dict(sys.modules, {"zstandard": None}):
             with self.assertRaisesRegex(reader.ReaderError, "pip install zstandard"):
                 reader.decompress_zstd(raw)
+
+    def test_large_single_frame_1mb_zstd_roundtrip(self):
+        cctx = self.zstd.ZstdCompressor(level=3)
+        line = '{"type":"text","data":{"text":"' + ("x" * 200) + '"}}\n'
+        payload = (line * 4500).encode("utf-8")  # > 1 MiB
+        self.assertGreater(len(payload), 1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large_1mb.jsonl.zstd"
+            path.write_bytes(cctx.compress(payload))
+            with reader.open_text(str(path)) as (fh, meta):
+                self.assertEqual(fh.read().encode("utf-8"), payload)
+                self.assertEqual(meta["decoder"], "zstandard/utf-8")
+
+    def test_zstd_window_limit_distinguished_from_corrupt(self):
+        cctx = self.zstd.ZstdCompressor(level=3)
+        payload = (b'{"type":"text","data":{"text":"' + b"A" * 200 + b'"}}\n') * 1200  # ~280 KiB
+        raw = cctx.compress(payload)
+        with patch.object(reader, "MAX_ZSTD_WINDOW_KIB", 64):  # 64 KiB cap
+            with self.assertRaises(reader.ReaderError) as ctx:
+                reader.decompress_zstd(raw)
+        msg = str(ctx.exception)
+        self.assertIn("窗口超过上限", msg)
+        self.assertNotIn("损坏或截断", msg)
 
 
 class MemoryAmplificationTests(unittest.TestCase):
@@ -401,6 +425,84 @@ class RedactionHardeningTests(unittest.TestCase):
         self.assertEqual(cleaned["input_tokens"], 500)
         self.assertEqual(cleaned["output_tokens"], 200)
         self.assertEqual(cleaned["deepseek_api_key"], "[REDACTED]")
+
+    def test_redact_str_linear_time_on_long_inputs(self):
+        samples = [
+            ("hyphenated", "ab-" * 27000),
+            ("dotted", "ab." * 27000),
+            ("alpha", "a" * 80000),
+            ("url_at", "postgres://u:" + ("a@" * 20000) + "db:5432/x"),
+        ]
+        for label, payload in samples:
+            with self.subTest(kind=label):
+                start = time.perf_counter()
+                redact.redact_str(payload)
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 2.0, f"{label} redaction too slow: {elapsed:.3f}s")
+
+    def test_additional_credential_patterns_redacted_with_fp_guards(self):
+        leak_cases = [
+            ("NPM_TOKEN", "npm_" + "a1B2c3" * 6, "a1B2c3"),
+            ("HF_TOKEN", "hf_" + "A1b2C3" * 6, "A1b2C3"),
+            ("GITLAB_PAT", "glpat-" + "a1B2c3" * 4, "a1B2c3"),
+            ("CN_PASSWORD_COLON", "密码：Hunter2Secret99", "Hunter2Secret99"),
+            ("CN_PASSWORD_IS", "数据库密码是 Hunter2Secret99", "Hunter2Secret99"),
+            ("CN_SECRET_EQ", "密钥=MyTopSecret_2026!", "MyTopSecret_2026!"),
+            ("CLI_PASSWORD_UNQUOTED", "mysql --password Hunter2Secret99", "Hunter2Secret99"),
+            ("CLI_PASSWORD_QUOTED", 'mysql --password "Hunter2Secret99"', "Hunter2Secret99"),
+            ("CLI_API_KEY_FLAG", "tool --api-key mySecretKeyValue99", "mySecretKeyValue99"),
+            ("CURL_USER_FLAG", "curl -u admin:Hunter2Secret99 https://x.io", "Hunter2Secret99"),
+            ("CURL_USER_QUOTED", 'curl --user "admin:Hunter2Secret99" https://x.io', "Hunter2Secret99"),
+            ("URL_PASSWORD_WITH_AT", "postgres://u:pa@ssw0rd@db:5432/x", "ssw0rd"),
+        ]
+        for name, sample, sentinel in leak_cases:
+            with self.subTest(leak=name):
+                out = redact.redact_str(sample)
+                self.assertNotIn(sentinel, out, f"{name} leaked: {out!r}")
+                self.assertIn("[REDACTED]", out)
+
+        safe_cases = [
+            ("NPM_PREFIX_SHORT", "npm_install_helper"),
+            ("CN_POLICY_TEXT", "密码规则：至少 8 位字符"),
+            ("CLI_FLAG_FOLLOWED_BY_FLAG", "mysql --password --help"),
+            ("CURL_USER_WITHOUT_PASS", "curl -u admin https://x.io"),
+            ("URL_PORT_WITH_PATH_AT", "https://example.com:8080/users/@alice"),
+        ]
+        for name, sample in safe_cases:
+            with self.subTest(safe=name):
+                self.assertEqual(redact.redact_str(sample), sample)
+
+    def test_false_positive_guards_for_versions_types_and_calls(self):
+        preserved = [
+            "升级到 version 10.2.3",
+            "router 192.168.1 build",
+            "const token = getToken(userId)",
+            "const token = getToken(userId, opts)",
+            "token = fetch_token()",
+            'api_key = os.getenv("API_KEY")',
+            "password: string;",
+            "password: string | null;",
+            "secret: readonly;",
+        ]
+        for sample in preserved:
+            with self.subTest(preserved=sample):
+                self.assertEqual(redact.redact_str(sample), sample)
+
+        still_redacted = [
+            ("REAL_PRIVATE_IP_10", "connect 10.2.3.4:5432", "10.2.3.4", "[PRIVATE_IP]"),
+            ("REAL_PRIVATE_IP_192", "connect 192.168.1.2", "192.168.1.2", "[PRIVATE_IP]"),
+            ("TYPE_PREFIX_PASSWORD", "password: string123", "string123", "[REDACTED]"),
+            ("QUOTED_TYPE_WORD", 'password: "string"', "string", "[REDACTED]"),
+            ("PAREN_DIGIT_PASSWORD", "password=myPass(12345)", "myPass(12345)", "[REDACTED]"),
+            ("PAREN_SYMBOL_PASSWORD", "password=p@ss(word)", "p@ss(word)", "[REDACTED]"),
+            ("PAREN_MID_PASSWORD", "password=pa(ss)w0rd", "pa(ss)w0rd", "[REDACTED]"),
+            ("PAREN_UNCLOSED_PASSWORD", "password=pa(ssword", "pa(ssword", "[REDACTED]"),
+        ]
+        for name, sample, sentinel, marker in still_redacted:
+            with self.subTest(redacted=name):
+                out = redact.redact_str(sample)
+                self.assertNotIn(sentinel, out, f"{name} leaked: {out!r}")
+                self.assertIn(marker, out)
 
 
 class WindowsAdsBlockingTests(unittest.TestCase):

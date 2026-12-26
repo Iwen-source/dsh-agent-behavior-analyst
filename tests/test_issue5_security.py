@@ -104,7 +104,7 @@ class DecompressionLimitTests(unittest.TestCase):
                             self.assertEqual(buf.getvalue(), b"x" * size)
                         finally:
                             buf.close()
-                self.assertEqual(seen["max_window_size"], reader.MAX_ZSTD_WINDOW_KIB)
+                self.assertEqual(seen["max_window_size"], reader.MAX_ZSTD_WINDOW_KIB * 1024)
                 self.assertEqual(seen["read_size"], reader.READ_CHUNK_BYTES)
                 if size <= 8:
                     self.assertEqual(seen["write_size"], reader.READ_CHUNK_BYTES)

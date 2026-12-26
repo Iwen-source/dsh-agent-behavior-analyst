@@ -188,6 +188,7 @@ def decode_bytes(raw: bytes):
 
 
 ZSTD_CORRUPT_MESSAGE = "zstd 文件损坏或截断，无法解压。"
+ZSTD_WINDOW_LIMIT_MESSAGE = "zstd 帧解压窗口超过上限（64 MB），拒绝解压；若确认文件可信，请先手工解压再扫描。"
 
 
 def _verify_zstd_frames_complete(dctx, raw: bytes, *, deadline=None) -> bool:
@@ -234,7 +235,7 @@ def _zstd_via_zstandard_buffer(raw: bytes):
         return None
     deadline = time.monotonic() + DECOMPRESS_TIMEOUT_SECONDS
     try:
-        dctx = zstd.ZstdDecompressor(max_window_size=MAX_ZSTD_WINDOW_KIB)
+        dctx = zstd.ZstdDecompressor(max_window_size=MAX_ZSTD_WINDOW_KIB * 1024)
         source = _LimitedStream(io.BytesIO(raw), MAX_INFLATE_BYTES // 2, deadline=deadline)
         with dctx.stream_reader(source, read_size=READ_CHUNK_BYTES, read_across_frames=True, closefd=False) as stream:
             buf = _read_limited_buffer(stream, MAX_INFLATE_BYTES, output=True, deadline=deadline)
@@ -243,6 +244,8 @@ def _zstd_via_zstandard_buffer(raw: bytes):
             raise ReaderError(ZSTD_CORRUPT_MESSAGE)
         return buf
     except zstd.ZstdError as exc:
+        if "too much memory" in str(exc).lower():
+            raise ReaderError(ZSTD_WINDOW_LIMIT_MESSAGE) from exc
         raise ReaderError(ZSTD_CORRUPT_MESSAGE) from exc
 
 

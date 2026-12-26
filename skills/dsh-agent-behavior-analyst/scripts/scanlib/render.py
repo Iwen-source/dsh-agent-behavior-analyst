@@ -118,6 +118,8 @@ def _header(rep, meta, no_timestamp=False):
             "| 耗时 | %.2f s |" % meta.get("elapsed_s", 0.0),
         ]),
         "",
+        "> 隐私提示：报告已通过模式匹配自动脱敏，但无法保证完全覆盖；对外分享前请先人工复核。",
+        "",
     ]
     return "\n".join(lines)
 
