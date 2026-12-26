@@ -2,16 +2,16 @@
 
 # DSH Agent Behavior Analyst
 
-**五端通用的 AI Agent 会话日志复盘与行为诊断技能（`v0.5.12` Beta）**
+**五端通用的 AI Agent 会话日志复盘与行为诊断技能（`v0.5.13` Beta）**
 
 *Evidence-anchored post-mortem diagnostics & copy-pasteable prompt patches for DSH, Claude Code, Codex CLI, WorkBuddy, and Antigravity.*
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v0.5.12-2F81F7?style=flat-square" alt="Version v0.5.12" />
+  <img src="https://img.shields.io/badge/Version-v0.5.13-2F81F7?style=flat-square" alt="Version v0.5.13" />
   <img src="https://img.shields.io/badge/Python-%E2%89%A5%203.9-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/Runtime%20Deps-Zero%20Required-10B981?style=flat-square" alt="Zero Required Deps" />
   <img src="https://img.shields.io/badge/Rules-R01%E2%80%93R20-6366F1?style=flat-square" alt="R01-R20 Rules" />
-  <img src="https://img.shields.io/badge/Tests-331%20Cases-0EA5E9?style=flat-square" alt="331 Tests" />
+  <img src="https://img.shields.io/badge/Tests-336%20Cases-0EA5E9?style=flat-square" alt="336 Tests" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -43,12 +43,12 @@ Agent 跑完一次长任务，你往往只知道「结果不对」，却说不�
 
 ## 五端支持矩阵
 
-| 客户端 | 安装方式（建议钉版本 `v0.5.12`） | 原生解析（R01–R20） | 默认日志路径 |
+| 客户端 | 安装方式（建议钉版本 `v0.5.13`） | 原生解析（R01–R20） | 默认日志路径 |
 | --- | --- | --- | --- |
 | **DeepSeek Harness (DSH)** | 桌面端「添加插件」/ `dsh plugin add`（`#tag` 已在 DSH desktop 实机验证） | ✅ `dsh-v4` 原生解析 | `<DSH>/sessions/<ws>/<id>/session.v4.jsonl.zstd` |
 | **Claude Code** | `claude plugin marketplace add` / `npx skills add` | ✅ `claude-code` 原生适配器 | `~/.claude/projects/<project>/<sessionId>.jsonl` |
-| **Codex CLI** | `npx skills add` / `git clone --branch v0.5.12` 放入 `~/.codex/skills/` | ✅ `codex` 原生适配器 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` |
-| **WorkBuddy** | `git clone --branch v0.5.12` 放入 `~/.workbuddy/skills/` | ✅ `workbuddy` 原生适配器 | `~/.workbuddy/projects/<project>/<sessionId>.jsonl` |
+| **Codex CLI** | `npx skills add` / `git clone --branch v0.5.13` 放入 `~/.codex/skills/` | ✅ `codex` 原生适配器 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` |
+| **WorkBuddy** | `git clone --branch v0.5.13` 放入 `~/.workbuddy/skills/` | ✅ `workbuddy` 原生适配器 | `~/.workbuddy/projects/<project>/<sessionId>.jsonl` |
 | **Antigravity (AGY)** | `npx skills add` / 原生 `plugin.json`（按目录约定发现，待宿主实机验证） | ✅ `antigravity` 原生适配器 | `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl` |
 
 ---
@@ -102,24 +102,24 @@ flowchart LR
 > **DSH `.jsonl.zstd` 日志解码说明**：DSH 将会话写入多帧 zstd（`session.v4.jsonl.zstd`）。自 `v0.5.3` 起扫描器默认仅使用纯 Python `zstandard` 包解码，不静默回退外部解压程序，请先在技能所用解释器中执行 `pip install zstandard`（缺包时报错或提示显式加 `--allow-external-decompressors`）。`.jsonl` / `.json` / `.gz` 等格式无额外依赖。
 
 > [!TIP]
-> 建议**钉住发布 tag（如 `v0.5.12`）或指定 commit SHA**，不要长期跟随 `main` HEAD。
+> 建议**钉住发布 tag（如 `v0.5.13`）或指定 commit SHA**，不要长期跟随 `main` HEAD。
 
 ```bash
 # 方式一：DeepSeek Harness（DSH）插件安装器 / CLI（已在 DSH desktop profile 实机验证）
-dsh plugin --profile desktop add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.12
+dsh plugin --profile desktop add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.13
 
 # 方式二：npx skills 通用安装（Claude Code / Codex / Antigravity / Cursor / Cline 等）
-npx skills add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.12
+npx skills add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.13
 
 # 方式三：Claude Code / WorkBuddy 插件市场（.claude-plugin/marketplace.json）
-claude plugin marketplace add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.12
+claude plugin marketplace add https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.13
 claude plugin install dsh-agent-behavior-analyst@iwen-skills
 
 # 方式四：Antigravity 原生插件（仓库根提供 plugin.json + skills/）
-git clone --branch v0.5.12 --depth 1 https://github.com/Iwen-source/dsh-agent-behavior-analyst.git ~/.gemini/config/plugins/dsh-agent-behavior-analyst
+git clone --branch v0.5.13 --depth 1 https://github.com/Iwen-source/dsh-agent-behavior-analyst.git ~/.gemini/config/plugins/dsh-agent-behavior-analyst
 ```
 
-也支持手动 `git clone --branch v0.5.12 --depth 1` 后，将 `skills/dsh-agent-behavior-analyst/` 复制到项目级（`./.agents/skills/`、`./.claude/skills/`、`./.workbuddy/skills/`）或用户全局技能目录（`~/.agents/skills/`、`~/.claude/skills/`、`~/.codex/skills/`、`~/.workbuddy/skills/`、`~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/`、`~/.dsh/skills/`）。
+也支持手动 `git clone --branch v0.5.13 --depth 1` 后，将 `skills/dsh-agent-behavior-analyst/` 复制到项目级（`./.agents/skills/`、`./.claude/skills/`、`./.workbuddy/skills/`）或用户全局技能目录（`~/.agents/skills/`、`~/.claude/skills/`、`~/.codex/skills/`、`~/.workbuddy/skills/`、`~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/`、`~/.dsh/skills/`）。
 
 安装完成后，直接对 Agent 说 **「帮我分析这段会话日志」「复盘这次对话」「这个代理为什么总是失败」** 即可自动触发，按五维诊断产出四块报告：`【行为诊断总览】`、`【逐条诊断与策略】`、`【立即行动清单】`、`【诊断边界与数据缺口】`。
 
@@ -138,7 +138,7 @@ git clone --branch v0.5.12 --depth 1 https://github.com/Iwen-source/dsh-agent-be
 3. **核对 CLI 版本**：
    ```bash
    dsh-log-scan --version
-   # 预期输出：dsh-log-scan 0.5.12
+   # 预期输出：dsh-log-scan 0.5.13
    # 未安装 CLI 时可直跑：python -B skills/dsh-agent-behavior-analyst/scripts/dsh_log_scan.py --version
    ```
 
@@ -150,13 +150,13 @@ git clone --branch v0.5.12 --depth 1 https://github.com/Iwen-source/dsh-agent-be
 
 - **v0.5.7（2026-12-05，Windows 11 · DSH `0.2.2-rc.5` · node `24.21.0` · pnpm `11.28.5`）**：`dsh plugin --profile desktop add "...git#v0.5.7"` → `EXIT=0`；冷启动后技能数 `28 → 29`，注入描述与 `SKILL.md` frontmatter 逐字一致。
 - **v0.5.8（2026-12-05，Windows 11 · DSH desktop profile）**：`tools/check_skill_registration.py` 在真实注入块检出本技能（`session-ad5dabf9` `L22`）；自然语言触发完整跑通 `tool/ptc-dispatch` → `SKILL.md` → `dsh_log_scan.py`（`session-e8c76ba2` 报告自洽）；彻底退出 DSH 后完成同 tag 重装与 `remove → add` 演练，15/15 核心文件 SHA256 完全一致（`__pycache__` 差异已于 v0.5.9 修复）。
-- `v0.5.12` 的装机验证由验收方在 DSH 关闭窗口另排，完成前不提前写入。
+- `v0.5.13` 的装机验证由验收方在 DSH 关闭窗口另排，完成前不提前写入。
 
 ### 升级、卸载与故障恢复
 
 1. **退出宿主再操作**：DSH 运行时会还原/竞争 `node_modules`，卸载或重装前请确认 `DeepSeek Harness` 进程数为 `0`。
 2. **文件层幂等说明**：同 tag 重装与 `remove → add` 保持文件层逐位一致（29 文件 SHA256 相同），但磁盘 `mtime` 会更新且 pnpm 会将 `github:` 规范化为 `git+https://...`。
-3. **常规升级步骤**：退出 DSH → `dsh plugin --profile desktop remove dsh-agent-behavior-analyst` → `dsh plugin --profile desktop add "https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.12"`，确认 `package.json` 与 `cordis.patch.yml` 无重复条目。
+3. **常规升级步骤**：退出 DSH → `dsh plugin --profile desktop remove dsh-agent-behavior-analyst` → `dsh plugin --profile desktop add "https://github.com/Iwen-source/dsh-agent-behavior-analyst.git#v0.5.13"`，确认 `package.json` 与 `cordis.patch.yml` 无重复条目。
 4. **DSH 启动异常恢复**：打开 profile 下的 `cordis.patch.yml`，删除多余或全部 `id: dsh-agent-behavior-analyst` 条目保存，重启 DSH 正常后再于退出状态重新安装单一版本。
 
 </details>
@@ -305,7 +305,7 @@ dsh-agent-behavior-analyst/
 │   └── scripts/
 │       ├── dsh_log_scan.py              # 独立入口（内置 Python >=3.9 守卫）
 │       └── scanlib/                     # adapters / reader / redact / model / dsh / generic / rules / render / cli
-└── tests/                               # 13 个测试模块共 331 条回归测试 + golden 快照
+└── tests/                               # 13 个测试模块共 336 条回归测试 + golden 快照
 ```
 
 </details>

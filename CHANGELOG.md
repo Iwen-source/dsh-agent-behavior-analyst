@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.5.13 — 2026-12-26
+
+### Fixed
+- **解压安全与窗口上限修复**：
+  - 收紧 `_LimitedStream` 单次读取与总预算约束，补齐 `zstandard`、`node:zlib`（`chunkSize: 65536`）与 `zstd` CLI（`--memory=64MB`）流式缓冲上限，统一外置解压器输出至有界 `BytesIO`。
+  - 修复 `zstandard.ZstdDecompressor(max_window_size=...)` 单位错误（由 64 KiB 修正为 64 MiB），超窗口时返回明确 `ReaderError` 提示。
+- **脱敏加固、ReDoS 消除与误报收口**：
+  - 扩充凭据与敏感键脱敏覆盖：支持 URL userinfo 密码（含密码内 `@`）、HTTP Digest `response`、camelCase/前缀凭据键、`npm_` / `hf_` / `glpat-` 令牌、中文 `密码/口令/密钥` 赋值、CLI `--password/--passwd/--token/--secret/--api-key` 参数及 `curl -u/--user`。
+  - 修复多处二次时间复杂度脱敏正则，避免长输入回溯；收口 TypeScript 类型注解/函数调用与非 IPv4 版本号（如 `10.1.2`）的误脱敏。
+  - `--redact-paths` 同步覆盖 `stderr` 路径策略提示、写入确认与报错信息，并在 Windows 下先替换用户传入的精确路径再做用户名打码，防止含空格文件名残留。
+  - Markdown 报告头部新增模式匹配脱敏隐私提示。
+
+### Docs & CI
+- 新增 `SECURITY.md` 安全策略文档，重构 `README.md` 诊断流水线 Mermaid 架构图与徽章说明。
+- `.github/workflows/tests.yml` 补充固定版本 `zstandard` 可选后端测试，并新增零依赖 `test-no-deps` 任务。
+
+### Tests
+- **回归测试（319 → 336）**：新增 `tests/test_issue5_security.py` 并扩充 `tests/test_r2_reader_redact.py`，覆盖解压窗口/缓冲上限、脱敏正则性能、凭据覆盖与误报回归。
+
+### Verified
+- `python -B tools/verify_claims.py --check-docs` → 全部 PASS（exit 0）。
+- `python -B tools/preflight.py --quick` → 全部门禁通过（`Ran 336 tests, OK (skipped=2)` + `ruff check` PASS）。
+
 ## v0.5.12 — 2026-12-06
 
 ### Fixed
