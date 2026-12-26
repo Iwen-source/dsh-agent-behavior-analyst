@@ -1807,9 +1807,11 @@ class GoldenFixtureTests(unittest.TestCase):
                 golden = json.loads(path.read_text(encoding="utf-8"))
                 fixture = self.FIXTURES / golden["fixture"]
                 if not fixture.exists():
-                    # 真实会话派生的 .gz 不进仓库（.gitignore），clone 下来只有 golden。
-                    # 这不是 pass，是显式 skip：本机没有就无法验证，不能假装验过。
-                    self.skipTest("%s 不存在（真实 fixture 不随仓库分发）" % fixture.name)
+                    synthetic_name = golden.get("synthetic_fixture")
+                    if synthetic_name and (self.FIXTURES / synthetic_name).exists():
+                        fixture = self.FIXTURES / synthetic_name
+                    else:
+                        self.skipTest("%s 不存在（真实 fixture 不随仓库分发）" % fixture.name)
                 got = self._stats(fixture)
                 for key in ("counts", "adequacy", "integrity", "findings", "skipped"):
                     self.assertEqual(got[key], golden[key], "%s 的 %s 变了" % (path.name, key))
@@ -1818,7 +1820,9 @@ class GoldenFixtureTests(unittest.TestCase):
         # 只按真密钥的形态找：`sk-` 这种短串在 base64/uuid 里到处都是，直接 find 会误报
         secret = re.compile(r"(sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
                             r"[\w.+-]+@(?:gmail|qq|163|outlook)\.com)")
-        for path in sorted(self.FIXTURES.glob("*.gz")):
+        targets = sorted(self.FIXTURES.glob("*.gz")) + sorted(self.FIXTURES.glob("synthetic-*.v4.json"))
+        self.assertGreaterEqual(len(targets), 2)
+        for path in targets:
             with self.subTest(fixture=path.name):
                 with reader.open_text(str(path)) as (fh, _meta):
                     text = fh.read()
@@ -1847,13 +1851,16 @@ class GoldenFixtureTests(unittest.TestCase):
                                 "真实 prompt 文件被 git 跟踪了，禁止提交")
 
     def test_real_fixtures_absent_does_not_break_suite(self):
-        """分发版没有 .gz 真实日志时，相关 golden 用例必须显式跳过而不是报错。"""
-        missing = [name for name in ("real-58events.v4.jsonl.gz", "real-30events.v4.jsonl.gz")
-                   if not (self.FIXTURES / name).exists()]
-        if not missing:
-            self.skipTest("本机有真实 fixture，跳过『缺文件』路径")
-        for name in missing:
-            self.assertFalse((self.FIXTURES / name).exists())
+        """分发版没有 .gz 真实日志时，应由同口径合成脱敏 fixture 兜底验证且不跟踪私密 .gz。"""
+        for synthetic in ("synthetic-30events.v4.json", "synthetic-58events.v4.json"):
+            self.assertTrue((self.FIXTURES / synthetic).is_file(), "缺少合成 golden fixture：%s" % synthetic)
+        for name in ("real-58events.v4.jsonl.gz", "real-30events.v4.jsonl.gz"):
+            path = self.FIXTURES / name
+            if (ROOT / ".git").exists():
+                tracked = subprocess.run(["git", "ls-files", "--error-unmatch", str(path)],
+                                         cwd=str(ROOT), capture_output=True, text=True,
+                                         encoding="utf-8", errors="replace")
+                self.assertNotEqual(tracked.returncode, 0, "私密 .gz fixture 不允许被 git 跟踪：%s" % name)
 
 
 class Py39CompatTests(unittest.TestCase):

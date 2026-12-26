@@ -187,6 +187,38 @@ class TestCheckSkillRegistration(unittest.TestCase):
         self.assertIn("仅在工具结果引用中命中", out)
         self.assertIn("不计为注入", out)
 
+    def test_multiframe_zstd_and_nanosecond_iso_timestamp(self):
+        """支持多帧 .zstd 日志与 Python 3.9/3.10 纳秒/小写 z ISO-8601 时间戳。"""
+        try:
+            import zstandard as zstd
+        except ImportError:
+            self.skipTest("zstandard not installed")
+        fresh_dt = self.now - datetime.timedelta(minutes=2)
+        iso_nano = fresh_dt.strftime("%Y-%m-%dT%H:%M:%S.123456789")
+        ev1 = {"type": "session", "version": 4, "id": "session-zstd-mf"}
+        ev2 = _catalog_event(10, None, ["other-skill", "dsh-agent-behavior-analyst"])
+        ev2["time"] = iso_nano
+        cctx = zstd.ZstdCompressor()
+        frame1 = cctx.compress((json.dumps(ev1, ensure_ascii=False) + "\n").encode("utf-8"))
+        frame2 = cctx.compress((json.dumps(ev2, ensure_ascii=False) + "\n").encode("utf-8"))
+        session_dir = os.path.join(self.root, "--workspace-test--", "session-zstd-mf")
+        os.makedirs(session_dir, exist_ok=True)
+        path = os.path.join(session_dir, "session.v4.jsonl.zstd")
+        with open(path, "wb") as handle:
+            handle.write(frame1 + frame2)
+        ts = fresh_dt.timestamp()
+        os.utime(path, (ts, ts))
+
+        code, out = self._run("--since-minutes", "15")
+        self.assertEqual(code, 0, out)
+        self.assertIn("判定：通过", out)
+        self.assertIn("L2", out)
+
+        parsed_z = MOD.parse_event_time({"timestamp": "2026-12-05T15:18:00.123456789z"})
+        self.assertIsNotNone(parsed_z)
+        parsed_short = MOD.parse_event_time({"timestamp": "2026-12-05T15:18:00.12+0800"})
+        self.assertIsNotNone(parsed_short)
+
 
 if __name__ == "__main__":
     unittest.main()

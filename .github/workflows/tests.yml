@@ -32,6 +32,9 @@ jobs:
       - name: ruff check
         run: ruff check . --output-format concise
 
+      - name: Verify claims & docs sync
+        run: python -B tools/verify_claims.py --check-docs
+
   test:
     name: py${{ matrix.python }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

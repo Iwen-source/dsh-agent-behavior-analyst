@@ -23,6 +23,7 @@ DSH 原生日志是 session.v4.jsonl.zstd，需要 pip install zstandard。
 """
 import argparse
 import datetime
+import io
 import json
 import os
 import re
@@ -30,6 +31,25 @@ import sys
 
 SKILL_NAME = "dsh-agent-behavior-analyst"
 BULLET = re.compile(r"- `([^`]+)`")
+MAX_READ_BYTES = 512 * 1024 * 1024
+MAX_ZSTD_WINDOW_BYTES = 64 * 1024 * 1024
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})"
+    r"(?:\.(\d+))?"
+    r"(Z|z|[+-]\d{2}:?\d{2})?$"
+)
+
+_SCRIPTS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "skills", "dsh-agent-behavior-analyst", "scripts",
+)
+if os.path.isdir(_SCRIPTS_DIR) and _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+try:
+    from scanlib import reader as _scan_reader  # noqa: E402
+except ImportError:
+    _scan_reader = None
 
 
 def default_sessions_root():
@@ -39,20 +59,38 @@ def default_sessions_root():
     return os.path.join(os.path.expanduser("~"), ".dsh", "sessions")
 
 
-def read_text(path):
+def _open_session_stream(path):
+    """Yield lines from a plain or multi-frame .zstd/.zst session file with byte limits."""
+    if _scan_reader is not None:
+        with _scan_reader.open_text(str(path)) as (handle, _meta):
+            yield from handle
+        return
     with open(path, "rb") as handle:
-        raw = handle.read()
-    if path.endswith(".zstd"):
+        raw = handle.read(MAX_READ_BYTES + 1)
+    if len(raw) > MAX_READ_BYTES:
+        raise SystemExit("会话日志超过大小上限（%d MB）" % (MAX_READ_BYTES // (1 << 20)))
+    if path.endswith((".zstd", ".zst")):
         try:
             import zstandard  # noqa: PLC0415
         except ImportError:
             raise SystemExit("缺 zstandard，无法解压 .zstd：pip install zstandard")
-        return zstandard.ZstdDecompressor().stream_reader(raw).read().decode("utf-8", "replace")
-    return raw.decode("utf-8", "replace")
+        dctx = zstandard.ZstdDecompressor(max_window_size=MAX_ZSTD_WINDOW_BYTES)
+        with dctx.stream_reader(io.BytesIO(raw), read_across_frames=True, closefd=False) as stream:
+            data = stream.read(MAX_READ_BYTES + 1)
+        if len(data) > MAX_READ_BYTES:
+            raise SystemExit("解压后超过大小上限（%d MB）" % (MAX_READ_BYTES // (1 << 20)))
+        text = data.decode("utf-8", "replace")
+    else:
+        text = raw.decode("utf-8", "replace")
+    yield from text.splitlines(True)
+
+
+def read_text(path):
+    return "".join(_open_session_stream(path))
 
 
 def parse_event_time(event):
-    """从事件中解析本地 naive datetime；支持 ms/s 时间戳与 ISO-8601 字符串。"""
+    """从事件中解析本地 naive datetime；支持 ms/s 时间戳与含纳秒的 ISO-8601 字符串。"""
     raw = event.get("time")
     if raw is None:
         raw = event.get("timestamp")
@@ -62,7 +100,7 @@ def parse_event_time(event):
         return None
     if isinstance(raw, (int, float)):
         ts = float(raw)
-        if ts >= 1e12:
+        if ts >= 1e11:
             ts /= 1000.0
         try:
             return datetime.datetime.fromtimestamp(ts)
@@ -72,8 +110,19 @@ def parse_event_time(event):
         text = raw.strip()
         if not text:
             return None
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
+        if text.isdigit():
+            return parse_event_time({"time": int(text)})
+        match = _ISO_TS_RE.match(text)
+        if match:
+            date_part, time_part, frac, tz = match.groups()
+            frac_norm = ("." + frac[:6].ljust(6, "0")) if frac else ""
+            if tz in ("Z", "z"):
+                tz_norm = "+00:00"
+            elif tz and ":" not in tz:
+                tz_norm = tz[:3] + ":" + tz[3:]
+            else:
+                tz_norm = tz or ""
+            text = f"{date_part}T{time_part}{frac_norm}{tz_norm}"
         try:
             dt = datetime.datetime.fromisoformat(text)
         except ValueError:
@@ -121,10 +170,9 @@ def _extract_skills_from_tag(text):
 
 def scan_catalog_blocks(path):
     """区分真实注入块（user/message + <available_skills>）与其它事件的引用块。"""
-    text = read_text(path)
     injections = []
     references = []
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
+    for lineno, raw_line in enumerate(_open_session_stream(path), 1):
         line = raw_line.strip()
         if not line or "available_skills" not in line:
             continue

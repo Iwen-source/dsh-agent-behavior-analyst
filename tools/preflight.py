@@ -10,7 +10,6 @@ ruff。这个脚本把 CI 的每一步搬到本地，缺一样就算失败，不
     python -B tools/preflight.py --quick    # 跳过多版本，只跑当前解释器
 """
 import argparse
-import contextlib
 import json
 import os
 import shutil
@@ -21,7 +20,14 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCAN = os.path.join(ROOT, "skills", "dsh-agent-behavior-analyst", "scripts", "dsh_log_scan.py")
 SAMPLE = os.path.join(ROOT, "skills", "dsh-agent-behavior-analyst", "examples", "sample_session.v4.jsonl")
+VERIFY_CLAIMS = os.path.join(ROOT, "tools", "verify_claims.py")
 RUFF_VERSION = "0.17.6"
+
+_SYNTAX_CHECK_SNIPPET = (
+    "import pathlib, sys; "
+    "root = pathlib.Path(sys.argv[1]); "
+    "[compile(p.read_text(encoding='utf-8'), str(p), 'exec') for p in sorted(root.rglob('*.py'))]"
+)
 
 
 def _env():
@@ -68,18 +74,16 @@ def main(argv=None):
     results = []
 
     results.append(_run("unit tests", [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"]))
-    results.append(_run("compileall (SyntaxWarning=error)",
-                        [sys.executable, "-W", "error::SyntaxWarning", "-m", "compileall", "-q",
-                         "skills/dsh-agent-behavior-analyst/scripts"]))
+    results.append(_run("verify_claims --check-docs", [sys.executable, "-B", VERIFY_CLAIMS, "--check-docs"]))
+    # Compile in memory with -B so preflight never writes __pycache__/*.pyc into the repo.
+    results.append(_run("syntax check (SyntaxWarning=error)",
+                        [sys.executable, "-B", "-W", "error::SyntaxWarning", "-c",
+                         _SYNTAX_CHECK_SNIPPET, "skills/dsh-agent-behavior-analyst/scripts"]))
     results.append(_run("sample --check", [sys.executable, "-B", SCAN, SAMPLE, "--check"]))
-    sample_md = os.path.join(tempfile.gettempdir(), "preflight-sample.md")
-    try:
-        results.append(_run("sample md", [sys.executable, "-B", SCAN, SAMPLE, "--format", "md", "--out", sample_md]))
-    finally:
-        with contextlib.suppress(OSError):
-            os.remove(sample_md)
 
     with tempfile.TemporaryDirectory() as tmp:
+        sample_md = os.path.join(tmp, "preflight-sample.md")
+        results.append(_run("sample md", [sys.executable, "-B", SCAN, SAMPLE, "--format", "md", "--out", sample_md]))
         js = os.path.join(tmp, "sample.json")
         label, ok, out, _ = _run("sample json", [sys.executable, "-B", SCAN, SAMPLE,
                                                  "--format", "json", "--out", js])
@@ -100,15 +104,24 @@ def main(argv=None):
         results.append(_run("ruff check", ruff + ["check", ".", "--output-format", "concise"]))
 
     if not args.quick:
-        for extra in ("3.9", "3.10"):
-            done = subprocess.run(["uv", "run", "--python", extra, "python", "-B", "-m", "unittest",
-                                   "discover", "-s", "tests"], cwd=ROOT, env=_env(),
-                                  capture_output=True, encoding="utf-8", errors="replace")
-            out = (done.stdout or "") + (done.stderr or "")
-            if done.returncode != 0 and "No such file or directory" in out:
-                results.append(("py%s" % extra, False, "没有 uv 或该解释器未安装", out))
-            else:
-                results.append(("py%s" % extra, done.returncode == 0, out, out))
+        uv_bin = shutil.which("uv")
+        if uv_bin is None:
+            hint = "未安装 uv，无法运行多版本矩阵（可用 --quick 跳过）"
+            results.append(("py3.9/3.10 matrix", False, hint, hint))
+        else:
+            for extra in ("3.9", "3.10"):
+                try:
+                    done = subprocess.run([uv_bin, "run", "--python", extra, "python", "-B", "-m", "unittest",
+                                           "discover", "-s", "tests"], cwd=ROOT, env=_env(),
+                                          capture_output=True, encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    results.append(("py%s" % extra, False, "执行 uv 失败：%s" % exc, str(exc)))
+                    continue
+                out = (done.stdout or "") + (done.stderr or "")
+                if done.returncode != 0 and "No such file or directory" in out:
+                    results.append(("py%s" % extra, False, "没有 uv 或该解释器未安装", out))
+                else:
+                    results.append(("py%s" % extra, done.returncode == 0, out, out))
 
     print()
     failed = []

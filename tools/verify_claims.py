@@ -146,6 +146,15 @@ def check_docs(version: str) -> list[str]:
     stale = [v for v in ver_outs if v != version]
     if stale:
         errors.append(f"README.md 存在过时 CLI 版本输出：{stale}（期望 {version}）")
+
+    security_path = ROOT / "SECURITY.md"
+    if not security_path.is_file():
+        errors.append("缺少 SECURITY.md 安全策略文档")
+    else:
+        security = security_path.read_text(encoding="utf-8")
+        for placeholder in ("Use this section to tell people", "Use this section to tell", "| 5.1.x"):
+            if placeholder in security:
+                errors.append(f"SECURITY.md 仍残留 GitHub 默认占位模板文本：{placeholder!r}")
     return errors
 
 

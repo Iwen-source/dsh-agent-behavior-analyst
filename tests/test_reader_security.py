@@ -1,6 +1,7 @@
 import gzip
 import io
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -122,6 +123,13 @@ class DecompressorLookupTests(unittest.TestCase):
             patches.enter_context(patch.object(reader.os, "get_exec_path", return_value=entries))
             is_file = patches.enter_context(patch.object(Path, "is_file", autospec=True, return_value=True))
             access = patches.enter_context(patch.object(reader.os, "access", return_value=True))
+            if os.name != "nt":
+                real_stat = os.stat
+                fake_reg = os.stat_result((stat.S_IFREG | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                patches.enter_context(patch.object(
+                    reader.os, "stat",
+                    side_effect=lambda p, *a, **kw: fake_reg if Path(p) == executable else real_stat(p, *a, **kw),
+                ))
             self.assertEqual(next(reader._decompressor_paths("node"), None), str(executable))
 
         is_file.assert_called_once_with(executable)
@@ -201,5 +209,12 @@ class DecompressorLookupTests(unittest.TestCase):
                 patches.enter_context(patch.object(reader.os, "get_exec_path", return_value=entries + [str(trusted)]))
                 patches.enter_context(patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p == trusted_exe))
                 patches.enter_context(patch.object(reader.os, "access", return_value=True))
+                if os.name != "nt":
+                    real_stat = os.stat
+                    fake_reg = os.stat_result((stat.S_IFREG | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                    patches.enter_context(patch.object(
+                        reader.os, "stat",
+                        side_effect=lambda p, *a, **kw: fake_reg if Path(p) == trusted_exe else real_stat(p, *a, **kw),
+                    ))
                 found = next(reader._decompressor_paths("node"), None)
             self.assertEqual(found, str(trusted_exe))

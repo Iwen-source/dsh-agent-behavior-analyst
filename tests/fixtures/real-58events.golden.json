@@ -1,5 +1,6 @@
 {
   "fixture": "real-58events.v4.jsonl.gz",
+  "synthetic_fixture": "synthetic-58events.v4.json",
   "source": "某真实 DSH 会话（会话 id 与原文不随仓库分发；此处只留计数口径）",
   "derivation": "只截断自由文本（text/summary/…→200 字符），不动 arguments 等 JSON 负载；用户名替换为 user；system/message 整条保留。除『注入成本』这类按字符计的信号外，counts/integrity/findings 与原始会话逐项一致（已验证）。",
   "note": "counts/integrity/findings 是硬断言；signals 只作参考（随文案调整）",

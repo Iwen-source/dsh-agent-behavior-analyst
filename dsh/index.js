@@ -22,19 +22,35 @@ const FRONTMATTER = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?/u
 
 function parseFrontmatter(block) {
   const meta = {}
-  for (const line of block.split(/\r?\n/u)) {
-    const match = /^([A-Za-z][\w-]*):\s*(.*)$/u.exec(line)
+  const lines = block.split(/\r?\n/u)
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^([A-Za-z][\w-]*):\s*(.*)$/u.exec(lines[i])
     if (!match) continue
+    const key = match[1]
     const raw = match[2].trim()
+    if (raw === '>' || raw === '|' || raw === '>-' || raw === '|-') {
+      const folded = raw.startsWith('>')
+      const collected = []
+      while (i + 1 < lines.length && (/^[ \t]+/u.test(lines[i + 1]) || lines[i + 1].trim() === '')) {
+        i += 1
+        collected.push(lines[i].trim())
+      }
+      meta[key] = (folded ? collected.join(' ') : collected.join('\n')).trim()
+      continue
+    }
     if (raw.startsWith('"')) {
       try {
-        meta[match[1]] = JSON.parse(raw)
+        meta[key] = JSON.parse(raw)
         continue
       } catch {
         // fall through to the plain value
       }
     }
-    meta[match[1]] = raw
+    if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+      meta[key] = raw.slice(1, -1).replaceAll("''", "'")
+      continue
+    }
+    meta[key] = raw
   }
   return meta
 }
@@ -49,7 +65,7 @@ export function loadSkill(skillDir = SKILL_DIR) {
   const meta = match ? parseFrontmatter(match[1]) : {}
   let content = match ? text.slice(match[0].length) : text
   const portable = skillDir.replaceAll('\\', '/')
-  if (!/['$`"]/u.test(portable)) {
+  if (!/['$`"\r\n]/u.test(portable)) {
     content = content.replaceAll(SKILL_DIR_TOKEN, `'${portable}'`)
   }
   return {
@@ -102,6 +118,15 @@ function remember(registry, skillName) {
   registeredByName.set(registry, new Set([skillName]))
 }
 
+function forget(registry, skillName) {
+  const owned = registeredByName.get(registry)
+  if (owned === undefined) return
+  owned.delete(skillName)
+  if (owned.size === 0) {
+    registeredByName.delete(registry)
+  }
+}
+
 export function apply(ctx) {
   if (!ctx?.skills || typeof ctx.skills.register !== 'function') {
     logError(ctx, '[dsh-agent-behavior-analyst] 宿主无 skills 注册表：技能未注册，请检查 DSH 版本')
@@ -118,8 +143,9 @@ export function apply(ctx) {
     ctx.logger?.warn?.('[dsh-agent-behavior-analyst] 本次加载已注册过该技能，跳过重复注册')
     return
   }
+  let disposer
   try {
-    ctx.skills.register(skill)
+    disposer = ctx.skills.register(skill)
   } catch (error) {
     logError(
       ctx,
@@ -129,4 +155,12 @@ export function apply(ctx) {
   }
   remember(ctx.skills, name)
   remember(ctx.skills, skill.name)
+  ctx.on?.('dispose', () => {
+    try {
+      if (typeof disposer === 'function') disposer()
+    } finally {
+      forget(ctx.skills, name)
+      forget(ctx.skills, skill.name)
+    }
+  })
 }

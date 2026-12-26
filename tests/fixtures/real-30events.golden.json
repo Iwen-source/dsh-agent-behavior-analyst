@@ -1,5 +1,6 @@
 {
   "fixture": "real-30events.v4.jsonl.gz",
+  "synthetic_fixture": "synthetic-30events.v4.json",
   "source": "某真实 DSH 会话（会话 id 与原文不随仓库分发；此处只留计数口径）",
   "derivation": "同上；这份专门锁『样本不足』路径（R18 + R01/R13/R16 跳过）。",
   "note": "counts/integrity/findings 是硬断言；signals 只作参考（随文案调整）",
@@ -33,6 +34,7 @@
   ],
   "skipped": [
     "R01",
+    "R08",
     "R13",
     "R16"
   ],

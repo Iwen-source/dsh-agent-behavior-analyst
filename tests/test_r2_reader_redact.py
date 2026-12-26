@@ -4,6 +4,7 @@ import gc
 import gzip
 import io
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -333,9 +334,15 @@ class DecompressorWhitelistTests(unittest.TestCase):
         else:
             trusted = Path("/usr/bin")
             exe = trusted / "node"
+        real_stat = os.stat
+        fake_reg = os.stat_result((stat.S_IFREG | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
         with patch.object(reader.os, "get_exec_path", return_value=[".", "", str(trusted)]), \
              patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p == exe), \
-             patch.object(reader.os, "access", return_value=True):
+             patch.object(reader.os, "access", return_value=True), \
+             patch.object(
+                 reader.os, "stat",
+                 side_effect=lambda p, *a, **kw: fake_reg if (os.name != "nt" and Path(p) == exe) else real_stat(p, *a, **kw),
+             ):
             found = next(reader._decompressor_paths("node"), None)
         self.assertEqual(found, str(exe))
 

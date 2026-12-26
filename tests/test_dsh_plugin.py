@@ -67,7 +67,10 @@ class DshPluginManifestTests(unittest.TestCase):
     def test_skill_md_excludes_cwd_dot_candidate(self):
         text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
         self.assertNotRegex(text, r'(?m)^\s*"\."(?:;\s*do|,)?\s*$')
+        self.assertNotRegex(text, r'(?m)^\s*["\']\.[/\\]', "SKILL.md 定位块不得包含 ./ 或 .\\ 相对目录候选")
         self.assertIn("只允许执行来自上述安装根的扫描器", text)
+        formats_doc = (SKILL_DIR / "references" / "supported-formats.md").read_text(encoding="utf-8")
+        self.assertNotRegex(formats_doc, r'(?m)^\d+\.\s+`\./', "supported-formats.md 不得把 ./ 相对路径列为自动定位候选")
 
     def test_root_plugin_json_follows_antigravity_schema(self):
         plugin_json = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
@@ -81,7 +84,7 @@ class DshPluginManifestTests(unittest.TestCase):
 
     def test_verify_claims_script_passes(self):
         done = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "tools" / "verify_claims.py")],
+            [sys.executable, "-B", str(ROOT / "tools" / "verify_claims.py"), "--check-docs"],
             cwd=str(ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -92,6 +95,7 @@ class DshPluginManifestTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("manifest versions (6)", done.stdout)
         self.assertIn("code hygiene", done.stdout)
+        self.assertIn("docs version sync", done.stdout)
 
 
 class DshPluginRuntimeTests(unittest.TestCase):
@@ -191,6 +195,53 @@ class DshPluginRuntimeTests(unittest.TestCase):
         self.assertEqual(len(out["errors"]), 1)
         self.assertIn("技能注册失败", out["errors"][0])
         self.assertEqual(len(out["warns"]), 0)
+
+    def test_dispose_calls_disposer_and_allows_reload(self):
+        out = self._run_node(
+            "import { apply } from './dsh/index.js'\n"
+            "let regCount = 0\n"
+            "let disposeCount = 0\n"
+            "const listeners = []\n"
+            "const registry = {\n"
+            "  register: () => { regCount += 1; return () => { disposeCount += 1 } },\n"
+            "}\n"
+            "const ctx = {\n"
+            "  skills: registry,\n"
+            "  on: (evt, cb) => { if (evt === 'dispose') listeners.push(cb) },\n"
+            "  logger: { warn: () => {}, error: () => {} },\n"
+            "}\n"
+            "apply(ctx)\n"
+            "for (const cb of listeners.splice(0)) cb()\n"
+            "apply(ctx)\n"
+            "process.stdout.write(JSON.stringify({ regCount, disposeCount }))\n"
+        )
+        self.assertEqual(out["disposeCount"], 1)
+        self.assertEqual(out["regCount"], 2)
+
+    def test_frontmatter_single_quoted_multiline_and_newline_path_guard(self):
+        out = self._run_node(
+            "import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'\n"
+            "import { tmpdir } from 'node:os'\n"
+            "import { join } from 'node:path'\n"
+            "import { loadSkill } from './dsh/index.js'\n"
+            "const dir = mkdtempSync(join(tmpdir(), 'dsh-fm-'))\n"
+            "try {\n"
+            "  writeFileSync(join(dir, 'SKILL.md'), [\n"
+            "    '---',\n"
+            "    \"name: 'custom-''skill'''\",\n"
+            "    'description: >-',\n"
+            "    '  first line',\n"
+            "    '  second line',\n"
+            "    '---',\n"
+            "    \"run '${CLAUDE_SKILL_DIR}'\",\n"
+            "  ].join('\\n'), 'utf8')\n"
+            "  const skill = loadSkill(dir)\n"
+            "  process.stdout.write(JSON.stringify({ name: skill.name, desc: skill.description, content: skill.content }))\n"
+            "} finally { rmSync(dir, { recursive: true, force: true }) }\n"
+        )
+        self.assertEqual(out["name"], "custom-'skill'")
+        self.assertEqual(out["desc"], "first line second line")
+        self.assertNotIn("'${CLAUDE_SKILL_DIR}'", out["content"])
 
 
 if __name__ == "__main__":
