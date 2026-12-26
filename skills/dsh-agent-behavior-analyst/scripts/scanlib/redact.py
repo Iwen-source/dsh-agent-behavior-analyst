@@ -1,7 +1,10 @@
 """Secret redaction for report output."""
 
+from __future__ import annotations
+
 import json
 import re
+from typing import Any, Callable
 
 _CREDENTIAL_CORE = (
     r"api[_-]?key|"
@@ -56,7 +59,8 @@ CREDENTIAL_REDACTIONS = [
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)'[^'\r\n]{6,}'"), r"\1'[REDACTED]'"),
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n\"']{6,}"), r"\1[REDACTED]"),
     # URL userinfo passwords (``scheme://user:pass@host``); keep scheme/user/host.
-    (re.compile(r'(?i)(\b[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/@:"\']+:)[^\s/\"\']+(@)'),
+    # Exclude `?` and `#` so ports followed by query/fragment emails are not misread as userinfo.
+    (re.compile(r'(?i)(\b[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/@:"\'?#]+:)[^\s/\"\'?#]+(@)'),
      r"\1[REDACTED]\2"),
     # HTTP Digest carries the credential in the response parameter.
     (re.compile(r'(?i)(\bauthorization\s*:\s*Digest\b[^\r\n]*?\bresponse\s*=\s*)'
@@ -64,9 +68,9 @@ CREDENTIAL_REDACTIONS = [
      r"\1[REDACTED]"),
     (re.compile(
         rf"(?i)((?<![A-Za-z0-9_-])(?:{_CREDENTIAL_NAME})\b\s*[:=]\s*)"
-        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+[^\s"',;]+|"""
+        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+[^\s"',;&]+|"""
         rf"""(?!{_UNQUOTED_TYPE_KEYWORD}|{_UNQUOTED_FUNC_CALL})"""
-        r"""[^\s"',;]{6,})"""
+        r"""[^\s"',;&]{6,})"""
     ),
      r"\1[REDACTED]"),
     (re.compile(r"(?i)(\baws[a-z0-9_-]*[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9/+=]{32,64}(?=[\"' \t\r\n,;|&)}\]]|$)"),
@@ -75,25 +79,66 @@ CREDENTIAL_REDACTIONS = [
     (re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*"),
      "[GITHUB_TOKEN]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "[SLACK_TOKEN]"),
+    (re.compile(r"\bxapp-\d-[A-Za-z0-9\-]{10,}\b"), "[SLACK_TOKEN]"),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b"), "[GOOGLE_KEY]"),
-    (re.compile(r"https://(?:hooks\.slack\.com|outlook\.office\.com|(?:discord|discordapp)\.com)"
-                r"/\S+"), "[WEBHOOK]"),
-    (re.compile(r"https://\S+/(?:webhook|hooks?)/\S+"), "[WEBHOOK]"),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.S),
-     "[PRIVATE_KEY]"),
-    # 截断态 PEM/PGP 私钥：即使 END 尾标被上游截断切掉，也整段脱敏避免明文密钥泄漏
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*"),
-     "[PRIVATE_KEY]"),
     (re.compile(r"\b(?:npm_|hf_)[A-Za-z0-9]{30,}\b|\bglpat-[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
-    (re.compile(r"((?:密码|口令|密钥)\s*(?:是|为|[:：=])\s*)[A-Za-z0-9!@#$%^&*._\-]{6,}"),
+    (re.compile(r"\bpypi-AgEI[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
+    (re.compile(r"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
+    (re.compile(r"""((?:密码|口令|密钥)\s*(?:是|为|[:：=])\s*["'`“「『《]?)[A-Za-z0-9!@#$%^&*._\-+/=~?:]{6,}"""),
      r"\1[REDACTED]"),
     (re.compile(
         r"""(?i)(--(?:password|passwd|token|secret|api-key)[ \t]+)"""
         r"""(?:"(?:\\.|[^"\\]){6,}"|'(?:\\.|[^'\\]){6,}'|(?!-)[^\s"']{6,})"""
     ), r"\1[REDACTED]"),
-    (re.compile(r"""(\bcurl\b[^\r\n]{0,200}?\s(?:-u|--user)[ \t]+["']?[^\s:"']+:)[^\s"']+"""),
-     r"\1[REDACTED]"),
+    # CLI basic-auth flags (curl/http clients): -u user:pass, --user user:pass, --user=user:pass, -uuser:pass
+    (re.compile(
+        r"""((?:^|[\s;|&(])(?:-u[ \t]+|--user(?:[ \t]+|=))["']?[^\s:"'`;|&]+:)[^\s"'`;|&]+"""
+    ), r"\1[REDACTED]"),
+    (re.compile(
+        r"""((?:^|[\s;|&(])-u(?!rl\b|ser\b|sage\b)["']?[A-Za-z0-9._-]+:)[^\s"'`;|&]+"""
+    ), r"\1[REDACTED]"),
 ]
+_HTTPS_URL_RE = re.compile(r"""https://[^\s"'<>`]+""")
+_WEBHOOK_HOST_RE = re.compile(
+    r"^https://(?:hooks\.slack\.com|outlook\.office\.com|(?:discord|discordapp)\.com)/",
+    re.IGNORECASE,
+)
+_WEBHOOK_PATH_RE = re.compile(r"/(?:webhook|hooks?)/", re.IGNORECASE)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+
+
+def _redact_webhook_urls(text: str) -> str:
+    """Single-pass linear-time redaction for known webhook hosts and /webhook|/hook(s)/ paths."""
+    return _HTTPS_URL_RE.sub(
+        lambda m: "[WEBHOOK]"
+        if (_WEBHOOK_HOST_RE.match(m.group(0)) or _WEBHOOK_PATH_RE.search(m.group(0)))
+        else m.group(0),
+        text,
+    )
+
+
+def _redact_pem_blocks(text: str) -> str:
+    """Single-pass linear-time redaction for complete and truncated PEM/PGP private key blocks."""
+    if "PRIVATE KEY" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    for match in _PEM_BEGIN_RE.finditer(text):
+        if match.start() < pos:
+            continue
+        out.append(text[pos:match.start()])
+        out.append("[PRIVATE_KEY]")
+        end = _PEM_END_RE.search(text, match.end())
+        if end is None:
+            return "".join(out)
+        pos = end.end()
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
 PERSONAL_REDACTIONS = [
     (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]{2,}\b"), "[EMAIL]"),
     # 18 位中国身份证号（先于手机号执行，带行政区划与出生年月日边界，避免误杀普通 18 位数字）
@@ -110,12 +155,14 @@ PERSONAL_REDACTIONS = [
     ), "[PRIVATE_IP]"),
     (re.compile(r"(?i)(?<![0-9a-f:])f[cd][0-9a-f]{2}:[0-9a-f:]{2,35}(?![0-9a-f:])"),
      "[PRIVATE_IP]"),
-    (re.compile(r"([A-Za-z]:[\\/]Users[\\/])([^\\/\s\"';,|]+)"), r"\1[USER]"),
-    (re.compile(r"(/(?:home|Users)/)([^/\s\"';,|]+)"), r"\1[USER]"),
+    (re.compile(r"([A-Za-z]:[\\/]Users[\\/])(?:[^\s\\/\"';,|:\r\n]+(?: [^\s\\/\"';,|:\r\n]+){0,2}(?=[\\/])|[^\\/\s\"';,|]+)"),
+     r"\1[USER]"),
+    (re.compile(r"(/(?:home|Users)/)(?:[^\s/\"';,|:\r\n]+(?: [^\s/\"';,|:\r\n]+){0,2}(?=/)|[^/\s\"';,|]+)"),
+     r"\1[USER]"),
 ]
 
 
-def _substitute(text, patterns):
+def _substitute(text: str, patterns: list[tuple[re.Pattern[str], str]]) -> str:
     for pattern, replacement in patterns:
         text = pattern.sub(replacement, text)
     return text
@@ -123,17 +170,19 @@ def _substitute(text, patterns):
 
 def redact_credentials(text: str) -> str:
     text = _ZERO_WIDTH_ADJACENT_ASCII.sub("", text)
+    text = _redact_pem_blocks(text)
     text = _QUOTED_CREDENTIAL.sub(
         r"\g<field>\g<quote>[REDACTED]\g<quote>", text
     )
-    return _substitute(text, CREDENTIAL_REDACTIONS)
+    text = _substitute(text, CREDENTIAL_REDACTIONS)
+    return _redact_webhook_urls(text)
 
 
 def redact_str(value: str) -> str:
     return _substitute(redact_credentials(value), PERSONAL_REDACTIONS)
 
 
-def redact(value, *, clean_text=redact_str):
+def redact(value: Any, *, clean_text: Callable[[str], str] = redact_str) -> Any:
     if isinstance(value, str):
         if value.lstrip().startswith(("{", "[")):
             try:
@@ -161,7 +210,7 @@ def redact(value, *, clean_text=redact_str):
     return value
 
 
-def clip(text, limit: int = 200) -> str:
+def clip(text: Any, limit: int = 200) -> str:
     if text is None:
         return ""
     s = str(text).replace("\r", "").strip()

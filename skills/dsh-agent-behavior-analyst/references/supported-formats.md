@@ -35,14 +35,13 @@
 
 ## 3. 多端技能安装目录（`SKILL.md` 自动定位顺序）
 
+仅自动搜索宿主注入路径与用户固定全局安装根，**绝不从当前工作目录（`./skills/...`、`./.agents/skills/...`）自动回退执行**；如需运行本地仓库开发态副本，请显式设置 `DSH_SKILL_DIR` 环境变量或由用户直接指定绝对路径。
+
 1. `${CLAUDE_SKILL_DIR}`（Claude Code 替换）或 DSH 插件适配层注入的实际目录
-2. `./.agents/skills/dsh-agent-behavior-analyst`（`npx skills` / Codex / Antigravity 项目级）
-3. `./.claude/skills/dsh-agent-behavior-analyst`（Claude Code 项目级）
-4. `./.workbuddy/skills/dsh-agent-behavior-analyst`（WorkBuddy 项目级）
-5. `./skills/dsh-agent-behavior-analyst`（仓库开发态）
-6. `~/.agents/skills/dsh-agent-behavior-analyst`（通用全局）
-7. `~/.claude/skills/dsh-agent-behavior-analyst`（Claude Code 全局）
-8. `~/.codex/skills/dsh-agent-behavior-analyst`（Codex 全局）
-9. `~/.workbuddy/skills/dsh-agent-behavior-analyst`（WorkBuddy 全局）
-10. `~/.gemini/config/skills/dsh-agent-behavior-analyst` / `~/.gemini/config/plugins/dsh-agent-behavior-analyst/skills/dsh-agent-behavior-analyst` / `~/.gemini/antigravity/skills/dsh-agent-behavior-analyst`（Antigravity 全局与原生插件）
-11. `~/.dsh/skills/dsh-agent-behavior-analyst`（DSH 全局）
+2. `${DSH_SKILL_DIR}`（调用方或开发态显式指定的受信任技能目录）
+3. `~/.agents/skills/dsh-agent-behavior-analyst`（通用全局）
+4. `~/.claude/skills/dsh-agent-behavior-analyst`（Claude Code 全局）
+5. `${CODEX_HOME:-~/.codex}/skills/dsh-agent-behavior-analyst`（Codex 全局）
+6. `~/.workbuddy/skills/dsh-agent-behavior-analyst`（WorkBuddy 全局）
+7. `~/.gemini/config/skills/dsh-agent-behavior-analyst` / `~/.gemini/config/plugins/dsh-agent-behavior-analyst/skills/dsh-agent-behavior-analyst` / `~/.gemini/antigravity/skills/dsh-agent-behavior-analyst`（Antigravity 全局与原生插件）
+8. `${DSH_HOME:-~/.dsh}/skills/dsh-agent-behavior-analyst` / `~/.dsh/skills/dsh-agent-behavior-analyst`（DSH 全局）

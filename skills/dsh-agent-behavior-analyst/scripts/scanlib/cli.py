@@ -15,6 +15,7 @@ import sys
 import time
 from itertools import chain
 from pathlib import Path
+from typing import Any, Sequence
 
 from . import __version__
 from . import reader as _reader
@@ -23,7 +24,7 @@ from .dsh import DshAnalyser
 from .generic import analyse_generic
 from .model import EventInputLimitError, event_meta, iter_events
 from .reader import ReaderError, open_text
-from .redact import redact, redact_credentials, redact_str
+from .redact import redact, redact_str
 from .render import human_bytes, render_json, render_markdown, table
 from .rules import DEFAULTS, evaluate
 
@@ -73,7 +74,7 @@ def _session_file(path, root):
     return resolved if resolved == path and resolved.is_file() else None
 
 
-def resolve_dir_source(path):
+def resolve_dir_source(path: str | os.PathLike[str]) -> str:
     """目录 → 目录里的会话文件。DSH 的会话目录名是 session-xxxx，直接传目录很自然。"""
     root = Path(path).resolve(strict=True)
     for name in SESSION_NAMES:
@@ -94,10 +95,19 @@ def resolve_dir_source(path):
     raise ScanError("目录里没有会话文件可自动读取（用 --list 看目录，或指定到 session.v4.jsonl.zstd）")
 
 
-def scan(src, top=12, thresholds=None, children=None, link=False, *,
-         mask_credentials=True, allow_external_decompressors=False):
+def scan(
+    src: str | os.PathLike[str],
+    top: int = 12,
+    thresholds: dict[str, Any] | None = None,
+    children: list[dict[str, Any]] | None = None,
+    link: bool = False,
+    *,
+    mask_credentials: bool = True,
+    allow_external_decompressors: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Analyse one source. Returns (report, evaluation, meta)."""
-    link_source = src
+    src = str(src)
+    link_source: str | Path = src
     if src != "-" and Path(src).is_dir():
         directory = Path(src)
         src = resolve_dir_source(directory)
@@ -133,7 +143,8 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *,
             report["format"] = fmt
         else:
             report = analyse_generic(chain(head, iterator), top=top,
-                                     mask_credentials=mask_credentials)
+                                     mask_credentials=mask_credentials,
+                                     thresholds=thresholds)
     if link:
         report.setdefault("delegation", {})
         if report.get("format") == "generic":
@@ -176,16 +187,48 @@ def scan(src, top=12, thresholds=None, children=None, link=False, *,
     meta["top"] = top
     if mask_credentials:
         report, evaluation, meta = redact(
-            (report, evaluation, meta), clean_text=redact_credentials
+            (report, evaluation, meta), clean_text=redact_str
         )
     return report, evaluation, meta
 
 
-def mask_paths(text):
+_WIN_SEG_BS = r"[^\s\\\"'`;,|)<>\x00:]+"
+_WIN_SEG_FS = r"[^\s\\/\"'`;,|)<>\x00:]+"
+_WIN_STEM_BS = r"[^\s\\\"'`;,|)<>\x00:.]+"
+_WIN_STEM_FS = r"[^\s\\/\"'`;,|)<>\x00:.]+"
+_WIN_FILE_BS = (
+    r"(?:" + _WIN_STEM_BS + r"(?: " + _WIN_STEM_BS + r"){0,6}\.[A-Za-z0-9]{1,8}(?=[\s\"'`;,|)<>\x00:]|$)"
+    r"|[^\s\"'`;,|)<>\x00]*)"
+)
+_WIN_FILE_FS = (
+    r"(?:" + _WIN_STEM_FS + r"(?: " + _WIN_STEM_FS + r"){0,6}\.[A-Za-z0-9]{1,8}(?=[\s\"'`;,|)<>\x00:]|$)"
+    r"|[^\s\"'`;,|)<>\x00]+)"
+)
+_QUOTED_PATH_RE = re.compile(r"(?i)^(?:file://|[A-Za-z]:[\\/]|\\\\|/[^/\s]+/)")
+_STANDALONE_PATH_RE = re.compile(
+    r"(?i)^(?:"
+    r"file://[^\r\n]+"
+    r"|[A-Za-z]:[\\/][^\r\n\u4e00-\u9fff]*"
+    r"|\\\\[^\s\\/\r\n]+\\[^\r\n\u4e00-\u9fff]*"
+    r"|/(?:[^/\s\r\n:]+/)+[^/\s\r\n:]*"
+    r")$"
+)
+
+
+def _is_standalone_path(text: str) -> bool:
+    """Return True only when ``text`` is a pure standalone path (not prose/command/error)."""
+    if not text or "\n" in text or "\r" in text:
+        return False
+    if re.search(r":\d+[:\s]", text) or ": " in text:
+        return False
+    return bool(_STANDALONE_PATH_RE.match(text))
+
+
+def mask_paths(text: str) -> str:
     """把文本里的绝对路径整体替换成 <path>，用于确实要对外分享的报告。
 
     先保护非 file:// 的 scheme://host URL，再处理引号内路径、file:// URL、
-    Windows 盘符路径（含未加引号空格目录）、UNC 路径及常见 POSIX 绝对路径。
+    Windows 盘符路径（含未加引号空格目录与文件名）、UNC 路径及 POSIX 绝对路径。
     """
     urls = []
 
@@ -199,34 +242,43 @@ def mask_paths(text):
 
     def _quoted(match):
         inner = match.group(2)
-        if re.match(r"(?i)(?:file://|[A-Za-z]:[\\/]|\\\\|/)", inner):
+        # Skip single-segment slash commands like `/plan` or `/compact` and
+        # error snippets like `/app/main.py:42: SyntaxError` (handled inline below).
+        if _QUOTED_PATH_RE.match(inner) and not re.search(r":\d+[:\s]", inner):
             return "<path>"
         return match.group(0)
 
     text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`;,|)<>\]]+", _stash_url, text)
     text = re.sub(r"""(?P<quote>[`"'])([^`"'\n]+)(?P=quote)""", _quoted, text)
     text = re.sub(
-        r"(?i)\bfile://(?:/?[A-Za-z]:[\\/](?:[^\s\\/\"'`;,|)<>\x00:]+(?: [^\s\\/\"'`;,|)<>\x00:]+)*[\\/])*[^\s\"'`;,|)<>\x00\]]*|[^\s\"'`;,|)<>\x00\]]+)",
+        r"(?i)\bfile://(?:/?[A-Za-z]:[\\/](?:[^\s\\/\"'`;,|)<>\x00:]+(?: [^\s\\/\"'`;,|)<>\x00:]+){0,6}[\\/])*"
+        + _WIN_FILE_FS
+        + r"|[^\s\"'`;,|)<>\x00\]]+)",
         "<path>",
         text,
     )
     text = re.sub(
-        r"(?<![A-Za-z0-9_])[A-Za-z]:\\(?:[^\s\\\"'`;,|)<>\x00:]+(?: [^\s\\\"'`;,|)<>\x00:]+)*\\)*[^\s\"'`;,|)<>\x00]*",
+        r"(?<![A-Za-z0-9_])[A-Za-z]:\\(?:" + _WIN_SEG_BS + r"(?: " + _WIN_SEG_BS + r"){0,6}\\)*" + _WIN_FILE_BS,
         "<path>",
         text,
     )
     text = re.sub(
-        r"(?<![A-Za-z0-9_])[A-Za-z]:/(?:[^\s\\/\"'`;,|)<>\x00:]+(?: [^\s\\/\"'`;,|)<>\x00:]+){0,4}/)*[^\s\"'`;,|)<>\x00]+",
+        r"(?<![A-Za-z0-9_])[A-Za-z]:/(?:" + _WIN_SEG_FS + r"(?: " + _WIN_SEG_FS + r"){0,6}/)*" + _WIN_FILE_FS,
         "<path>",
         text,
     )
     text = re.sub(
-        r"\\\\[^\s\\/\"'`;,|)<>\x00]+(?:\\(?:[^\s\\\"'`;,|)<>\x00:]+(?: [^\s\\\"'`;,|)<>\x00:]+)*\\)*[^\s\"'`;,|)<>\x00]*)?",
+        r"\\\\[^\s\\/\"'`;,|)<>\x00]+(?:\\(?:" + _WIN_SEG_BS + r"(?: " + _WIN_SEG_BS + r"){0,6}\\)*" + _WIN_FILE_BS + r")?",
         "<path>",
         text,
     )
     text = re.sub(
-        r"(?<![A-Za-z0-9_./:-])/(?:home|Users|Volumes|etc|root|mnt|opt|srv|var|tmp|usr|private|Library|Applications|System|proc|sys|run)/[^\s\"'`;,|)<>\x00]+",
+        r"(?<![A-Za-z0-9_./:-])/(?:home|Users|Volumes|etc|root|mnt|opt|srv|var|tmp|usr|private|Library|Applications|System|proc|sys|run)/[^\s\"'`;,|)<>\x00:]+",
+        "<path>",
+        text,
+    )
+    text = re.sub(
+        r"(?<![A-Za-z0-9_./:-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?![A-Za-z0-9_./-])",
         "<path>",
         text,
     )
@@ -235,7 +287,7 @@ def mask_paths(text):
     return text
 
 
-def mask_path(value, keep=2):
+def mask_path(value: Any, keep: int = 2) -> str:
     r"""把绝对路径压成 `盘符\...\末两级`，用于可直接分享的自检输出。"""
     text = str(value or "")
     if not text:
@@ -285,7 +337,13 @@ def _redact_diagnostic_paths(text, paths=(), *, redact_paths=False):
     return mask_paths(redact_str(text))
 
 
-def check(src, mask=False, *, redact_paths=False, allow_external_decompressors=False):
+def check(
+    src: str | os.PathLike[str],
+    mask: bool = False,
+    *,
+    redact_paths: bool = False,
+    allow_external_decompressors: bool = False,
+) -> tuple[str, list[str]]:
     """Integrity self-check: what the reader saw and what is missing."""
     if str(src) != "-" and Path(src).is_dir():
         raise ScanError("--check 只接受单个日志文件；目录请用 --list 先看各会话概况")
@@ -426,7 +484,7 @@ def quick_row(path, *, allow_external_decompressors=False):
     }
 
 
-def list_sessions(target, *, allow_external_decompressors=False):
+def list_sessions(target: str | os.PathLike[str], *, allow_external_decompressors: bool = False) -> str:
     files = collect_files(target)
     rows = []
     broken = []
@@ -505,8 +563,17 @@ def _child_stats(path, *, allow_external_decompressors=False):
                     if data.get("callId"):
                         call_ids.add(data["callId"])
                 elif etype == "tool/result":
-                    message = data.get("message") or {}
-                    if message.get("isError") and message.get("toolCallId") in call_ids:
+                    message = data.get("message") if isinstance(data.get("message"), dict) else data
+                    records = (data,) if message is data else (message, data)
+                    cid = next(
+                        (record.get(key) for record in records
+                         for key in ("toolCallId", "callId") if record.get(key) is not None),
+                        None,
+                    )
+                    flags = [record["isError"] for record in records
+                             if "isError" in record and type(record["isError"]) is bool]
+                    is_err = bool(flags) and all(flag is True for flag in flags)
+                    if is_err and cid in call_ids:
                         errors += 1
     except (OSError, RuntimeError, ValueError):
         return {}
@@ -597,7 +664,7 @@ def _need_number(key, value):
     return int(value)
 
 
-def load_config(path):
+def load_config(path: str | os.PathLike[str] | None) -> dict[str, Any]:
     if not path:
         return {}
     _reader.reject_windows_ads_path(path)
@@ -609,7 +676,7 @@ def load_config(path):
     if len(raw) > CONFIG_LIMIT:
         raise ScanError("配置文件超过 1 MiB。", code="CONFIG")
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8-sig"))
     except (ValueError, RecursionError) as exc:
         raise ScanError("配置文件不是合法 JSON，请使用 UTF-8 编码。", code="CONFIG") from exc
     if not isinstance(data, dict):
@@ -648,7 +715,7 @@ class _ArgumentParser(argparse.ArgumentParser):
         super().error("[USAGE] " + reason)
 
 
-def build_parser():
+def build_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(
         prog="dsh-log-scan",
         description="分析 AI Agent 会话日志，产出带日志锚点的行为诊断。",
@@ -694,7 +761,7 @@ def _norm_fs_path(path):
     return Path(os.path.normcase(resolved))
 
 
-def default_session_roots():
+def default_session_roots() -> tuple[Path, ...]:
     """返回五个受支持客户端（DSH / Claude Code / Codex / WorkBuddy / Antigravity）的默认会话根路径。"""
     home = Path.home()
     candidates = [
@@ -723,7 +790,9 @@ def default_session_roots():
     return tuple(roots)
 
 
-def is_within_session_roots(src, roots=None):
+def is_within_session_roots(
+    src: str | os.PathLike[str], roots: Sequence[str | os.PathLike[str]] | None = None
+) -> bool:
     """检查路径（解析符号链接后）是否落在任一受支持客户端的默认会话根下。"""
     if str(src) == "-":
         return True
@@ -815,7 +884,7 @@ def _positive_int(text):
     return value
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     # 必须在 parse_args 之前统一编码：argparse 的 --help / 报错也走这两个流，
     # Windows 上是 cp936，重定向到管道时父进程按 UTF-8 解码会得到乱码。
     for stream in (sys.stdout, sys.stderr):
@@ -857,8 +926,9 @@ def main(argv=None):
             return 2
 
     def clean_report_text(text):
-        # A structured field that starts with a path may contain Windows spaces.
-        if args.redact_paths and re.match(r"(?i)(?:file://|[A-Za-z]:[\\/]|\\\\|/)", text):
+        # Only collapse standalone pure-path strings; keep slash commands
+        # (`/plan ...`) and error messages (`/app/main.py:42: SyntaxError`) intact.
+        if args.redact_paths and _is_standalone_path(text):
             return "<path>"
         return clean_text(text)
 
@@ -891,6 +961,12 @@ def main(argv=None):
                 link=args.link_subagents,
                 mask_credentials=True,
                 allow_external_decompressors=args.allow_external_decompressors)
+            if args.redact_paths:
+                if meta.get("path") and meta["path"] != "<stdin>":
+                    meta["path"] = "<path>"
+                session_obj = report.get("session")
+                if isinstance(session_obj, dict) and session_obj.get("cwd"):
+                    session_obj["cwd"] = "<path>"
             report, evaluation, meta = redact((report, evaluation, meta), clean_text=clean_report_text)
             if json_report:
                 text = render_json(report, evaluation, meta,

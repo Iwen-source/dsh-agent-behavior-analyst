@@ -16,6 +16,7 @@ import importlib
 import io
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Thread
+from typing import Any, Iterator
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HEAD_BYTES = 1 << 16
@@ -60,8 +62,12 @@ const { once } = require('node:events');
 async function main() {
   // The parent bounds stdin before starting the decoder.
   const raw = fs.readFileSync(0);
+  const opts = { chunkSize: 65536 };
+  if (zlib.constants && zlib.constants.ZSTD_d_windowLogMax !== undefined) {
+    opts.params = { [zlib.constants.ZSTD_d_windowLogMax]: 26 };
+  }
   for (let offset = 0; offset < raw.length;) {
-    const decoder = zlib.createZstdDecompress({ chunkSize: 65536 });
+    const decoder = zlib.createZstdDecompress(opts);
     decoder.end(raw.subarray(offset));
     for await (const chunk of decoder) {
       if (!process.stdout.write(chunk)) await once(process.stdout, 'drain');
@@ -165,7 +171,7 @@ def _read_limited(source, limit, *, output=False, deadline=None):
     return buf.getvalue()
 
 
-def decode_bytes(raw: bytes):
+def decode_bytes(raw: bytes) -> tuple[str, str]:
     """Decode bytes with the first encoding that fits. Returns (text, encoding)."""
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig", errors="replace"), "utf-8-sig"
@@ -191,19 +197,102 @@ ZSTD_CORRUPT_MESSAGE = "zstd 文件损坏或截断，无法解压。"
 ZSTD_WINDOW_LIMIT_MESSAGE = "zstd 帧解压窗口超过上限（64 MB），拒绝解压；若确认文件可信，请先手工解压再扫描。"
 
 
-def _verify_zstd_frames_complete(dctx, raw: bytes, *, deadline=None) -> bool:
+def _verify_zstd_frames_rfc8878(raw: bytes, *, deadline: float | None = None) -> bool:
+    """Walk RFC 8878 zstd frame and block headers without decompressing again.
+
+    ``stream_reader`` already validates compressed payloads, checksums and
+    window limits; this O(frames + blocks) zero-copy header walk confirms
+    every frame reaches its Last_Block (and optional 4-byte checksum) with
+    no truncated tail or stray trailing bytes.
+    """
+    view = memoryview(raw)
+    pos = 0
+    total = len(view)
+    if total == 0:
+        return True
+    dict_sizes = (0, 1, 2, 4)
+    while pos < total:
+        if deadline is not None:
+            _time_left(deadline)
+        if pos + 4 > total:
+            return False
+        magic = bytes(view[pos:pos + 4])
+        # Skippable frame: 0x184D2A50..0x184D2A5F (little-endian 50..5F 2A 4D 18)
+        if magic[1:4] == b"\x2a\x4d\x18" and 0x50 <= magic[0] <= 0x5F:
+            if pos + 8 > total:
+                return False
+            skip_size = struct.unpack_from("<I", view, pos + 4)[0]
+            pos += 8 + skip_size
+            if pos > total:
+                return False
+            continue
+        if magic != ZSTD_MAGIC:
+            return False
+        pos += 4
+        if pos >= total:
+            return False
+        fhd = view[pos]
+        pos += 1
+        fcs_flag = (fhd >> 6) & 0x03
+        single_segment = (fhd >> 5) & 0x01
+        checksum_flag = (fhd >> 2) & 0x01
+        dict_id_flag = fhd & 0x03
+        if not single_segment:
+            pos += 1  # Window_Descriptor
+        pos += dict_sizes[dict_id_flag]
+        if fcs_flag == 0:
+            fcs_size = 1 if single_segment else 0
+        elif fcs_flag == 1:
+            fcs_size = 2
+        elif fcs_flag == 2:
+            fcs_size = 4
+        else:
+            fcs_size = 8
+        pos += fcs_size
+        if pos > total:
+            return False
+        while True:
+            if deadline is not None:
+                _time_left(deadline)
+            if pos + 3 > total:
+                return False
+            b0, b1, b2 = view[pos], view[pos + 1], view[pos + 2]
+            pos += 3
+            hdr = b0 | (b1 << 8) | (b2 << 16)
+            last_block = hdr & 1
+            block_type = (hdr >> 1) & 0x03
+            block_size = hdr >> 3
+            if block_type == 3:  # Reserved / invalid
+                return False
+            pos += 1 if block_type == 1 else block_size
+            if pos > total:
+                return False
+            if last_block:
+                break
+        if checksum_flag:
+            pos += 4
+            if pos > total:
+                return False
+    return pos == total
+
+
+def _verify_zstd_frames_complete(dctx: Any, raw: bytes, *, deadline: float | None = None) -> bool:
     """Confirm every zstd frame in ``raw`` reaches its end-of-frame marker.
 
-    ``zstandard.ZstdDecompressor.stream_reader`` silently returns EOF when a
-    stream is truncated mid-frame. Walking frames with ``decompressobj`` checks
-    ``eof`` without retaining decompressed output.
+    For real ``zstandard`` decompressors, uses a zero-copy RFC 8878 header/block
+    walk (eliminating the O(N) secondary decompression pass). Mocked decoders
+    in unit tests fall back to ``decompressobj`` with ``READ_CHUNK_BYTES`` step.
     """
-    if not raw or not hasattr(dctx, "decompressobj"):
+    if not raw:
+        return True
+    if type(dctx).__module__.startswith("zstandard"):
+        return _verify_zstd_frames_rfc8878(raw, deadline=deadline)
+    if not hasattr(dctx, "decompressobj"):
         return True
     view = memoryview(raw)
     pos = 0
     total = len(view)
-    step = 64
+    step = READ_CHUNK_BYTES
     while pos < total:
         if deadline is not None:
             _time_left(deadline)
@@ -351,6 +440,28 @@ def has_zstd_decoder(*, allow_external_decompressors: bool = False) -> bool:
     return False
 
 
+def _is_trusted_decompressor_file(candidate: Path) -> bool:
+    """Verify the resolved target of an external decompressor binary stays trusted."""
+    try:
+        resolved = Path(os.path.realpath(candidate))
+    except OSError:
+        return False
+    if not _is_trusted_decompressor_dir(resolved.parent):
+        return False
+    if os.name != "nt":
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
+            return False
+        if st.st_uid != 0:
+            return False
+    return True
+
+
 def _decompressor_paths(program: str):
     """Resolve decompressor binaries strictly from trusted system directories on PATH."""
     names = (program + ".exe",) if os.name == "nt" else (program, program + ".exe")
@@ -368,7 +479,8 @@ def _decompressor_paths(program: str):
     for name in names:
         for directory in directories:
             candidate = directory / name
-            if candidate.is_file() and os.access(candidate, os.X_OK):
+            if (candidate.is_file() and os.access(candidate, os.X_OK)
+                    and _is_trusted_decompressor_file(candidate)):
                 yield str(candidate)
                 break
 
@@ -499,7 +611,7 @@ def _zstd_via_cli(raw: bytes):
         buf.close()
 
 
-def decompress_zstd(raw: bytes, *, allow_external_decompressors: bool = False):
+def decompress_zstd(raw: bytes, *, allow_external_decompressors: bool = False) -> tuple[bytes, str]:
     """Decode multi-frame zstd bytes. Returns (bytes, decoder_name)."""
     if not raw.startswith(ZSTD_MAGIC):
         if len(raw) > MAX_INFLATE_BYTES:
@@ -520,25 +632,83 @@ def decompress_zstd(raw: bytes, *, allow_external_decompressors: bool = False):
     raise ReaderError(ZSTD_HELP if allow_external_decompressors else ZSTD_PYTHON_ONLY_HELP)
 
 
+def _utf8_chunk_ok(chunk: bytes, *, trim_start: bool = False, trim_end: bool = False) -> bool:
+    """Return True if ``chunk`` decodes strictly as UTF-8, allowing straddling edges."""
+    start_max = 4 if trim_start else 0
+    end_max = 4 if trim_end else 0
+    for s_off in range(start_max + 1):
+        for e_off in range(end_max + 1):
+            piece = chunk[s_off:len(chunk) - e_off if e_off else len(chunk)]
+            try:
+                piece.decode("utf-8")
+                return True
+            except UnicodeDecodeError:
+                continue
+    return False
+
+
+def _gb18030_chunk_ok(chunk: bytes, *, trim_start: bool = False, trim_end: bool = False) -> bool:
+    """Return True if ``chunk`` decodes strictly as GB18030, allowing straddling edges."""
+    start_max = 4 if trim_start else 0
+    end_max = 4 if trim_end else 0
+    for s_off in range(start_max + 1):
+        for e_off in range(end_max + 1):
+            piece = chunk[s_off:len(chunk) - e_off if e_off else len(chunk)]
+            try:
+                piece.decode("gb18030")
+                return True
+            except UnicodeDecodeError:
+                continue
+    return False
+
+
 def _detect_encoding(path: Path) -> str:
+    """Detect encoding of a plain text file with bad-byte tolerance and multi-point ASCII sampling."""
+    sample_size = 16 * 1024
     with open(path, "rb") as fh:
         head = fh.read(HEAD_BYTES)
-    if not head:
-        return "utf-8"
-    if head.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig"
-    if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
-        return "utf-16"
-    try:
-        head.decode("utf-8")
-        return "utf-8"
-    except UnicodeDecodeError:
-        # a multi-byte character may straddle the peek boundary
-        try:
-            head[:-4].decode("utf-8")
+        if not head:
             return "utf-8"
-        except UnicodeDecodeError:
-            return "gb18030"
+        if head.startswith(b"\xef\xbb\xbf"):
+            return "utf-8-sig"
+        if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
+            return "utf-16"
+        file_size = os.fstat(fh.fileno()).st_size
+        chunks: list[tuple[bytes, bool, bool]] = [(head, False, file_size > len(head))]
+        # If the first 64 KiB is pure ASCII, sample mid and tail blocks so a
+        # GB18030 file with a long ASCII header is not misclassified as UTF-8.
+        if head.isascii() and file_size > len(head):
+            mid_pos = max(len(head), (file_size // 2) - (sample_size // 2))
+            if mid_pos < file_size:
+                fh.seek(mid_pos)
+                mid = fh.read(sample_size)
+                if mid:
+                    chunks.append((mid, True, mid_pos + len(mid) < file_size))
+            tail_pos = max(len(head), file_size - sample_size)
+            if tail_pos > mid_pos:
+                fh.seek(tail_pos)
+                tail = fh.read(sample_size)
+                if tail:
+                    chunks.append((tail, True, False))
+
+    if all(_utf8_chunk_ok(data, trim_start=ts, trim_end=te) for data, ts, te in chunks):
+        return "utf-8"
+
+    # Match _detect_buffer_encoding(): tolerate isolated corrupt bytes (<0.5%)
+    # as UTF-8/replace rather than falling back to gb18030 and garbling Chinese.
+    bad = 0
+    total_chars = 0
+    for data, ts, te in chunks:
+        trimmed = data[4 if ts and len(data) > 8 else 0:len(data) - 4 if te and len(data) > 8 else len(data)]
+        replaced = trimmed.decode("utf-8", errors="replace")
+        bad += replaced.count("\ufffd")
+        total_chars += len(replaced)
+    if bad / max(1, total_chars) < 0.005:
+        return "utf-8"
+
+    if all(_gb18030_chunk_ok(data, trim_start=ts, trim_end=te) for data, ts, te in chunks):
+        return "gb18030"
+    return "utf-8"
 
 
 def _decompress_zstd_buffer(raw: bytes, *, allow_external_decompressors: bool = False):
@@ -630,7 +800,9 @@ def _decoded_stream(raw):
 
 
 @contextmanager
-def open_text(src: str, *, allow_external_decompressors: bool = False):
+def open_text(
+    src: str, *, allow_external_decompressors: bool = False
+) -> Iterator[tuple[Any, dict[str, Any]]]:
     """Yield (text_stream, meta) for a path, '-' (stdin) or a directory entry."""
     if src == "-":
         stream = getattr(sys.stdin, "buffer", sys.stdin)

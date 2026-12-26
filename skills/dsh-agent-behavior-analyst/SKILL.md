@@ -64,19 +64,15 @@ description: "分析 AI Agent 会话日志（原生支持 DSH / DeepSeek Harness
 ### 1.2 五种入口
 
 所有脚本与资源路径均相对于本 `SKILL.md` 所在技能目录（`SKILL_DIR`），**不要依赖当前工作目录（CWD）下的 `scripts/dsh_log_scan.py`**。执行扫描前必须完成两项前置检查：
-1. **定位 `SKILL_DIR`**：优先使用调用方注入或宿主替换的技能目录绝对路径（Claude Code 支持将 `${CLAUDE_SKILL_DIR}` 替换为本技能目录绝对路径；DSH 插件适配层会自动注入真实路径；其他宿主由调用方传入）；未替换/未传入时按候选安装目录兜底探测（覆盖 `npx skills`、Claude Code、Codex、WorkBuddy、Antigravity、DSH 与仓库开发态）；全部落空时**立即报错“未定位到技能目录，请给出安装路径”并停止，绝不静默跳过脚本直接分析**。
+1. **定位 `SKILL_DIR`**：优先使用调用方注入或宿主替换的技能目录绝对路径（Claude Code 支持将 `${CLAUDE_SKILL_DIR}` 替换为本技能目录绝对路径；DSH 插件适配层会自动注入真实路径；其他宿主或本地仓库开发态通过显式环境变量 `DSH_SKILL_DIR` 传入）；未替换/未传入时仅按用户固定全局安装目录兜底探测（覆盖 `npx skills`、Claude Code、Codex、WorkBuddy、Antigravity、DSH），**绝不自动执行当前工作目录（CWD）下的 `./skills/` 或 `./.agents/skills/`**；全部落空时**立即报错“未定位到技能目录，请给出安装路径”并停止，绝不静默跳过脚本直接分析**。
 2. **检测 Python 环境（`requires-python >=3.9`）**：先探测可用的 `>= 3.9` 解释器，无符合版本 Python 时**立即友好报错并停止**（脚本入口 `dsh_log_scan.py` 也会在导入 `scanlib` 前再次拦截 `< 3.9` 解释器）。
 
 ```bash
-# 1) 定位脚本路径（兼容 DSH / Claude Code / Codex / WorkBuddy / Antigravity / npx skills，与 CWD 无关）
+# 1) 定位脚本路径（兼容 DSH / Claude Code / Codex / WorkBuddy / Antigravity / npx skills，仅限注入路径与固定全局根，禁止从 CWD 相对目录回退）
 SKILL_DIR=""
 for d in \
   '${CLAUDE_SKILL_DIR}' \
   "${DSH_SKILL_DIR:-}" \
-  "./.agents/skills/dsh-agent-behavior-analyst" \
-  "./.claude/skills/dsh-agent-behavior-analyst" \
-  "./.workbuddy/skills/dsh-agent-behavior-analyst" \
-  "./skills/dsh-agent-behavior-analyst" \
   "$HOME/.agents/skills/dsh-agent-behavior-analyst" \
   "$HOME/.claude/skills/dsh-agent-behavior-analyst" \
   "${CODEX_HOME:-$HOME/.codex}/skills/dsh-agent-behavior-analyst" \
@@ -120,10 +116,6 @@ $DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME ".dsh" }
 $SkillDir = @(
   '${CLAUDE_SKILL_DIR}',
   $env:DSH_SKILL_DIR,
-  ".\.agents\skills\dsh-agent-behavior-analyst",
-  ".\.claude\skills\dsh-agent-behavior-analyst",
-  ".\.workbuddy\skills\dsh-agent-behavior-analyst",
-  ".\skills\dsh-agent-behavior-analyst",
   (Join-Path $HOME ".agents\skills\dsh-agent-behavior-analyst"),
   (Join-Path $HOME ".claude\skills\dsh-agent-behavior-analyst"),
   (Join-Path $CodexHome "skills\dsh-agent-behavior-analyst"),
