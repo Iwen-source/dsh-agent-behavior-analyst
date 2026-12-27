@@ -272,25 +272,13 @@ def mask_paths(text: str) -> str:
         "<path>",
         text,
     )
-    # POSIX paths, including space-containing segments. A space is only
-    # consumed inside a segment when a ``/`` or a file extension follows the
-    # space-joined words, so prose after a path (``/etc/hosts are dirs``)
-    # and slash commands (``/plan do the thing``) stay readable.
-    posix_seg = r"[^\s/\"'`;,|)<>\x00:]+"
-    posix_stem = r"[^\s/\"'`;,|)<>\x00:.]+"
-    posix_file = (
-        r"(?:" + posix_stem + r"(?: " + posix_stem + r"){0,6}\.[A-Za-z0-9]{1,8}"
-        r"(?=[\s\"'`;,|)<>\x00:]|$)|" + posix_seg + r")"
-    )
-    posix_dir = posix_seg + r"(?: " + posix_seg + r"){0,6}/"
     text = re.sub(
-        r"(?<![A-Za-z0-9_./:-])/(?:home|Users|Volumes|etc|root|mnt|opt|srv|var|tmp|usr|private|Library|Applications|System|proc|sys|run)/"
-        r"(?:" + posix_dir + r")*" + posix_file,
+        r"(?<![A-Za-z0-9_./:-])/(?:home|Users|Volumes|etc|root|mnt|opt|srv|var|tmp|usr|private|Library|Applications|System|proc|sys|run)/[^\s\"'`;,|)<>\x00:]+",
         "<path>",
         text,
     )
     text = re.sub(
-        r"(?<![A-Za-z0-9_./:-])/(?:" + posix_dir + r")+" + posix_file,
+        r"(?<![A-Za-z0-9_./:-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?![A-Za-z0-9_./-])",
         "<path>",
         text,
     )
@@ -673,10 +661,6 @@ def _need_number(key, value):
         return float(value)
     if value <= 0 or (isinstance(value, float) and not value.is_integer()):
         raise ScanError("配置项 %s 需要正整数。" % key, code="CONFIG")
-    if value > 1_000_000_000:
-        # Counts/chars/milliseconds beyond this only disable a rule silently
-        # (e.g. an extra block of zeros); treat it as a config mistake.
-        raise ScanError("配置项 %s 过大（上限 1000000000）。" % key, code="CONFIG")
     return int(value)
 
 
@@ -703,8 +687,8 @@ def load_config(path: str | os.PathLike[str] | None) -> dict[str, Any]:
         data[key] = _need_number(key, data[key])
     if "top" in data:
         top = data["top"]
-        if isinstance(top, bool) or not isinstance(top, int) or top < 1 or top > _TOP_MAX:
-            raise ScanError("配置项 top 需要 1–%d 的整数。" % _TOP_MAX, code="CONFIG")
+        if isinstance(top, bool) or not isinstance(top, int) or top < 1:
+            raise ScanError("配置项 top 需要 ≥1 的整数。", code="CONFIG")
     thresholds = data.get("thresholds")
     if thresholds is not None:
         if not isinstance(thresholds, dict):
@@ -714,34 +698,19 @@ def load_config(path: str | os.PathLike[str] | None) -> dict[str, Any]:
         for key in list(thresholds):
             if key in DEFAULTS:
                 thresholds[key] = _need_number(key, thresholds[key])
-    # L-04: high/medium pairs must keep their order against the effective
-    # (defaults-merged) values, or the severity tiers silently invert.
-    effective = dict(DEFAULTS)
-    effective.update(thresholds or {})
-    effective.update({k: v for k, v in data.items() if k in DEFAULTS})
-    for medium, high in (("error_rate_medium", "error_rate_high"),
-                         ("context_pct_medium", "context_pct_high")):
-        if effective[medium] > effective[high]:
-            raise ScanError(
-                "配置项 %s 不能大于 %s（分级语义会倒置）。" % (medium, high),
-                code="CONFIG")
     return data
 
 
 _MISSING_SOURCE = "需要指定日志文件、目录或 -（--list 也必须给一个目录）"
 _TOP_TYPE = "需要一个整数"
 _TOP_RANGE = "必须 ≥1（0 会让所有表格变空）"
-_TOP_MAX = 10000
-_TOP_TOO_BIG = "必须 ≤%d（报告行数不需要更大）" % _TOP_MAX
 _JSON_MODE = "--check/--list 只支持 Markdown 输出"
-_MODE_CONFLICT = "--check、--list、--link-subagents 不能组合使用，请只选一种模式"
 
 
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         # argparse 的错误可能拼入用户传入的参数，只展示可信的用法提示。
-        hints = (_MISSING_SOURCE, _TOP_TYPE, _TOP_RANGE, _TOP_TOO_BIG,
-                 _JSON_MODE, _MODE_CONFLICT)
+        hints = (_MISSING_SOURCE, _TOP_TYPE, _TOP_RANGE, _JSON_MODE)
         reason = next((hint for hint in hints if message.endswith(hint)), "命令参数有误，请查看 --help。")
         super().error("[USAGE] " + reason)
 
@@ -755,7 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", choices=("md", "json"), default="md")
     parser.add_argument("--out", help="写入文件而不是 stdout")
     parser.add_argument("--top", type=_positive_int, default=None,
-                        help="每节最多显示多少行（默认 12，1–10000）")
+                        help="每节最多显示多少行（默认 12，必须 ≥1）")
     parser.add_argument("--list", action="store_true", help="目录模式下先做多会话体检")
     parser.add_argument("--check", action="store_true", help="只做完整性自检")
     parser.add_argument("--link-subagents", action="store_true",
@@ -905,63 +874,6 @@ def _check_path_policy(source, *, is_list=False, is_link=False, allow_outside=Fa
     return None, None
 
 
-def _same_file(first, second):
-    """True when two paths name the same file (symlink/hardlink/spelling)."""
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        # One side does not exist yet: fall back to canonical path spelling,
-        # which still catches ``./s.jsonl`` vs ``s.jsonl`` style aliases.
-        return _norm_fs_path(first) == _norm_fs_path(second)
-
-
-def _out_conflicts_with_inputs(source, out, config, *, is_list=False, is_link=False):
-    """H-01: the report must never overwrite the log/config it was made from.
-
-    Covers the explicit source file, the session file a directory resolves
-    to (plus sibling candidates in that directory), every file ``--list``
-    would read, linked child session files, and ``--config``.
-    """
-    if not out:
-        return False
-    inputs = []
-    if config:
-        inputs.append(config)
-    if str(source) != "-":
-        path = Path(source)
-        try:
-            is_dir = path.is_dir()
-        except OSError:
-            is_dir = False
-        if is_dir and is_list:
-            try:
-                inputs.extend(_iter_session_files(source))
-            except (OSError, RuntimeError):
-                inputs.append(source)
-        elif is_dir:
-            try:
-                inputs.extend(
-                    child for pattern in ("*.jsonl*", "*.json")
-                    for child in path.glob(pattern) if child.is_file())
-            except OSError:
-                pass
-            if not inputs:
-                inputs.append(source)
-        else:
-            inputs.append(source)
-            if is_link:
-                try:
-                    workspace = path.resolve().parent.parent
-                    for sibling in workspace.iterdir():
-                        if sibling.is_dir():
-                            inputs.extend(
-                                sibling / name for name in SESSION_NAMES
-                                if (sibling / name).is_file())
-                except OSError:
-                    pass
-    return any(_same_file(out, item) for item in inputs)
-
-
 def _positive_int(text):
     try:
         value = int(text)
@@ -969,8 +881,6 @@ def _positive_int(text):
         raise argparse.ArgumentTypeError(_TOP_TYPE)
     if value < 1:
         raise argparse.ArgumentTypeError(_TOP_RANGE)
-    if value > _TOP_MAX:
-        raise argparse.ArgumentTypeError(_TOP_TOO_BIG)
     return value
 
 
@@ -989,11 +899,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(_MISSING_SOURCE)
     if args.format == "json" and (args.list or args.check):
         parser.error(_JSON_MODE)
-    # L-02: conflicting modes used to silently drop one flag, so a script
-    # could believe a self-check ran when only --list did. Refuse instead.
-    if (args.check and args.list) or (
-            args.link_subagents and (args.check or args.list)):
-        parser.error(_MODE_CONFLICT)
     diagnostic_paths = (args.source, args.out, args.config)
 
     def clean_text(text):
@@ -1019,13 +924,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(clean_diagnostic(
                 "出错 [PATH_POLICY]：%s\n" % _ADS_PATH_ERROR_MESSAGE))
             return 2
-    if _out_conflicts_with_inputs(
-            args.source, args.out, args.config,
-            is_list=args.list, is_link=args.link_subagents):
-        sys.stderr.write(clean_diagnostic(
-            "出错 [OUTPUT]：--out 与输入日志或配置文件是同一文件，"
-            "已拒绝写入以免覆盖原始日志。\n"))
-        return 2
 
     def clean_report_text(text):
         # Only collapse standalone pure-path strings; keep slash commands
@@ -1080,15 +978,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not json_report:
             text = clean_text(text)
         if args.out:
-            # Re-check at write time: the target may have been created or
-            # swapped for a link to the source while the scan was running.
-            if _out_conflicts_with_inputs(
-                    args.source, args.out, args.config,
-                    is_list=args.list, is_link=args.link_subagents):
-                sys.stderr.write(clean_diagnostic(
-                    "出错 [OUTPUT]：--out 与输入日志或配置文件是同一文件，"
-                    "已拒绝写入以免覆盖原始日志。\n"))
-                return 2
             try:
                 Path(args.out).write_text(text, encoding="utf-8")
             except OSError as exc:

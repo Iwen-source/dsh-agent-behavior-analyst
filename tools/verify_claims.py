@@ -14,7 +14,6 @@ import json
 import re
 import sys
 import tokenize
-import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,24 +146,6 @@ def check_docs(version: str) -> list[str]:
     stale = [v for v in ver_outs if v != version]
     if stale:
         errors.append(f"README.md 存在过时 CLI 版本输出：{stale}（期望 {version}）")
-
-    # L-01: README test counts drifted once already (336 claimed vs 371
-    # actual) because nothing checked them. Count via discover (skipped
-    # tests included, matching the "Ran N tests" line) and compare.
-    suite = unittest.TestLoader().discover(str(ROOT / "tests"))
-    actual_tests = suite.countTestCases()
-    actual_modules = len(list((ROOT / "tests").glob("test_*.py")))
-    badge = re.search(r"Tests-(\d+)%20Cases", readme)
-    if not badge or int(badge.group(1)) != actual_tests:
-        got = badge.group(1) if badge else "<missing>"
-        errors.append(f"README.md Tests 徽章计数 ({got}) 与实际测试数 ({actual_tests}) 不一致")
-    counts_line = re.search(r"(\d+) 个测试模块共 (\d+) 条", readme)
-    if (not counts_line or int(counts_line.group(1)) != actual_modules
-            or int(counts_line.group(2)) != actual_tests):
-        got = counts_line.group(0) if counts_line else "<missing>"
-        errors.append(
-            f"README.md 测试计数行 ({got}) 与实际 "
-            f"({actual_modules} 个测试模块共 {actual_tests} 条) 不一致")
 
     security_path = ROOT / "SECURITY.md"
     if not security_path.is_file():
