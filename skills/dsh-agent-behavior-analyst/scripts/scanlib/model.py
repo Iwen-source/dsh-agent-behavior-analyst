@@ -144,7 +144,7 @@ def parse_timestamp_ms(value: Any, *, allow_zero: bool = True) -> int | None:
                 tz_norm = tz or ""
             try:
                 return int(datetime.fromisoformat(f"{date_part}T{time_part}{frac_norm}{tz_norm}").timestamp() * 1000)
-            except ValueError:
+            except (ValueError, OSError, OverflowError):
                 return None
     return None
 
@@ -316,6 +316,26 @@ def iter_events(fh: Any, meta: dict[str, Any] | None = None) -> Iterator[dict[st
             return
         if head == "[":
             meta["json_error"] = "array parse failed"
+        # 首行截断/损坏但后续行是合法 JSONL：仍按 JSONL 解析并把首行记入 bad_lines，
+        # 避免整份结构化日志退化为纯文本 generic。
+        fh.seek(0)
+        probe_lines = _numbered_lines(fh)
+        first_again = next(probe_lines, None)
+        peeked = []
+        looks_jsonl = False
+        for _ in range(5):
+            nxt = next(probe_lines, None)
+            if nxt is None:
+                break
+            peeked.append(nxt)
+            if isinstance(_psv(nxt[1]), (dict, list)):
+                looks_jsonl = True
+                break
+        if looks_jsonl and first_again is not None:
+            meta.pop("json_error", None)
+            records = ((line_no, _psv(line)) for line_no, line in chain((first_again,), peeked, probe_lines))
+            yield from _jsonl_events(records, meta)
+            return
 
     meta["syntax"] = "text"
     fh.seek(0)

@@ -155,7 +155,7 @@ PERSONAL_REDACTIONS = [
     ), "[PRIVATE_IP]"),
     (re.compile(r"(?i)(?<![0-9a-f:])f[cd][0-9a-f]{2}:[0-9a-f:]{2,35}(?![0-9a-f:])"),
      "[PRIVATE_IP]"),
-    (re.compile(r"([A-Za-z]:[\\/]Users[\\/])(?:[^\s\\/\"';,|:\r\n]+(?: [^\s\\/\"';,|:\r\n]+){0,2}(?=[\\/])|[^\\/\s\"';,|]+)"),
+    (re.compile(r"(?i)([A-Za-z]:[\\/]Users[\\/])(?:[^\s\\/\"';,|:\r\n]+(?: [^\s\\/\"';,|:\r\n]+){0,2}(?=[\\/])|[^\\/\s\"';,|]+)"),
      r"\1[USER]"),
     (re.compile(r"(/(?:home|Users)/)(?:[^\s/\"';,|:\r\n]+(?: [^\s/\"';,|:\r\n]+){0,2}(?=/)|[^/\s\"';,|]+)"),
      r"\1[USER]"),
@@ -202,7 +202,11 @@ def redact(value: Any, *, clean_text: Callable[[str], str] = redact_str) -> Any:
         cleaned = {}
         for key, item in value.items():
             output_key = clean_text(key) if isinstance(key, str) else key
-            if isinstance(key, str) and _CREDENTIAL_KEY.fullmatch(key) and item is not None:
+            is_secret_key = isinstance(key, str) and (
+                _CREDENTIAL_KEY.fullmatch(key)
+                or (isinstance(output_key, str) and _CREDENTIAL_KEY.fullmatch(output_key))
+            )
+            if is_secret_key and item is not None:
                 cleaned[output_key] = _REDACTED
             else:
                 cleaned[output_key] = redact(item, clean_text=clean_text)

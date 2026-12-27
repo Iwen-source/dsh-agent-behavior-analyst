@@ -136,7 +136,7 @@ export function apply(ctx) {
   try {
     skill = loadSkill()
   } catch (error) {
-    logError(ctx, `[dsh-agent-behavior-analyst] 无法读取 SKILL.md（${error.message}）：技能未注册，请检查 DSH 版本`)
+    logError(ctx, `[dsh-agent-behavior-analyst] 无法读取 SKILL.md（${error?.message ?? String(error)}）：技能未注册，请检查 DSH 版本`)
     return
   }
   if (alreadyRegistered(ctx.skills, name) || alreadyRegistered(ctx.skills, skill.name)) {
@@ -149,7 +149,7 @@ export function apply(ctx) {
   } catch (error) {
     logError(
       ctx,
-      `[dsh-agent-behavior-analyst] 技能注册失败（${error.message}）：请检查 DSH 版本，或移走技能根下手工安装的同名目录`
+      `[dsh-agent-behavior-analyst] 技能注册失败（${error?.message ?? String(error)}）：请检查 DSH 版本，或移走技能根下手工安装的同名目录`
     )
     return
   }

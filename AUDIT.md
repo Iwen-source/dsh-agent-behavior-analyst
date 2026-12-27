@@ -192,13 +192,13 @@ files.sort(key=lambda item: item.stat().st_mtime, reverse=True)
 
 `_decompressor_paths` 只接受绝对 PATH、排除 CWD，已经比“直接 search PATH”安全；但仍会执行 PATH 中靠前的可写目录里的 `node`/`zstd`/`7z`。在多用户机器或 PATH 被污染的环境里，这是本地代码执行面。
 
-**建议**：文档明确“不要在不可信 PATH 下运行”；高安全场景优先 `pip install zstandard`（纯 Python 路径，不执行外部程序）。本次不改查找策略，避免破坏现有部署。
+**建议**：文档明确“不要在不可信 PATH 下运行”；高安全场景优先 `pip install zstandard`（纯 Python 路径，不执行外部程序）。（注：已于 v0.5.12 修复，详见 §9。）
 
 ### S-02 解压内存峰值
 
 `gzip/zstd` 路径把解压结果整体读成 `bytes`（≤512MB），再 `decode` 成 `str`（再一份），再 `StringIO(text)`（第三份）；最坏峰值约 1.0–1.5GB。输入上限能防“无限解压”，但防不住“大文件把内存打满”。
 
-**建议**：已在 README/本报告记录为已知限制；真要修需改成流式解码，属于较大重构，本次不动。512MB 上限对常规会话日志足够。
+**建议**：已在 README/本报告记录为已知限制；真要修需改成流式解码，属于较大重构，本次不动。512MB 上限对常规会话日志足够。（注：已于 v0.5.12 改为流式解码，详见 §9。）
 
 ### S-03 脱敏是模式匹配
 

@@ -370,8 +370,8 @@ class DshAnalyser:
             self.model.setdefault("name", data.get("model"))
 
     def _h_request_header(self, data, line, seq, ts, turn):
-        header = data.get("header") or {}
-        config = header.get("config") or {}
+        header = data.get("header") if isinstance(data.get("header"), dict) else {}
+        config = header.get("config") if isinstance(header.get("config"), dict) else {}
         if config.get("model"):
             self.model["name"] = config.get("model")
         if config.get("provider"):
@@ -379,9 +379,15 @@ class DshAnalyser:
         tools = header.get("tools")
         if isinstance(tools, list):
             self.model["tools_declared"] = len(tools)
-            self.model["tool_names"] = sorted(
-                str(t.get("name") or t.get("function", {}).get("name") or t)
-                for t in tools)[:80] if all(isinstance(t, dict) for t in tools) else None
+            if all(isinstance(t, dict) for t in tools):
+                names = []
+                for t in tools:
+                    fn = t.get("function")
+                    fn_name = fn.get("name") if isinstance(fn, dict) else None
+                    names.append(str(t.get("name") or fn_name or t))
+                self.model["tool_names"] = sorted(names)[:80]
+            else:
+                self.model["tool_names"] = None
 
     def _h_tool_call(self, data, line, seq, ts, turn):
         name = str(_key(data.get("name"), "?"))
@@ -498,22 +504,31 @@ class DshAnalyser:
                 chunk = chunk.get("chunk") if isinstance(chunk.get("chunk"), dict) else chunk
                 if chunk.get("type") != "finish":
                     continue
-                reason = chunk.get("reason") or {}
-                kind = reason.get("kind")
+                raw_reason = chunk.get("reason")
+                if isinstance(raw_reason, dict):
+                    kind = raw_reason.get("kind")
+                    raw_failure = raw_reason.get("failure")
+                    msg = raw_failure.get("message") if isinstance(raw_failure, dict) else (raw_failure or raw_reason)
+                elif isinstance(raw_reason, str) and raw_reason:
+                    kind = raw_reason
+                    msg = raw_reason
+                else:
+                    kind = None
+                    msg = None
                 if kind is None or kind in ("stop", "end_turn", "completed"):
                     continue
-                failure = reason.get("failure") or {}
                 self.attempt_errors.append({
                     "line": line, "turn": turn, "kind": kind,
-                    "message": clip(_redact_before_clip(failure.get("message") or reason), 160),
+                    "message": clip(_redact_before_clip(msg), 160),
                 })
 
     def _h_llm_retry(self, data, line, seq, ts, turn):
-        failure = data.get("failure") or {}
+        raw_failure = data.get("failure")
+        failure = raw_failure if isinstance(raw_failure, dict) else {}
         self.retries.append({
             "line": line, "seq": seq, "turn": turn, "step": data.get("step"),
             "code": str(failure.get("code") or failure.get("name") or "?"),
-            "message": clip(_redact_before_clip(failure.get("message") or failure or ""), 160),
+            "message": clip(_redact_before_clip(failure.get("message") or raw_failure or ""), 160),
             "retry": data.get("retry"), "max": data.get("maxRetries"),
         })
 
@@ -1048,9 +1063,13 @@ class DshAnalyser:
         for user in self.users:
             if user.get("kind") != "user" or len(user["text"]) < 24:
                 continue
-            key = re.sub(r"\s+", "", user["text"]).lower()
+            key = re.sub(r"\s+", "", user["text"]).lower()[:1500]
+            matcher = difflib.SequenceMatcher(None, key, "")
             for line, seq, other, other_text in seen[-50:]:
-                ratio = difflib.SequenceMatcher(None, key, other).ratio()
+                matcher.set_seq2(other)
+                if matcher.real_quick_ratio() < 0.80 or matcher.quick_ratio() < 0.80:
+                    continue
+                ratio = matcher.ratio()
                 if ratio >= 0.80:
                     repeats.append({"from_line": line, "to_line": user["line"],
                                     "from_seq": seq, "to_seq": user.get("seq"),
@@ -1412,22 +1431,26 @@ class DshAnalyser:
             r"(?:\b(?:rm|del|mv|move|cp|copy|tee|touch|sed\s+-i|New-Item|Set-Content|Add-Content|"
             r"Out-File|Remove-Item|robocopy|xcopy)\b|>{1,2}\s*\S+)", re.I)
         conflicts = []
-        users = [c for c in constraints if c["source"] == "user" and c.get("line")]
+        users = [(c, self._forbidden_paths(c["text"])) for c in constraints if c["source"] == "user" and c.get("line")]
+        users = [(c, paths) for c, paths in users if paths]
         if not users:
             return conflicts
+        seen_pairs = set()
         for comp in self.compactions.values():
             start_line = comp.get("start_line")
             start_position = comp.get("_start_position", start_line)
             if not start_position:
                 continue
-            for item in users:
-                if item.get("_position", item["line"]) >= start_position:
-                    continue
-                paths = self._forbidden_paths(item["text"])
-                if not paths:
+            for item, paths in users:
+                item_pos = item.get("_position", item["line"])
+                if item_pos >= start_position:
                     continue
                 for call in self.calls:
-                    if call.get("_position", call["line"]) <= start_position:
+                    call_pos = call.get("_position", call["line"])
+                    if call_pos <= start_position:
+                        continue
+                    pair = (item_pos, call_pos)
+                    if pair in seen_pairs:
                         continue
                     is_write = tool_in(call["name"], WRITE_TOOLS)
                     is_shell = tool_in(call["name"], SHELL_TOOLS)
@@ -1456,6 +1479,7 @@ class DshAnalyser:
                         for key, record in (("constraint_ordinal", item), ("ordinal", call), ("result_ordinal", result)):
                             if record.get("_ordinal") is not None:
                                 row[key] = record["_ordinal"]
+                    seen_pairs.add(pair)
                     conflicts.append(row)
         return conflicts
 

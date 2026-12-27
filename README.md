@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Python-%E2%89%A5%203.9-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python >= 3.9" />
   <img src="https://img.shields.io/badge/Runtime%20Deps-Zero%20Required-10B981?style=flat-square" alt="Zero Required Deps" />
   <img src="https://img.shields.io/badge/Rules-R01%E2%80%93R20-6366F1?style=flat-square" alt="R01-R20 Rules" />
-  <img src="https://img.shields.io/badge/Tests-336%20Cases-0EA5E9?style=flat-square" alt="336 Tests" />
+  <img src="https://img.shields.io/badge/Tests-380%20Cases-0EA5E9?style=flat-square" alt="380 Tests" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -207,7 +207,7 @@ dsh-log-scan session.jsonl --no-timestamp --out a.md
 
 - **默认放行**：五个默认会话根内的全部操作、`stdin`（`-`），以及显式指定的单个文件路径（会话根外单文件仅在 `stderr` 给出确认提示）。
 - **默认阻断（退出码 `2`）**：会话根外的 `--list`、`--link-subagents` 与目录级自动枚举；确需执行时请显式传入 `--allow-outside-session-roots`。
-- **外置解压器保护**：仅当显式传入 `--allow-external-decompressors` 时，才按 `Node.js 18+` → `zstd` → `7z` 顺序回退，且仅从受信系统目录查找可执行文件。
+- **外置解压器保护**：仅当显式传入 `--allow-external-decompressors` 时，才按 `Node.js 22.15+` → `zstd` → `7z` 顺序回退，且仅从受信系统目录查找可执行文件。
 
 ---
 
@@ -305,7 +305,7 @@ dsh-agent-behavior-analyst/
 │   └── scripts/
 │       ├── dsh_log_scan.py              # 独立入口（内置 Python >=3.9 守卫）
 │       └── scanlib/                     # adapters / reader / redact / model / dsh / generic / rules / render / cli
-└── tests/                               # 13 个测试模块共 336 条回归测试 + golden 快照
+└── tests/                               # 14 个测试模块共 380 条回归测试 + golden 快照
 ```
 
 </details>

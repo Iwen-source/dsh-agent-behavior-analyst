@@ -123,16 +123,20 @@ def analyse_generic(
             if mask_credentials:
                 displayed_args = redact(args, clean_text=redact_credentials)
             args_text = canonical(displayed_args) if displayed_args is not None else ""
+            raw_text = str(text or "")
+            error_text = redact(raw_text, clean_text=redact_credentials) if mask_credentials else raw_text
             calls.append({"line": line, "name": name,
                           "fp": fingerprint(name, args),
                           "args": clip(args_text, 200),
-                          "error_text": clip(str(text or ""), 400),
+                          "error_text": clip(error_text, 400),
                           "hard": hard, "soft": soft,
-                          "size": len(str(text or ""))})
+                          "size": len(raw_text)})
         elif role in USER_ROLES and text:
-            # 与 dsh 适配器同规矩：截断只为控制体积，chars 记原文长度。
-            user_turns.append({"line": line, "text": str(text)[:KEEP_TEXT_CHARS],
-                               "chars": len(str(text))})
+            # 与 dsh 适配器同规矩：先脱敏再截断，chars 记原文长度。
+            raw_user = str(text)
+            clean_user = redact(raw_user, clean_text=redact_credentials) if mask_credentials else raw_user
+            user_turns.append({"line": line, "text": clean_user[:KEEP_TEXT_CHARS],
+                               "chars": len(raw_user)})
 
     per_tool = {}
     biggest = {"line": None, "seq": None, "tool": None, "chars": 0}
@@ -187,10 +191,14 @@ def analyse_generic(
     repeats = []
     seen = []
     for user in user_turns:
-        key = re.sub(r"\s+", "", user["text"]).lower()
+        key = re.sub(r"\s+", "", user["text"]).lower()[:1500]
         if len(key) >= 12:
+            matcher = difflib.SequenceMatcher(None, key, "")
             for line, other, other_text in seen[-50:]:
-                ratio = difflib.SequenceMatcher(None, key, other).ratio()
+                matcher.set_seq2(other)
+                if matcher.real_quick_ratio() < 0.80 or matcher.quick_ratio() < 0.80:
+                    continue
+                ratio = matcher.ratio()
                 if ratio >= 0.80:
                     repeats.append({
                         "from_line": line, "to_line": user["line"],

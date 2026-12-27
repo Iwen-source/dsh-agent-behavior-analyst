@@ -79,6 +79,9 @@ def main(argv=None):
     results.append(_run("syntax check (SyntaxWarning=error)",
                         [sys.executable, "-B", "-W", "error::SyntaxWarning", "-c",
                          _SYNTAX_CHECK_SNIPPET, "skills/dsh-agent-behavior-analyst/scripts"]))
+    results.append(_run("syntax check tools",
+                        [sys.executable, "-B", "-W", "error::SyntaxWarning", "-c",
+                         _SYNTAX_CHECK_SNIPPET, "tools"]))
     results.append(_run("sample --check", [sys.executable, "-B", SCAN, SAMPLE, "--check"]))
 
     with tempfile.TemporaryDirectory() as tmp:

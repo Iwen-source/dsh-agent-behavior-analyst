@@ -22,7 +22,7 @@ from . import reader as _reader
 from .adapters import STRUCTURED_FORMATS, adapt_events, detect_format
 from .dsh import DshAnalyser
 from .generic import analyse_generic
-from .model import EventInputLimitError, event_meta, iter_events
+from .model import EventInputLimitError, event_meta, iter_events, parse_timestamp_ms
 from .reader import ReaderError, open_text
 from .redact import redact, redact_str
 from .render import human_bytes, render_json, render_markdown, table
@@ -422,7 +422,7 @@ def count_files(target):
     return len(set(_iter_session_files(target)))
 
 
-def collect_files(target):
+def _collect_session_files(target):
     files = list(dict.fromkeys(_iter_session_files(target)))
 
     def mtime(item):
@@ -432,7 +432,12 @@ def collect_files(target):
             return 0
 
     files.sort(key=mtime, reverse=True)
-    return files[:LIST_LIMIT]
+    return files[:LIST_LIMIT], len(files)
+
+
+def collect_files(target):
+    files, _total = _collect_session_files(target)
+    return files
 
 
 def _display_name(path):
@@ -485,7 +490,7 @@ def quick_row(path, *, allow_external_decompressors=False):
 
 
 def list_sessions(target: str | os.PathLike[str], *, allow_external_decompressors: bool = False) -> str:
-    files = collect_files(target)
+    files, total = _collect_session_files(target)
     rows = []
     broken = []
     started = time.time()
@@ -506,7 +511,6 @@ def list_sessions(target: str | os.PathLike[str], *, allow_external_decompressor
     if broken:
         body += "\n\n无法读取：\n\n" + table(["文件", "原因"],
                                             [[row["name"], row["error"]] for row in broken])
-    total = count_files(target)
     body += ("\n\n共 %d 个文件，本次显示 %d 个（%d 个可读），耗时 %.2f s。"
              "病灶分 =（失败 + 重试×2 + 中止轮×3）÷ max(20, min(调用数, 200)) × 100 × min(1, 调用数/50)；"
              "后一项是活跃度阻尼，避免只有几次调用的短会话靠少量重试登顶。"
@@ -533,7 +537,7 @@ def _head_meta(path, *, allow_external_decompressors=False):
                     head = {"session": data.get("id"), "parent": data.get("parentSession"),
                             "origin": data.get("origin"),
                             "depth": data.get("delegationDepth"),
-                            "created_at": data.get("createdAt")}
+                            "created_at": parse_timestamp_ms(data.get("createdAt"))}
                 elif etype == "subagent/descriptor":
                     descriptor = data
                 if descriptor is not None or index >= HEAD_EVENTS:
@@ -560,8 +564,9 @@ def _child_stats(path, *, allow_external_decompressors=False):
                     turns += 1
                 elif etype == "tool/call":
                     calls += 1
-                    if data.get("callId"):
-                        call_ids.add(data["callId"])
+                    cid = data.get("callId")
+                    if isinstance(cid, (str, int)) and not isinstance(cid, bool) and cid != "":
+                        call_ids.add(cid)
                 elif etype == "tool/result":
                     message = data.get("message") if isinstance(data.get("message"), dict) else data
                     records = (data,) if message is data else (message, data)
@@ -573,9 +578,9 @@ def _child_stats(path, *, allow_external_decompressors=False):
                     flags = [record["isError"] for record in records
                              if "isError" in record and type(record["isError"]) is bool]
                     is_err = bool(flags) and all(flag is True for flag in flags)
-                    if is_err and cid in call_ids:
+                    if is_err and isinstance(cid, (str, int)) and not isinstance(cid, bool) and cid in call_ids:
                         errors += 1
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, TypeError):
         return {}
     duration = None
     if first_ts and last_ts:
@@ -591,7 +596,7 @@ def link_children(path, report, *, allow_external_decompressors=False):
     """
     if str(path) == "-":
         return []
-    requested_folder = Path(path).parent
+    requested_folder = Path(os.path.abspath(_strip_win_extended_prefix(str(path)))).parent
     workspace = requested_folder.parent.resolve(strict=True)
     folder = _resolve_in_root(requested_folder, workspace)
     parent_id = (report.get("session") or {}).get("id")
@@ -617,22 +622,24 @@ def link_children(path, report, *, allow_external_decompressors=False):
             continue
         label = str(head["descriptor"].get("label") or "")
         matched, delta = None, None
-        parent_created = (report.get("session") or {}).get("created_at")
+        parent_created = parse_timestamp_ms((report.get("session") or {}).get("created_at"))
+        child_created = parse_timestamp_ms(head.get("created_at"))
         if recorded_parent is not None:
             matched = "parentSession"
             # 时间差统一口径：子会话创建 − 父会话创建（秒）。父会话没有 createdAt 时留空。
-            if head.get("created_at") and parent_created:
-                delta = max(0, head["created_at"] - parent_created)
+            if child_created and parent_created:
+                delta = max(0, child_created - parent_created)
         if matched is None:
             for call in spawns:
                 if label and len(label) >= 4 and label in (call.get("args") or ""):
                     matched = "label"
                     break
-        if matched is None and head.get("created_at"):
+        if matched is None and child_created:
             for call in spawns:
-                if not call.get("ts"):
+                call_ts = parse_timestamp_ms(call.get("ts"))
+                if not call_ts:
                     continue
-                gap = abs(head["created_at"] - call["ts"])
+                gap = abs(child_created - call_ts)
                 if gap <= CHILD_WINDOW_MS and (delta is None or gap < delta):
                     matched, delta = "time", gap
         if matched is None:
@@ -640,7 +647,7 @@ def link_children(path, report, *, allow_external_decompressors=False):
         row = {
             "session": candidate.name, "label": label,
             "mode": head["descriptor"].get("mode"),
-            "origin": head.get("origin"), "created_at": head.get("created_at"),
+            "origin": head.get("origin"), "created_at": child_created,
             "matched": matched,
             "delta_s": None if delta is None else round(delta / 1000.0, 1),
         }
@@ -874,6 +881,20 @@ def _check_path_policy(source, *, is_list=False, is_link=False, allow_outside=Fa
     return None, None
 
 
+def _refuse_overwrite_inputs(out_path: str, input_paths: Sequence[str | None]) -> None:
+    out_norm = os.path.normcase(str(_norm_fs_path(out_path)))
+    for candidate in input_paths:
+        if not candidate or candidate in ("-", "<stdin>"):
+            continue
+        if os.path.normcase(str(_norm_fs_path(candidate))) == out_norm:
+            raise ScanError("拒绝覆盖输入文件或配置文件，请为 --out 指定新的输出路径。", code="OUTPUT")
+        try:
+            if os.path.exists(out_path) and os.path.exists(candidate) and os.path.samefile(out_path, candidate):
+                raise ScanError("拒绝覆盖输入文件或配置文件，请为 --out 指定新的输出路径。", code="OUTPUT")
+        except OSError:
+            pass
+
+
 def _positive_int(text):
     try:
         value = int(text)
@@ -939,11 +960,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         thresholds = dict(config.get("thresholds") or {})
         thresholds.update({k: v for k, v in config.items() if k in DEFAULTS})
 
+        resolved_source_path = None
         if args.list:
             text = "# 多会话体检\n\n" + list_sessions(
                 args.source, allow_external_decompressors=args.allow_external_decompressors)
             code = 0
         elif args.check:
+            if args.source != "-" and Path(args.source).is_dir():
+                resolved_source_path = resolve_dir_source(args.source)
             body, problems = check(
                 args.source, mask=True, redact_paths=args.redact_paths,
                 allow_external_decompressors=args.allow_external_decompressors)
@@ -961,6 +985,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 link=args.link_subagents,
                 mask_credentials=True,
                 allow_external_decompressors=args.allow_external_decompressors)
+            resolved_source_path = meta.get("path")
             if args.redact_paths:
                 if meta.get("path") and meta["path"] != "<stdin>":
                     meta["path"] = "<path>"
@@ -978,6 +1003,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not json_report:
             text = clean_text(text)
         if args.out:
+            _refuse_overwrite_inputs(args.out, (args.source, resolved_source_path, args.config))
             try:
                 Path(args.out).write_text(text, encoding="utf-8")
             except OSError as exc:

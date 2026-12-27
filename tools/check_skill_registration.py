@@ -238,7 +238,10 @@ def collect(root, since_minutes, limit, now=None):
             if not name.startswith("session.v4.jsonl"):
                 continue
             path = os.path.join(base, name)
-            stamp = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+            try:
+                stamp = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+            except OSError:
+                continue
             if stamp >= cutoff:
                 rows.append((stamp, path))
     rows.sort(reverse=True)
@@ -276,7 +279,11 @@ def main(argv=None, now=None):
         print("会话 %s" % session)
         print("工作区 %s" % workspace)
         print("最后写入 %s" % fmt_time(stamp))
-        injections, references = scan_catalog_blocks(path)
+        try:
+            injections, references = scan_catalog_blocks(path)
+        except (_scan_reader.ReaderError, OSError) as exc:
+            print("  结果：无法读取会话日志（%s）" % exc)
+            continue
         ref_hits = [r for r in references if args.skill in r["names"]]
         last_ref_hit = ref_hits[-1] if ref_hits else None
 
