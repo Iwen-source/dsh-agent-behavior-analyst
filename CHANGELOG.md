@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.14 — 2026-12-27
+
+### Fixed
+- **报告输出不再覆盖输入（H-01）**：`--out` 与源日志（直写/符号链接/硬链接/相对拼写/目录解析出的会话文件/`--list` 枚举文件/子代理会话文件）或 `--config` 为同一文件时拒绝写入（exit 2，`[OUTPUT]`），写入前复检，原始日志不再被报告销毁。
+- **凭据脱敏补齐常见形态（M-01）**：新增 `sshpass -p`、`mysql`/`mariadb`（含 dump）粘连 `-p<密码>`（`-p` 后空格的交互式提示与 `-P` 端口不误杀）、英文 `password/passwd is|was`（散文谓词不误杀）；`pin`/`user_pin` 纳入凭据名（`spin`/`shipping` 不误杀）；带明确凭据名的短值（`otp: 1234`、`token: abc` 等）、短 Bearer、短 CLI/中文密码值一律打码。
+- **路径遮盖补齐（M-02）**：`--redact-paths` 对含空格的 POSIX 路径整体遮盖（空格段须以 `/` 或扩展名收尾，斜杠命令与散文不误遮）；UNC `\\server\share\<user>\…` 用户名默认打码。
+- **模式 flag 冲突报错（L-02）**：`--check`/`--list`/`--link-subagents` 组合使用直接报错（exit 2），不再静默丢弃其中一个。
+- **阈值语义校验（L-04）**：`error_rate`/`context_pct` 的 medium 不得大于 high（含与默认值比较）；`--top`/配置 `top` 上限 10000，整数阈值上限 1e9，防多写几个零静默禁用规则。
+- **版本与代码重新对齐（M-03）**：v0.5.13 之后三个 fix 提交（跨端工具/时间戳/适配器归一化、ReDoS 与脱敏加固、插件重载与 CI 门禁）随本版一并发布，清单版本、README 安装钉版与本节同步升至 0.5.14。
+
+### Docs & CI
+- README 测试计数更新为实测值，并给 `tools/verify_claims.py --check-docs` 增加计数核对门禁（discover 计数，含 skipped），防再次漂移（L-01）。
+- CI actions 升至 Node 24 目标版本并继续钉 SHA：`actions/checkout` v5.1.0、`actions/setup-python` v6.3.0（L-03）。
+
+### Tests
+- 新增 `tests/test_audit2_remediations.py`（25 条），覆盖 H-01/M-01/M-02/M-03/L-01–L-04 的复现与误报回归；全套 396 条。
+
 ## v0.5.13 — 2026-12-26
 
 ### Fixed

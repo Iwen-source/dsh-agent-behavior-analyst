@@ -16,7 +16,10 @@ _CREDENTIAL_CORE = (
     r"(?:session|set)?[_-]?cookie|"
     r"private[_-]?key|"
     r"(?:encryption|signing|access)[_-]?key(?:[_-]?id)?|"
-    r"verification[_-]?code|otp"
+    r"verification[_-]?code|otp|"
+    # ``pin`` only as a standalone / separated component, so ``spin`` and
+    # ``shipping`` are not treated as credentials while ``pin``/``user_pin`` are.
+    r"(?:(?<![A-Za-z0-9_-])|[_-])pin"
 )
 # Allow snake_case, kebab-case and camelCase prefixes (``deepseek_api_key``,
 # ``openaiApiKey``, ``clientCredential``) while still requiring the sensitive
@@ -39,7 +42,7 @@ _ZERO_WIDTH_ADJACENT_ASCII = re.compile(
 _REDACTED = "[REDACTED]"
 _UNQUOTED_TYPE_KEYWORD = (
     r"(?:string|number|boolean|object|symbol|bigint|undefined|unknown|"
-    r"nullable|optional|required|readonly)(?:\[\])?"
+    r"nullable|optional|required|readonly|null|true|false|none|nil)(?:\[\])?"
     r"(?=[\s,;|)&}?>]|$)"
 )
 _UNQUOTED_FUNC_CALL = (
@@ -54,7 +57,10 @@ CREDENTIAL_REDACTIONS = [
     (re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_\-]{12,}"), "[REDACTED]"),
     # JWT：header.payload 就足以还原身份，签名可以缺失或很短
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]*)?"), "[JWT]"),
-    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-+/=]{12,}"), r"\1 [REDACTED]"),
+    # Short bearer values too, but require a digit/punctuation so the prose
+    # phrase "Bearer token" survives while "Bearer abc.def.ghi" is masked.
+    (re.compile(r"(?i)\b(bearer)\s+(?=[A-Za-z0-9._\-+/=]*[0-9._\-+/=])"
+                r"[A-Za-z0-9._\-+/=]{3,}"), r"\1 [REDACTED]"),
     (re.compile(r'(?i)(\b(?:set-)?cookie\s*:\s*)"[^"\r\n]{6,}"'), r'\1"[REDACTED]"'),
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)'[^'\r\n]{6,}'"), r"\1'[REDACTED]'"),
     (re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n\"']{6,}"), r"\1[REDACTED]"),
@@ -70,7 +76,9 @@ CREDENTIAL_REDACTIONS = [
         rf"(?i)((?<![A-Za-z0-9_-])(?:{_CREDENTIAL_NAME})\b\s*[:=]\s*)"
         r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+[^\s"',;&]+|"""
         rf"""(?!{_UNQUOTED_TYPE_KEYWORD}|{_UNQUOTED_FUNC_CALL})"""
-        r"""[^\s"',;&]{6,})"""
+        # An explicit credential name makes even a short value (otp/pin/short
+        # token) a secret; placeholder values being masked too is acceptable.
+        r"""[^\s"',;&]+)"""
     ),
      r"\1[REDACTED]"),
     (re.compile(r"(?i)(\baws[a-z0-9_-]*[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9/+=]{32,64}(?=[\"' \t\r\n,;|&)}\]]|$)"),
@@ -84,11 +92,31 @@ CREDENTIAL_REDACTIONS = [
     (re.compile(r"\b(?:npm_|hf_)[A-Za-z0-9]{30,}\b|\bglpat-[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
     (re.compile(r"\bpypi-AgEI[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
     (re.compile(r"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
-    (re.compile(r"""((?:密码|口令|密钥)\s*(?:是|为|[:：=])\s*["'`“「『《]?)[A-Za-z0-9!@#$%^&*._\-+/=~?:]{6,}"""),
+    (re.compile(r"""((?:密码|口令|密钥)\s*(?:是|为|[:：=])\s*["'`“「『《]?)[A-Za-z0-9!@#$%^&*._\-+/=~?:]+"""),
      r"\1[REDACTED]"),
+    # English counterpart of 密码是…; prose predicates stay readable.
     (re.compile(
-        r"""(?i)(--(?:password|passwd|token|secret|api-key)[ \t]+)"""
-        r"""(?:"(?:\\.|[^"\\]){6,}"|'(?:\\.|[^'\\]){6,}'|(?!-)[^\s"']{6,})"""
+        r"""(?i)(\b(?:password|passwd|passphrase|pwd)\s+(?:is|was)\s*[:=]?\s*["'`]?)"""
+        r"""(?!(?:required|incorrect|invalid|empty|missing|wrong|expired|"""
+        r"""optional|changed|reset|unknown|none|null|true|false)\b)"""
+        r"""[^\s"',;&]+"""
+    ), r"\1[REDACTED]"),
+    (re.compile(
+        r"""(?i)(--(?:password|passwd|token|secret|api-key)(?:[ \t]+|=))"""
+        r"""(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|(?!-)[^\s"']+)"""
+    ), r"\1[REDACTED]"),
+    # sshpass -p <password> / -p<password> (quoted or bare). Other sshpass
+    # modes (-e/-f/-d) carry no inline password and are left alone.
+    (re.compile(
+        r"""(?i)(\bsshpass[ \t]+(?:-v[ \t]+|-[fdP][ \t]+\S+[ \t]+)*-p[ \t]*)"""
+        r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|&]+)"""
+    ), r"\1[REDACTED]"),
+    # mysql/mariadb attached -p<password>. ``-p`` followed by a space is the
+    # interactive prompt (the next word is usually the database), and ``-P``
+    # is the port, so neither is touched.
+    (re.compile(
+        r"""(\b(?:mysql|mariadb)(?:dump|-dump)?\b[^\r\n;|&]*?[ \t]-p)"""
+        r"""(?=[^\s;|&])[^\s;|&]+"""
     ), r"\1[REDACTED]"),
     # CLI basic-auth flags (curl/http clients): -u user:pass, --user user:pass, --user=user:pass, -uuser:pass
     (re.compile(
@@ -158,6 +186,10 @@ PERSONAL_REDACTIONS = [
     (re.compile(r"([A-Za-z]:[\\/]Users[\\/])(?:[^\s\\/\"';,|:\r\n]+(?: [^\s\\/\"';,|:\r\n]+){0,2}(?=[\\/])|[^\\/\s\"';,|]+)"),
      r"\1[USER]"),
     (re.compile(r"(/(?:home|Users)/)(?:[^\s/\"';,|:\r\n]+(?: [^\s/\"';,|:\r\n]+){0,2}(?=/)|[^/\s\"';,|]+)"),
+     r"\1[USER]"),
+    # UNC \\server\share\<user>\... : the component under the share is the
+    # account/home folder in the common layout; mask it like /home/<user>.
+    (re.compile(r"(\\\\[^\s\\/\"';,|]+\\[^\s\\/\"';,|]+\\)[^\s\\/\"';,|]+(?=\\)"),
      r"\1[USER]"),
 ]
 
